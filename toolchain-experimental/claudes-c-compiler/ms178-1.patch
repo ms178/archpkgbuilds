@@ -1,3227 +1,603 @@
-From 7d5d887657cdcc5c2f2ffc2f09c99db297f7d71c Mon Sep 17 00:00:00 2001
-From: arena-agent <297053741+arena-agent@users.noreply.github.com>
-Date: Thu, 3 Dec 2026 02:20:31 +0000
-Subject: [PATCH 1/4] Improve i686/x86_64/AArch64 staging, select diamonds,
- return-home, and NEON addressing
-
-- i686 F32 binops: park ephemeral no-home %xmm0 results into %eax via movd so
-  accumulator-flow consumers read the computed bits.
-- i686 64-bit shifts/rotates: stage %ecx-homed and narrow no-home %eax values
-  through %edx without push/pop traffic and zero %edx on narrow no-home loads.
-- i686 peephole (select diamonds): allow CF-only btl/btw flag producers, fold
-  immediate-arm diamonds via cmovcc or inverted cmovcc, and lower 32-bit 0/1
-  diamonds on byte-addressable GPRs to movl $0 + setCC.
-- x86_64 peephole (return_home): retarget tzcnt/lzcnt/popcnt (including 64-bit
-  counts under truncating 32-bit return copies) and 3-operand BMI1/BMI2/imul
-  roots directly into %rax/%eax.
-- AArch64 NEON/FP memory: emit direct [Xn, Xm] and scaled/unscaled [Xn, #imm]
-  vector load/store operands without staging through x10, and use str [Xn] for
-  zero-offset FP stores.
----
- src/backend/arm/codegen/intrinsics.rs         |  34 ++-
- src/backend/arm/codegen/memory.rs             |  19 +-
- src/backend/i686/codegen/emit.rs              |   5 +-
- src/backend/i686/codegen/i128_ops.rs          |  71 +++--
- src/backend/i686/codegen/peephole.rs          | 257 +++++++++++++++---
- .../codegen/peephole/passes/return_home.rs    | 131 +++++++--
- 6 files changed, 407 insertions(+), 110 deletions(-)
-
-diff --git a/src/backend/arm/codegen/intrinsics.rs b/src/backend/arm/codegen/intrinsics.rs
-index 142e1f3b..8ce595be 100644
---- a/src/backend/arm/codegen/intrinsics.rs
-+++ b/src/backend/arm/codegen/intrinsics.rs
-@@ -309,22 +309,22 @@ impl ArmCodegen {
-             self.state.emit("    mov x10, x0");
-             return "x10".to_string();
-         };
--        // Non-zero offset: x10 = base + offset. x10 is the designated
--        // scratch for address formation in this backend (never allocated).
-+        // Non-zero offset: all callers emit `ldr d/q` or `str q`, which
-+        // natively encode `[Xn, Xm]`, unscaled `[-256, 255]`, and 16B-aligned
-+        // scaled immediates `[0, 32752]` without staging an `add x10` first.
-         match (
-             base_phys,
-             self.operand_reg(off).filter(|r| !is_arm_fp_phys(*r)),
-         ) {
-             (Some(b), Some(o)) => {
--                self.state.emit_fmt(format_args!(
--                    "    add x10, {}, {}",
--                    callee_saved_name(b),
--                    callee_saved_name(o)
--                ));
-+                return format!("{}, {}", callee_saved_name(b), callee_saved_name(o));
-             }
-             (Some(b), None) => {
-                 if let Operand::Const(c) = off {
-                     let k = c.to_i64().unwrap_or(0);
-+                    if (-256..=255).contains(&k) || (k >= 0 && k % 16 == 0 && k <= 32752) {
-+                        return format!("{}, #{}", callee_saved_name(b), k);
-+                    }
-                     if (0..=4095).contains(&k) {
-                         self.state.emit_fmt(format_args!(
-                             "    add x10, {}, #{}",
-@@ -335,21 +335,25 @@ impl ArmCodegen {
-                     }
-                 }
-                 self.operand_to_x0(off);
--                self.state
--                    .emit_fmt(format_args!("    add x10, {}, x0", callee_saved_name(b)));
-+                self.state.reg_cache.invalidate_acc();
-+                return format!("{}, x0", callee_saved_name(b));
-+            }
-+            (None, Some(o)) => {
-+                self.operand_to_x0(base);
-+                self.state.emit("    mov x10, x0");
-+                self.state.reg_cache.invalidate_acc();
-+                return format!("x10, {}", callee_saved_name(o));
-             }
--            (None, _) => {
-+            (None, None) => {
-                 // Base not register-resident: build base in x10 first, then
--                // add the offset through x0 (operand_to_x0 may clobber x0
--                // only — x10 survives).
-+                // form `[x10, x0]` (operand_to_x0 may clobber x0 only — x10 survives).
-                 self.operand_to_x0(base);
-                 self.state.emit("    mov x10, x0");
-                 self.operand_to_x0(off);
--                self.state.emit("    add x10, x10, x0");
-+                self.state.reg_cache.invalidate_acc();
-+                return "x10, x0".to_string();
-             }
-         }
--        self.state.reg_cache.invalidate_acc();
--        "x10".to_string()
-     }
- 
-     /// Emit the non-fused two-wide accumulator operation with a hoisted factor.
-diff --git a/src/backend/arm/codegen/memory.rs b/src/backend/arm/codegen/memory.rs
-index 6aa33404..8f01f50e 100644
---- a/src/backend/arm/codegen/memory.rs
-+++ b/src/backend/arm/codegen/memory.rs
-@@ -525,7 +525,12 @@ impl ArmCodegen {
-                                 }
-                                 SlotAddr::Indirect(slot) => {
-                                     self.emit_load_ptr_from_slot_impl(slot, base.0);
--                                    if offset > 0 && offset % scale == 0 && offset / scale <= 4095 {
-+                                    if offset == 0 {
-+                                        self.state.emit_fmt(format_args!("    str {}, [x9]", fp));
-+                                    } else if offset > 0
-+                                        && offset % scale == 0
-+                                        && offset / scale <= 4095
-+                                    {
-                                         self.state.emit_fmt(format_args!(
-                                             "    str {}, [x9, #{}]",
-                                             fp, offset
-@@ -536,15 +541,19 @@ impl ArmCodegen {
-                                             fp, offset
-                                         ));
-                                     } else {
--                                        if offset != 0 {
--                                            self.emit_add_offset_to_addr_reg_impl(offset);
--                                        }
-+                                        self.emit_add_offset_to_addr_reg_impl(offset);
-                                         self.state.emit_fmt(format_args!("    str {}, [x9]", fp));
-                                     }
-                                 }
-                                 SlotAddr::Reg(reg) => {
-                                     let r = callee_saved_name(reg);
--                                    if offset > 0 && offset % scale == 0 && offset / scale <= 4095 {
-+                                    if offset == 0 {
-+                                        self.state
-+                                            .emit_fmt(format_args!("    str {}, [{}]", fp, r));
-+                                    } else if offset > 0
-+                                        && offset % scale == 0
-+                                        && offset / scale <= 4095
-+                                    {
-                                         self.state.emit_fmt(format_args!(
-                                             "    str {}, [{}, #{}]",
-                                             fp, r, offset
-diff --git a/src/backend/i686/codegen/emit.rs b/src/backend/i686/codegen/emit.rs
-index b33c672d..181da90c 100644
---- a/src/backend/i686/codegen/emit.rs
-+++ b/src/backend/i686/codegen/emit.rs
-@@ -2612,7 +2612,10 @@ impl I686Codegen {
-             }
-             self.state.reg_cache.invalidate_acc();
-         } else {
--            self.state.reg_cache.invalidate_acc();
-+            // Ephemeral no-home accumulator value: downstream consumers read
-+            // `%eax` directly when neither a register home nor a stack slot exists.
-+            self.state.emit("    movd %xmm0, %eax");
-+            self.state.park_acc(dest.0, false);
-         }
-         true
-     }
-diff --git a/src/backend/i686/codegen/i128_ops.rs b/src/backend/i686/codegen/i128_ops.rs
-index 666fedb1..b3b4aa13 100644
---- a/src/backend/i686/codegen/i128_ops.rs
-+++ b/src/backend/i686/codegen/i128_ops.rs
-@@ -543,37 +543,53 @@ impl I686Codegen {
-     /// path) for shapes it cannot express: `mull` has no immediate form, so
-     /// a constant RHS multiplies through %ecx.
-     /// Load 64-bit `lhs` into `%eax:%edx` and shift/rotate count `rhs` into
--    /// `%ecx` without clobbering either operand when one is register-homed in
--    /// the other's target register (`%ecx` vs `%eax`/`%edx`).
-+    /// `%ecx` without clobbering either operand when one is register-homed or
-+    /// parked in the other's target register (`%ecx` vs `%eax`/`%edx`).
-     fn stage_i64_pair_and_ecx(&mut self, lhs: &Operand, rhs: &Operand) {
--        let lhs_in_ecx = matches!(
-+        let is_narrow_in_reg = |op: &Operand, r: u8| {
-+            matches!(
-+                op,
-+                Operand::Value(v)
-+                    if !self.state.wide_values.contains(&v.0)
-+                        && self.reg_assignments.get(&v.0).copied()
-+                            == Some(crate::backend::regalloc::PhysReg(r))
-+            )
-+        };
-+        let lhs_in_ecx = is_narrow_in_reg(lhs, 4);
-+        let lhs_in_acc_no_home = matches!(
-             lhs,
-             Operand::Value(v)
--                if self.state.get_slot(v.0).is_none()
--                    && self.reg_assignments.get(&v.0).copied()
--                        == Some(crate::backend::regalloc::PhysReg(4))
-+                if !self.state.wide_values.contains(&v.0)
-+                    && !self.reg_assignments.contains_key(&v.0)
-+                    && self.state.get_slot(v.0).is_none()
-         );
--        if !lhs_in_ecx {
-+        if !lhs_in_ecx && !lhs_in_acc_no_home {
-             self.operand_to_ecx(rhs);
-             self.emit_load_acc_pair(lhs);
-             return;
-         }
--        let rhs_reg = match rhs {
--            Operand::Value(v) if self.state.get_slot(v.0).is_none() => {
--                self.reg_assignments.get(&v.0).copied()
-+        let rhs_in_edx = is_narrow_in_reg(rhs, 5);
-+        if lhs_in_acc_no_home {
-+            if rhs_in_edx {
-+                self.state.emit("    movl %edx, %ecx");
-+                self.state.emit("    xorl %edx, %edx");
-+            } else {
-+                self.state.emit("    movl %eax, %edx");
-+                self.operand_to_ecx(rhs);
-+                self.state.emit("    movl %edx, %eax");
-+                self.state.emit("    xorl %edx, %edx");
-             }
--            _ => None,
--        };
--        if let Some(phys) = rhs_reg
--            && matches!(phys.0, 5 | 6)
--        {
--            let rname = super::emit::phys_reg_name(phys);
--            emit!(self.state, "    pushl %{}", rname);
--            self.emit_load_acc_pair(lhs);
--            self.state.emit("    popl %ecx");
-+            return;
-+        }
-+        if rhs_in_edx {
-+            self.state.emit("    movl %ecx, %eax");
-+            self.state.emit("    movl %edx, %ecx");
-+            self.state.emit("    xorl %edx, %edx");
-         } else {
--            self.emit_load_acc_pair(lhs);
-+            self.state.emit("    movl %ecx, %edx");
-             self.operand_to_ecx(rhs);
-+            self.state.emit("    movl %edx, %eax");
-+            self.state.emit("    xorl %edx, %edx");
-         }
-     }
- 
-@@ -928,7 +944,15 @@ impl I686Codegen {
-     pub(super) fn emit_load_acc_pair_impl(&mut self, op: &Operand) {
-         match op {
-             Operand::Value(v) => {
--                if let Some(slot) = self.state.get_slot(v.0) {
-+                if !self.state.wide_values.contains(&v.0)
-+                    && let Some(phys) = self.reg_assignments.get(&v.0).copied()
-+                {
-+                    if phys.0 != 6 {
-+                        let reg = super::emit::phys_reg_name(phys);
-+                        emit!(self.state, "    movl %{}, %eax", reg);
-+                    }
-+                    self.state.emit("    xorl %edx, %edx");
-+                } else if let Some(slot) = self.state.get_slot(v.0) {
-                     let sr0 = self.slot_ref(slot);
-                     emit!(self.state, "    movl {}, %eax", sr0);
-                     if self.state.wide_values.contains(&v.0) {
-@@ -937,9 +961,8 @@ impl I686Codegen {
-                     } else {
-                         self.state.emit("    xorl %edx, %edx");
-                     }
--                } else if let Some(phys) = self.reg_assignments.get(&v.0).copied() {
--                    let reg = super::emit::phys_reg_name(phys);
--                    emit!(self.state, "    movl %{}, %eax", reg);
-+                } else {
-+                    // Narrow no-home accumulator value already resides in `%eax`.
-                     self.state.emit("    xorl %edx, %edx");
-                 }
-             }
 diff --git a/src/backend/i686/codegen/peephole.rs b/src/backend/i686/codegen/peephole.rs
-index f67d3906..a2f144b3 100644
+index 7e5defbe..dbed0adb 100644
 --- a/src/backend/i686/codegen/peephole.rs
 +++ b/src/backend/i686/codegen/peephole.rs
-@@ -15297,6 +15297,98 @@ fn else_hoist_diamonds(asm: String) -> String {
- //
- // Kill switch: CCC_NO_I686_SELECT_CMOV.
+@@ -270,6 +270,63 @@ fn register_family(name: &str) -> RegId {
+     }
+ }
  
-+#[derive(Clone, Copy, PartialEq, Eq)]
-+enum SelectArmOp {
-+    Reg {
-+        src: RegId,
-+        dst: RegId,
-+        size: MoveSize,
-+    },
-+    Imm {
-+        imm: i32,
-+        dst: RegId,
-+        size: MoveSize,
-+        clobbers_flags: bool,
-+    },
-+}
-+
-+impl SelectArmOp {
-+    fn dst_and_size(self) -> (RegId, MoveSize) {
-+        match self {
-+            Self::Reg { dst, size, .. } | Self::Imm { dst, size, .. } => (dst, size),
-+        }
-+    }
-+
-+    fn clobbers_flags(self) -> bool {
-+        matches!(
-+            self,
-+            Self::Imm {
-+                clobbers_flags: true,
-+                ..
-+            }
-+        )
-+    }
-+}
-+
-+fn invert_select_cc(cc: &str) -> Option<&'static str> {
-+    invert_cc(cc).or(match cc {
-+        "nae" => Some("ae"),
-+        "nb" => Some("b"),
-+        "nbe" => Some("be"),
-+        "na" => Some("a"),
-+        "nge" => Some("ge"),
-+        "nl" => Some("l"),
-+        "ng" => Some("g"),
-+        "nle" => Some("le"),
-+        "pe" => Some("po"),
-+        "po" => Some("pe"),
-+        _ => None,
-+    })
-+}
-+
-+/// Parse a select-arm move `mov{l,w} %src|$imm, %dst` or `xorl %dst, %dst`.
-+fn parse_select_arm_op(text: &str) -> Option<SelectArmOp> {
-+    if let Some((src, dst, size)) = parse_select_arm_mov(text) {
-+        return Some(SelectArmOp::Reg { src, dst, size });
-+    }
-+    let (mn, rest) = text.split_once(' ')?;
-+    let (lhs, dst) = rest.split_once(',')?;
-+    let lhs = lhs.trim();
-+    let dst = dst.trim();
-+    if !dst.starts_with('%') || dst.contains('(') {
-+        return None;
-+    }
-+    let df = register_family(dst);
-+    if df == REG_NONE || df > REG_GP_MAX {
-+        return None;
-+    }
-+    if mn == "xorl" && lhs == dst && dst == reg32_name(df) {
-+        return Some(SelectArmOp::Imm {
-+            imm: 0,
-+            dst: df,
-+            size: MoveSize::L,
-+            clobbers_flags: true,
-+        });
-+    }
-+    let size = match mn {
-+        "movl" if dst == reg32_name(df) => MoveSize::L,
-+        "movw" if narrow_reg_name(df, MoveSize::W) == Some(dst) => MoveSize::W,
-+        _ => return None,
-+    };
-+    let raw_imm = lhs.strip_prefix('$')?;
-+    let imm = match size {
-+        MoveSize::L => raw_imm.parse::<i32>().ok()?,
-+        MoveSize::W => i32::from(raw_imm.parse::<i16>().ok()?),
-+        MoveSize::B => return None,
-+    };
-+    Some(SelectArmOp::Imm {
-+        imm,
-+        dst: df,
-+        size,
-+        clobbers_flags: false,
-+    })
-+}
-+
- /// Parse a select-arm move `mov{l,w} %src, %dst` into (src family, dst family,
- /// width). Refuses memory operands, immediates, byte width, and any spelling
- /// whose width does not match the mnemonic.
-@@ -15414,11 +15506,12 @@ fn try_fold_select_diamond(
-     if !FLAG_CONDS.contains(&cc) {
-         return false;
-     }
-+    let cc = cc.to_string();
-     let true_label = true_label.to_string();
- 
-     // Producer: the previous significant line must be a pure flag-writing
--    // compare/test. These write no GP register, so the false move's sources
--    // are exactly what the original false path would have read.
-+    // compare/test (or `bt` for CF-only conditions). These write no GP register,
-+    // so the false move's sources are what the original false path observed.
-     let mut p = a;
-     while p > fstart {
-         p -= 1;
-@@ -15437,27 +15530,24 @@ fn try_fold_select_diamond(
-         .next()
-         .unwrap_or("")
-         .to_string();
--    if !matches!(
-+    let prod_ok = matches!(
-         prod_mn.as_str(),
-         "cmpl" | "cmpw" | "cmpb" | "testl" | "testw" | "testb"
--    ) {
-+    ) || (matches!(prod_mn.as_str(), "btl" | "btw")
-+        && matches!(cc.as_str(), "c" | "nc" | "b" | "ae" | "nb" | "nae"));
-+    if !prod_ok {
-         return false;
-     }
- 
--    // b: false arm — mov{l,w} FALSE, %D.
-+    // b: false arm — mov{l,w} FALSE, %D (or xorl %D, %D).
-     let b = next_sig(infos, a + 1, fend);
-     if b >= fend || infos[b].kind == LineKind::InlineAsm {
-         return false;
-     }
--    // `parse_select_arm_mov` yields only Copy fields; no owned copy is needed.
--    let Some((fs, fd, size)) = parse_select_arm_mov(trimmed(store, &infos[b], b)) else {
-+    let Some(false_arm) = parse_select_arm_op(trimmed(store, &infos[b], b)) else {
-         return false;
-     };
--    // %esp is never a select destination (a conditional stack-pointer write is
--    // not something the codegen emits). %ebp IS allowed: the i686 allocator
--    // uses it as a callee-saved GPR when no frame pointer is established, and
--    // the original diamond's `movl X,%ebp` already proves it is a GPR here —
--    // the codegen never homes a select in a live frame pointer.
-+    let (fd, size) = false_arm.dst_and_size();
-     if fd == REG_ESP {
-         return false;
-     }
-@@ -15467,8 +15557,6 @@ fn try_fold_select_diamond(
-     if c >= fend || infos[c].kind != LineKind::Jmp {
-         return false;
-     }
--    // The borrow is converted to an owned label on the next line, so the line
--    // itself never needed a copy.
-     let Some(end_label) = parse_jmp_target(trimmed(store, &infos[c], c)) else {
-         return false;
-     };
-@@ -15491,11 +15579,11 @@ fn try_fold_select_diamond(
-     if e >= fend || infos[e].kind == LineKind::InlineAsm {
-         return false;
-     }
--    // `parse_select_arm_mov` yields only Copy fields; no owned copy is needed.
--    let Some((ts, td, tsize)) = parse_select_arm_mov(trimmed(store, &infos[e], e)) else {
-+    let Some(true_arm) = parse_select_arm_op(trimmed(store, &infos[e], e)) else {
-         return false;
-     };
--    if td != fd || tsize != size || ts == fd {
-+    let (td, tsize) = true_arm.dst_and_size();
-+    if td != fd || tsize != size {
-         return false;
-     }
- 
-@@ -15507,35 +15595,106 @@ fn try_fold_select_diamond(
-     if trimmed(store, &infos[f], f) != format!("{end_label}:") {
-         return false;
-     }
--
--    // The true label must have exactly one reference (this jCC), module-wide.
-+    if (false_arm.clobbers_flags() || true_arm.clobbers_flags())
-+        && flags_live_after(store, infos, f, false)
-+    {
++/// Does this line write ALL 32 bits of register `reg` -- i.e. does it make
++/// the register's previous value dead?
++///
++/// This is the ONE deadness predicate for the windowed scratch proofs in this
++/// file ("is this register still needed after here?"), and it is width-exact,
++/// not spelling-exact.  Two separate copies of this law already drifted apart
++/// once: the narrow-`LoadEbp` defect survived in nine of ten sites after one
++/// was fixed by hand, because each site spelled the match itself.
++///
++/// The defect it closes: `LineKind::LoadEbp` carries its `MoveSize`, and
++/// `movb`/`movw -off(%ebp), %al/%ax` overwrite only bits 7..0 / 15..0, leaving
++/// 31..8 / 31..16 live.  Matched structurally (`LoadEbp { reg, .. } => reg ==
++/// r`) a byte load counted as a dword kill, so a scan stopped early and the
++/// seed constant it was about to delete was still read in full further down.
++///
++/// Per `LineKind`:
++///  * `Move` is only ever `movl %r, %r` -- `parse_reg_to_reg_move` strips the
++///    `movl ` prefix and `dst == src` is spelled `SelfMove` -- so every `Move`
++///    is a full, non-reading dword write.
++///  * `LoadEbp` writes the whole dword only when its `MoveSize` is `L`.
++///    `StoreEbp` writes no register at all.  `movzbl`/`movsbl`/`movzwl`/
++///    `movswl` widen, so they classify as `Other` with a dword `dest_reg`,
++///    not as `LoadEbp`.
++///  * `SetCC %r8` writes the low byte only.
++///  * `Pop` is only ever `popl` (see `classify_line`), so it writes all 32.
++///  * `Other` needs the mnemonic and the trailing operand, because `dest_reg`
++///    alone is not enough: `cmp`/`test`/`bt` and the one-operand forms carry
++///    `REG_NONE`, and a narrowed spelling such as `movb $1, %al` names the
++///    same family while writing one byte.  Only the dword-writing forms count.
++///
++/// Anything else is NOT a kill, so callers keep scanning and a later full
++/// overwrite still proves the value dead.
++fn line_kills_reg(store: &LineStore, infos: &[LineInfo], idx: usize, reg: RegId) -> bool {
++    // `reg` is a real GP family at every caller; the guard also keeps
++    // `REG_NONE` (255) from matching an unclassified line's own `REG_NONE`.
++    if reg > REG_GP_MAX {
 +        return false;
 +    }
-     if label_has_other_ref(store, infos, &true_label, a, d) {
-         return false;
-     }
- 
--    // All guards passed. Build the cmov at the width of the arms.
--    let (src_name, dst_name, suffix) = match size {
--        MoveSize::L => (reg32_name(ts), reg32_name(fd), "l"),
--        MoveSize::W => {
--            let (Some(sn), Some(dn)) = (
--                narrow_reg_name(ts, MoveSize::W),
--                narrow_reg_name(fd, MoveSize::W),
--            ) else {
-+    apply_select_diamond_rewrite(store, infos, (a, b, c, d, e), &cc, false_arm, true_arm)
++    match infos[idx].kind {
++        LineKind::Move { dst, .. } => dst == reg,
++        LineKind::LoadEbp { reg: r, size, .. } => r == reg && size == MoveSize::L,
++        LineKind::Pop { reg: r } => r == reg,
++        LineKind::Other { dest_reg } => {
++            if dest_reg != reg {
++                return false;
++            }
++            let line = trimmed(store, &infos[idx], idx);
++            let mn = line.split_ascii_whitespace().next().unwrap_or("");
++            matches!(
++                mn,
++                "movl" | "movzbl" | "movzwl" | "movsbl" | "movswl" | "leal"
++            ) && line.ends_with(reg32_name(reg))
++        }
++        _ => false,
++    }
 +}
 +
-+fn apply_select_diamond_rewrite(
-+    store: &mut LineStore,
-+    infos: &mut [LineInfo],
-+    (a, b, c, d, e): (usize, usize, usize, usize, usize),
-+    cc: &str,
-+    false_arm: SelectArmOp,
-+    true_arm: SelectArmOp,
-+) -> bool {
-+    let (fd, size) = false_arm.dst_and_size();
-+    let reg_and_dst = |r: RegId| -> Option<(&'static str, &'static str, &'static str)> {
-+        match size {
-+            MoveSize::L => Some((reg32_name(r), reg32_name(fd), "l")),
-+            MoveSize::W => Some((
-+                narrow_reg_name(r, MoveSize::W)?,
-+                narrow_reg_name(fd, MoveSize::W)?,
-+                "w",
-+            )),
-+            MoveSize::B => None,
-+        }
-+    };
-+    let (new_b, new_c): (Option<String>, String) = match (false_arm, true_arm) {
-+        (SelectArmOp::Reg { src: fs, .. }, SelectArmOp::Reg { src: ts, .. }) => {
-+            if ts == fd {
-+                return false;
-+            }
-+            let Some((src_name, dst_name, suffix)) = reg_and_dst(ts) else {
-+                return false;
-+            };
-+            if fs == fd {
-+                infos[b].kind = LineKind::Nop;
-+            }
-+            (None, format!("    cmov{cc}{suffix} {src_name}, {dst_name}"))
-+        }
-+        (SelectArmOp::Imm { imm: f_imm, .. }, SelectArmOp::Reg { src: ts, .. }) => {
-+            if ts == fd {
-+                return false;
-+            }
-+            let Some((src_name, dst_name, suffix)) = reg_and_dst(ts) else {
-+                return false;
-+            };
-+            (
-+                Some(format!("    mov{suffix} ${f_imm}, {dst_name}")),
-+                format!("    cmov{cc}{suffix} {src_name}, {dst_name}"),
-+            )
-+        }
-+        (SelectArmOp::Reg { src: fs, .. }, SelectArmOp::Imm { imm: t_imm, .. }) => {
-+            if fs == fd {
-+                return false;
-+            }
-+            let Some(inv_cc) = invert_select_cc(cc) else {
-+                return false;
-+            };
-+            let Some((src_name, dst_name, suffix)) = reg_and_dst(fs) else {
-                 return false;
-             };
--            (sn, dn, "w")
-+            (
-+                Some(format!("    mov{suffix} ${t_imm}, {dst_name}")),
-+                format!("    cmov{inv_cc}{suffix} {src_name}, {dst_name}"),
-+            )
-+        }
-+        (SelectArmOp::Imm { imm: f_imm, .. }, SelectArmOp::Imm { imm: t_imm, .. }) => {
-+            if size != MoveSize::L || !((f_imm == 0 && t_imm == 1) || (f_imm == 1 && t_imm == 0)) {
-+                return false;
-+            }
-+            let Some(byte_dst) = narrow_reg_name(fd, MoveSize::B) else {
-+                return false;
-+            };
-+            let set_cc = if f_imm == 0 {
-+                cc
-+            } else {
-+                let Some(inv) = invert_select_cc(cc) else {
-+                    return false;
-+                };
-+                inv
-+            };
-+            let dst_name = reg32_name(fd);
-+            (
-+                Some(format!("    movl $0, {dst_name}")),
-+                format!("    set{set_cc} {byte_dst}"),
-+            )
-         }
--        MoveSize::B => return false,
-     };
--    let cmov = format!("    cmov{cc}{suffix} {src_name}, {dst_name}");
--
--    // Rewrite: drop the jCC, keep (or drop a self-move) false arm, turn the
--    // jmp into the cmov, drop the true label and true arm, keep the join.
-     infos[a].kind = LineKind::Nop;
--    if fs == fd {
--        infos[b].kind = LineKind::Nop;
-+    if let Some(b_str) = new_b {
-+        store.replace(b, b_str);
-+        infos[b] = classify_line_ctx(store.get(b), infos[b].ebp_gpr);
-     }
--    store.replace(c, cmov);
-+    store.replace(c, new_c);
-     infos[c] = classify_line_ctx(store.get(c), infos[c].ebp_gpr);
-     infos[d].kind = LineKind::Nop;
-     infos[e].kind = LineKind::Nop;
-@@ -17602,6 +17761,32 @@ mod tests {
+ /// Get the 32-bit register name for a family ID.
+ fn reg32_name(id: RegId) -> &'static str {
+     match id {
+@@ -1824,13 +1881,7 @@ fn combined_local_pass(store: &mut LineStore, infos: &mut [LineInfo]) -> bool {
+                                         break;
+                                     }
+                                     let s2 = trimmed(store, &infos[k], k);
+-                                    let written = match infos[k].kind {
+-                                        LineKind::Other { dest_reg } => dest_reg == c_reg,
+-                                        LineKind::Move { dst, .. } => dst == c_reg,
+-                                        LineKind::LoadEbp { reg, .. } => reg == c_reg,
+-                                        LineKind::SetCC { reg } => reg == c_reg,
+-                                        _ => false,
+-                                    };
++                                    let written = line_kills_reg(store, infos, k, c_reg);
+                                     if written && !line_reads_dest_source(s2, c_reg) {
+                                         dead = true;
+                                         break;
+@@ -1920,13 +1971,7 @@ fn combined_local_pass(store: &mut LineStore, infos: &mut [LineInfo]) -> bool {
+                             break;
+                         }
+                         let s2 = trimmed(store, &infos[k], k);
+-                        let written = match infos[k].kind {
+-                            LineKind::Other { dest_reg } => dest_reg == t_reg,
+-                            LineKind::Move { dst, .. } => dst == t_reg,
+-                            LineKind::LoadEbp { reg, .. } => reg == t_reg,
+-                            LineKind::SetCC { reg } => reg == t_reg,
+-                            _ => false,
+-                        };
++                        let written = line_kills_reg(store, infos, k, t_reg);
+                         if written && !line_reads_dest_source(s2, t_reg) {
+                             dead = true;
+                             break;
+@@ -2006,13 +2051,7 @@ fn combined_local_pass(store: &mut LineStore, infos: &mut [LineInfo]) -> bool {
+                             break;
+                         }
+                         let s = trimmed(store, &infos[k], k);
+-                        let written = match infos[k].kind {
+-                            LineKind::Other { dest_reg } => dest_reg == lreg,
+-                            LineKind::Move { dst, .. } => dst == lreg,
+-                            LineKind::LoadEbp { reg, .. } => reg == lreg,
+-                            LineKind::SetCC { reg } => reg == lreg,
+-                            _ => false,
+-                        };
++                        let written = line_kills_reg(store, infos, k, lreg);
+                         if written && !line_reads_dest_source(s, lreg) {
+                             dead = true;
+                             break;
+@@ -2128,13 +2167,7 @@ fn combined_local_pass(store: &mut LineStore, infos: &mut [LineInfo]) -> bool {
+                                         dead = true;
+                                         break;
+                                     }
+-                                    let written = match infos[k].kind {
+-                                        LineKind::Other { dest_reg } => dest_reg == REG_EAX,
+-                                        LineKind::Move { dst, .. } => dst == REG_EAX,
+-                                        LineKind::LoadEbp { reg, .. } => reg == REG_EAX,
+-                                        LineKind::SetCC { reg } => reg == REG_EAX,
+-                                        _ => false,
+-                                    };
++                                    let written = line_kills_reg(store, infos, k, REG_EAX);
+                                     if written && !line_reads_dest_source(s, REG_EAX) {
+                                         dead = true;
+                                         break;
+@@ -2191,13 +2224,7 @@ fn combined_local_pass(store: &mut LineStore, infos: &mut [LineInfo]) -> bool {
+                                     break;
+                                 }
+                                 let s = trimmed(store, &infos[k], k);
+-                                let written = match infos[k].kind {
+-                                    LineKind::Other { dest_reg } => dest_reg == REG_EAX,
+-                                    LineKind::Move { dst, .. } => dst == REG_EAX,
+-                                    LineKind::LoadEbp { reg, .. } => reg == REG_EAX,
+-                                    LineKind::SetCC { reg } => reg == REG_EAX,
+-                                    _ => false,
+-                                };
++                                let written = line_kills_reg(store, infos, k, REG_EAX);
+                                 if written && !line_reads_dest_source(s, REG_EAX) {
+                                     dead = true;
+                                     break;
+@@ -2264,13 +2291,7 @@ fn combined_local_pass(store: &mut LineStore, infos: &mut [LineInfo]) -> bool {
+                                     break;
+                                 }
+                                 let s = trimmed(store, &infos[k], k);
+-                                let written = match infos[k].kind {
+-                                    LineKind::Other { dest_reg } => dest_reg == REG_EAX,
+-                                    LineKind::Move { dst, .. } => dst == REG_EAX,
+-                                    LineKind::LoadEbp { reg, .. } => reg == REG_EAX,
+-                                    LineKind::SetCC { reg } => reg == REG_EAX,
+-                                    _ => false,
+-                                };
++                                let written = line_kills_reg(store, infos, k, REG_EAX);
+                                 if written && !line_reads_dest_source(s, REG_EAX) {
+                                     dead = true;
+                                     break;
+@@ -2331,13 +2352,7 @@ fn combined_local_pass(store: &mut LineStore, infos: &mut [LineInfo]) -> bool {
+                                 break;
+                             }
+                             let s2 = trimmed(store, &infos[k], k);
+-                            let written = match infos[k].kind {
+-                                LineKind::Other { dest_reg } => dest_reg == REG_EAX,
+-                                LineKind::Move { dst, .. } => dst == REG_EAX,
+-                                LineKind::LoadEbp { reg, .. } => reg == REG_EAX,
+-                                LineKind::SetCC { reg } => reg == REG_EAX,
+-                                _ => false,
+-                            };
++                            let written = line_kills_reg(store, infos, k, REG_EAX);
+                             if written && !line_reads_dest_source(s2, REG_EAX) {
+                                 dead = true;
+                                 break;
+@@ -2418,13 +2433,7 @@ fn combined_local_pass(store: &mut LineStore, infos: &mut [LineInfo]) -> bool {
+                                                 break;
+                                             }
+                                             let s2 = trimmed(store, &infos[m], m);
+-                                            let written = match infos[m].kind {
+-                                                LineKind::Other { dest_reg } => dest_reg == REG_EAX,
+-                                                LineKind::Move { dst, .. } => dst == REG_EAX,
+-                                                LineKind::LoadEbp { reg, .. } => reg == REG_EAX,
+-                                                LineKind::SetCC { reg } => reg == REG_EAX,
+-                                                _ => false,
+-                                            };
++                                            let written = line_kills_reg(store, infos, m, REG_EAX);
+                                             if written && !line_reads_dest_source(s2, REG_EAX) {
+                                                 dead = true;
+                                                 break;
+@@ -8355,13 +8364,7 @@ fn fuse_setcc_branch(store: &mut LineStore, infos: &mut [LineInfo]) -> bool {
+                 if is_cond_jcc(s3) {
+                     break;
+                 }
+-                let written = match infos[k2].kind {
+-                    LineKind::Other { dest_reg } => dest_reg == c,
+-                    LineKind::Move { dst, .. } => dst == c,
+-                    LineKind::LoadEbp { reg, .. } => reg == c,
+-                    LineKind::SetCC { reg } => reg == c,
+-                    _ => false,
+-                };
++                let written = line_kills_reg(store, infos, k2, c);
+                 if written && !line_reads_dest_source(s3, c) {
+                     dead = true;
+                     break;
+@@ -15949,23 +15952,12 @@ fn find_dead_scratch_after(
+                 }
+                 break;
+             }
+-            let full_overwrite = match infos[idx].kind {
+-                LineKind::Move { dst, src } => dst == cand && src != cand,
+-                LineKind::LoadEbp {
+-                    reg,
+-                    size: MoveSize::L,
+-                    ..
+-                }
+-                | LineKind::Pop { reg } => reg == cand,
+-                LineKind::Other { dest_reg } if dest_reg == cand => {
+-                    let mn = line.split_ascii_whitespace().next().unwrap_or("");
+-                    matches!(
+-                        mn,
+-                        "movl" | "movzbl" | "movzwl" | "movsbl" | "movswl" | "leal"
+-                    ) && line.ends_with(reg32_name(cand))
+-                }
+-                _ => false,
+-            };
++            // `line_kills_reg` is the one deadness predicate: a
++            // full-width, non-reading write. A self-copy is not a kill, and it
++            // cannot arrive here as `Move { dst, src }` with `dst == src` --
++            // `classify_line` spells that `SelfMove` -- so there is no
++            // separate case for it.
++            let full_overwrite = line_kills_reg(store, infos, idx, cand);
+             if full_overwrite {
+                 return Some(cand);
+             }
+@@ -18154,6 +18146,141 @@ mod tests {
          assert!(!out.contains("movl %eax, %eax"), "{out}");
      }
  
++    /// Run the whole text peephole pipeline on a fragment, the way the
++    /// driver does.
++    fn run_peephole(asm: &str) -> String {
++        peephole_optimize(asm.to_string())
++    }
++
++    /// `line_kills_reg` is the ONE deadness predicate for every windowed
++    /// scanner in this file, so it is held to the full width contract here:
++    /// a partial write (`movb`/`movw`, `setcc`) is never a kill, a full dword
++    /// write with no read is, and a line that writes nothing is neither.
 +    #[test]
-+    fn select_diamond_bt_and_imm_arms_fold() {
-+        // CF-producing `btl` + `(Reg, Imm)` arm -> `movl $t_imm, %D; cmov{!cc} %fs, %D`.
-+        let bt_reg_imm = "f:\n    btl %ecx, %edx\n    jb .Lt\n    movl %esi, %eax\n    jmp .Le\n.Lt:\n    movl $42, %eax\n.Le:\n    ret\n";
-+        let out = run_cmov_fold(bt_reg_imm);
-+        assert!(out.contains("movl $42, %eax"), "{out}");
-+        assert!(out.contains("cmovael %esi, %eax"), "{out}");
++    fn line_kills_reg_is_width_exact_for_every_kind() {
++        let case = |asm: &str, reg: RegId| {
++            let store = LineStore::new(asm.to_string());
++            // `classify_all`, not a bare `classify_line` map, so the test sees
++            // exactly the classification the passes see, including the
++            // frame-proof context that decides `ebp_gpr`.
++            let infos = classify_all(&store);
++            line_kills_reg(&store, &infos, 0, reg)
++        };
 +
-+        // `xorl %eax, %eax` zero arm + register arm -> `movl $0, %eax; cmovg %ebx, %eax`.
-+        let xor_zero = "f:\n    cmpl %esi, %ebx\n    jg .Lt\n    xorl %eax, %eax\n    jmp .Le\n.Lt:\n    movl %ebx, %eax\n.Le:\n    ret\n";
-+        let out2 = run_cmov_fold(xor_zero);
-+        assert!(out2.contains("movl $0, %eax"), "{out2}");
-+        assert!(out2.contains("cmovgl %ebx, %eax"), "{out2}");
++        // Full-width, non-reading writes ARE kills.
++        assert!(case("    movl %ecx, %eax", REG_EAX), "register move");
++        assert!(case("    movl -8(%ebp), %eax", REG_EAX), "dword slot load");
++        assert!(case("    popl %eax", REG_EAX), "popl");
++        assert!(
++            case("    movzbl -8(%ebp), %eax", REG_EAX),
++            "movzbl writes all 32 bits"
++        );
++        assert!(
++            case("    movswl -8(%ebp), %eax", REG_EAX),
++            "movswl writes all 32 bits"
++        );
++        assert!(
++            case("    leal -8(%ebp), %eax", REG_EAX),
++            "leal writes all 32 bits"
++        );
++        assert!(case("    movl $1, %eax", REG_EAX), "immediate into dword");
 +
-+        // Boolean `(0, 1)` diamond on byte-addressable GPR -> `movl $0, %eax; setb %al`.
-+        let bool_bt = "f:\n    btl %ecx, %edx\n    jb .Lt\n    movl $0, %eax\n    jmp .Le\n.Lt:\n    movl $1, %eax\n.Le:\n    ret\n";
-+        let out3 = run_cmov_fold(bool_bt);
-+        assert!(out3.contains("movl $0, %eax"), "{out3}");
-+        assert!(out3.contains("setb %al"), "{out3}");
++        // Partial writes are NOT kills: the upper bytes stay live, which is
++        // the exact defect this predicate exists to prevent.
++        assert!(
++            !case("    movw -8(%ebp), %ax", REG_EAX),
++            "movw keeps 31..16"
++        );
++        assert!(!case("    movb -8(%ebp), %al", REG_EAX), "movb keeps 31..8");
++        assert!(
++            !case("    movb $1, %al", REG_EAX),
++            "a narrowed immediate is not a dword write"
++        );
++        assert!(!case("    setne %al", REG_EAX), "setcc writes one byte");
 +
-+        // `btl` leaves ZF undefined, so `je` after `btl` must NOT fold.
-+        let bt_zf = "f:\n    btl %ecx, %edx\n    je .Lt\n    movl %esi, %eax\n    jmp .Le\n.Lt:\n    movl %ebx, %eax\n.Le:\n    ret\n";
-+        let out4 = run_cmov_fold(bt_zf);
-+        assert!(!out4.contains("cmov"), "{out4}");
++        // Lines that write no register at all.
++        assert!(
++            !case("    testl %eax, %eax", REG_EAX),
++            "testl writes nothing"
++        );
++        assert!(!case("    cmpl $1, %eax", REG_EAX), "cmpl writes nothing");
++        assert!(
++            !case("    movl %eax, -8(%ebp)", REG_EAX),
++            "a STORE writes no register"
++        );
++
++        // The condition is per register, not per line.
++        assert!(
++            !case("    movl -8(%ebp), %eax", REG_ECX),
++            "a different register is untouched"
++        );
++
++        // `REG_NONE` (255) must never match an unclassified line's own
++        // `REG_NONE` dest, nor be treated as a live GP family.
++        assert!(!case("    nop", REG_NONE));
++        assert!(!case("", REG_NONE));
++    }
++
++    /// The constant-into-cmp fold (`movl $I,%C; cmpl %C,%R` -> `cmpl $I,%R`)
++    /// DELETES the `movl`, so it may fire only when `%C` is provably dead. The
++    /// deadness scan walks forward until something reads `%C`, and a PARTIAL
++    /// write must not stop it early: `movb slot,%cl` leaves bits 31..8 of
++    /// `%ecx` holding the seed constant the fold just deleted.
++    ///
++    /// Before the shared `line_kills_reg` predicate the scan matched
++    /// `LineKind::LoadEbp { reg, .. }` structurally, ignoring `size`. With the
++    /// narrow store below it therefore reported `%ecx` dead and this sequence
++    ///
++    ///     movl $42, %ecx
++    ///     cmpl %ecx, %eax
++    ///     movb -8(%ebp), %cl
++    ///     movl %ecx, (%esi)     <- must store 42
++    ///
++    /// shipped as `cmpl $42,%eax; movb ...; incl %eax; movl %ecx,(%esi)` with
++    /// the seed gone, i.e. it stored whatever `%ecx` happened to hold. This
++    /// test fails on that build and passes on this one; the store is what
++    /// makes the difference observable, since no copy propagation can remove
++    /// it and the value is live.
++    ///
++    /// The frame prologue matters: only then does `%ebp` serve as the frame
++    /// pointer and `-8(%ebp)` classify as `LoadEbp` (otherwise the load is an
++    /// indirect access through a data register that happens to be `%ebp`).
++    #[test]
++    fn constant_cmp_fold_needs_a_full_width_kill_not_a_narrow_one() {
++        let prologue = "    pushl %ebp\n    movl %esp, %ebp\n    subl $16, %esp\n";
++        let body = |overwrite: &str| {
++            format!(
++                "f:\n.cfi_startproc\n{prologue}    movl $42, %ecx\n    cmpl %ecx, %eax\n    {overwrite}\n    addl $1, %eax\n    movl %ecx, (%esi)\n    ret\n.cfi_endproc\n"
++            )
++        };
++
++        // Positive control: a DWORD slot load does kill `%ecx`, so the fold
++        // fires and the seed may go. This proves the scan still works.
++        let dword = run_peephole(&body("movl -8(%ebp), %ecx"));
++        assert!(
++            dword.contains("cmpl $42, %eax"),
++            "a dword kill must let the fold fire: {dword}"
++        );
++        assert!(
++            !dword.contains("movl $42, %ecx"),
++            "the seed is dead after a dword load: {dword}"
++        );
++
++        // The defect: a byte or word write does NOT kill the dword, and `%ecx`
++        // is read in full afterwards, so the seed must survive.
++        for narrow in ["movb -8(%ebp), %cl", "movw -8(%ebp), %cx"] {
++            let out = run_peephole(&body(narrow));
++            assert!(
++                out.contains("movl $42, %ecx"),
++                "{narrow} must not be taken for a 32-bit kill: {out}"
++            );
++            assert!(
++                out.contains("movl %ecx, (%esi)"),
++                "the live store must survive: {out}"
++            );
++        }
 +    }
 +
      #[test]
-     fn select_diamond_true_equals_dest_is_refused() {
-         // TRUE == %D: after the false move writes %D, cmov %D,%D would read
-diff --git a/src/backend/x86/codegen/peephole/passes/return_home.rs b/src/backend/x86/codegen/peephole/passes/return_home.rs
-index 2f587d14..16b5177e 100644
---- a/src/backend/x86/codegen/peephole/passes/return_home.rs
-+++ b/src/backend/x86/codegen/peephole/passes/return_home.rs
-@@ -145,6 +145,72 @@ fn imm_disp(text: &str) -> Option<i64> {
-     body.parse::<i64>().ok()
+     fn select_diamond_bt_and_imm_arms_fold() {
+         // CF-producing `btl` + `(Reg, Imm)` arm -> `movl $t_imm, %D; cmov{!cc} %fs, %D`.
+diff --git a/tests/correctness/run_correctness.py b/tests/correctness/run_correctness.py
+index d232b43b..f1adc9c9 100644
+--- a/tests/correctness/run_correctness.py
++++ b/tests/correctness/run_correctness.py
+@@ -142,6 +142,117 @@ int main(void){
  }
+ """
  
-+/// Re-issue defined bit-count (`tzcnt`/`lzcnt`/`popcnt`) or three-address GP
-+/// (`bzhi`/`andn`/`shlx`/`shrx`/`sarx`/`rorx`/`bextr`/`pdep`/`pext`/3-op
-+/// `imul`) roots directly into `%rax`/`%eax`.
-+fn reissue_count_or_vex3_root(
-+    mnem: &str,
-+    src: &str,
-+    natural_tier: usize,
-+    dst_tier: usize,
-+    force_32: bool,
-+) -> Option<String> {
-+    if matches!(
-+        mnem,
-+        "tzcntl" | "tzcntq" | "lzcntl" | "lzcntq" | "popcntl" | "popcntq"
-+    ) {
-+        let is_q = mnem.ends_with('q');
-+        let expected_tier = usize::from(!is_q);
-+        if natural_tier != expected_tier || src.contains(',') {
-+            return None;
-+        }
-+        if is_q && plain_gp_operand(src).is_some_and(|f| width_tier(src, f) == Some(1)) {
-+            return None;
-+        }
-+        if !is_q && plain_gp_operand(src).is_some_and(|f| width_tier(src, f) == Some(0)) {
-+            return None;
-+        }
-+        // Even under `force_32`, a 64-bit `q`-form count lies in `[0, 64]`, so
-+        // `%rax` already has bits 63..32 == 0 without a truncating `movl`.
-+        return Some(format!("    {mnem} {src}, {}", rax_alias(expected_tier)));
-+    }
-+    if matches!(
-+        mnem,
-+        "bzhil"
-+            | "bzhiq"
-+            | "andnl"
-+            | "andnq"
-+            | "shlxl"
-+            | "shlxq"
-+            | "shrxl"
-+            | "shrxq"
-+            | "sarxl"
-+            | "sarxq"
-+            | "rorxl"
-+            | "rorxq"
-+            | "bextrl"
-+            | "bextrq"
-+            | "pdepl"
-+            | "pdepq"
-+            | "pextl"
-+            | "pextq"
-+            | "imull"
-+            | "imulq"
-+    ) && src.contains(',')
-+    {
-+        if mnem.starts_with("imul") && !src.trim_ascii_start().starts_with('$') {
-+            return None;
-+        }
-+        let is_q = mnem.ends_with('q');
-+        let expected_tier = usize::from(!is_q);
-+        if natural_tier != expected_tier || (force_32 && is_q) {
-+            return None;
-+        }
-+        return Some(format!("    {mnem} {src}, {}", rax_alias(dst_tier)));
-+    }
-+    None
++# ── Constant-fold / codegen self-consistency ────────────────────────────────
++# A translation unit must hold ONE value per expression. Each program below
++# computes a shift twice: with a literal count the folder can see, and with the
++# same count behind a `volatile` so it reaches the emitter. The two must agree.
++#
++# The counts are strictly inside the DEFINED range for the operation width
++# (after integer promotion), so the program's result is fully specified by C
++# and every conforming compiler must produce it. Counts outside that range are
++# undefined -- GCC 16.2, Clang 23.1.5 and ICX 2026.2 all deliberately fold
++# `3u << 33` to 0 while masking a runtime count to 5 bits and computing 6, so
++# such a case discriminates nothing and would only pin lccc to one arbitrary
++# choice. That is exactly why `BitTest`/`BitSet`/`BitClear`, whose *result* is
++# well-defined at any index, are specified as `index mod W` and tested for it
++# (`bit_test_index_is_taken_modulo_the_width`); `Shl` is not, and must not be.
++_SHIFT_SELF_CONSISTENCY_SRC = r"""
++#include <stdio.h>
++#include <stdint.h>
++
++static int bad;
++
++/* 32/64-bit operands: the loop bound IS the defined range, so every iteration
++   is a well-defined shift that must agree with the folded form. */
++#define WIDE(TY)                                                              \
++    do {                                                                      \
++        for (unsigned n = 0; n < (unsigned)sizeof(TY) * 8u; n++) {            \
++            volatile unsigned vn = n;                                         \
++            volatile TY vx = (TY)0x9E3779B97F4A7C15ull;                       \
++            TY x = (TY)0x9E3779B97F4A7C15ull;                                 \
++            TY f = (TY)(x << n), e = (TY)(vx << vn);                          \
++            if (f != e) { printf("SHL %s n=%u\n", #TY, n); bad++; }          \
++            f = (TY)((TY)((uint64_t)x >> n)); e = (TY)((TY)((uint64_t)vx >> vn)); \
++            if (f != e) { printf("SHR %s n=%u\n", #TY, n); bad++; }          \
++        }                                                                     \
++    } while (0)
++
++/* Sub-int operands promote to int, so counts 0..30 are defined for every one of
++   these types and the narrow result must agree too (this is the path that
++   folds at I8/I16 widths). */
++#define NARROW(TY)                                                            \
++    do {                                                                      \
++        for (unsigned n = 0; n < 31u; n++) {                                  \
++            volatile unsigned vn = n;                                         \
++            volatile TY vx = (TY)0x9E3779B97F4A7C15ull;                       \
++            TY x = (TY)0x9E3779B97F4A7C15ull;                                 \
++            unsigned f = (unsigned)(TY)(x << n);                              \
++            unsigned e = (unsigned)(TY)(vx << vn);                            \
++            if (f != e) { printf("NSHL %s n=%u %u %u\n", #TY, n, f, e); bad++; } \
++            f = (unsigned)(TY)(x >> n); e = (unsigned)(TY)(vx >> vn);         \
++            if (f != e) { printf("NSHR %s n=%u %u %u\n", #TY, n, f, e); bad++; } \
++        }                                                                     \
++    } while (0)
++
++int main(void) {
++    bad = 0;
++    WIDE(uint32_t); WIDE(int32_t); WIDE(uint64_t); WIDE(int64_t);
++    NARROW(uint8_t); NARROW(uint16_t); NARROW(int8_t); NARROW(int16_t);
++    if (bad) { printf("shift-self-consistency: %d MISMATCH(ES)\n", bad); return 1; }
++    printf("shift-self-consistency: OK\n");
++    return 0;
++}
++"""
++
++# `x & ~(1u << c)` is a single-bit CLEAR. The fold used to rewrite it to
++# `Bzhi(x, c)`, which is `x & ((1u << c) - 1)` -- the exact complement -- so
++# the bits at or above c survived in source and were dropped by the fold. The
++# low-bits shape is the positive control: it must still become BZHI.
++_BIT_CLEAR_VS_LOW_MASK_SRC = r"""
++#include <stdio.h>
++#include <stdint.h>
++
++__attribute__((noinline)) static uint32_t clear_bits(uint32_t x, unsigned c) {
++    return x & ((1u << c) ^ 0xFFFFFFFFu);
++}
++__attribute__((noinline)) static uint32_t keep_low(uint32_t x, unsigned c) {
++    return x & ((1u << c) - 1u);
 +}
 +
- /// Re-issue `root` with `%rax` as the destination, or `None` when the root
- /// needs more than the one instruction the return copy is worth.  `text` is the
- /// root line without any trailing comment; `d_fam` is the chain family.
-@@ -227,35 +293,16 @@ fn reissue_root(text: &str, d_fam: RegId, force_32: bool) -> Option<String> {
-         return Some(format!("    {out_mnem} {out_src}, {}", rax_alias(dst_tier)));
-     }
- 
--    // Trailing-zero count: a three-address bit-scan written fresh from the
--    // source and defined for every input (tzcnt answers the operand width
--    // when the source is 0), so relocating its destination to the return
--    // alias is the same operation -- `tzcntl %edi, %esi; movl %esi, %eax`
--    // becomes `tzcntl %edi, %eax`. `bsf` stays out: its destination is
--    // architecturally undefined for a zero source, so the destination
--    // register would be observable; `lzcnt`/`bsr` have no demand-gate
--    // evidence yet.
--    if matches!(mnem, "tzcntl" | "tzcntq") {
--        // Width-down (`force_32`) may relabel only the 32-bit count: a
--        // `tzcntq` answer is NOT the low 32 bits of itself (when the low
--        // half is zero the count lives in the upper half), so `tzcntq`
--        // declines instead of becoming a `tzcntl` of the low half. A
--        // `tzcntl` root already answers in [0, 32], which fits every
--        // truncating copy. Source spellings must agree with the mnemonic;
--        // native codegen always produces those, so a disagreement is a
--        // fail-closed decline rather than a rewrite.
--        if mnem == "tzcntq" {
--            if force_32 {
--                return None;
--            }
--            if plain_gp_operand(src).is_some_and(|f| width_tier(src, f) == Some(1)) {
--                return None;
--            }
--        } else if plain_gp_operand(src).is_some_and(|f| width_tier(src, f) == Some(0)) {
--            return None;
--        }
--        let out_mnem = if force_32 { "tzcntl" } else { mnem };
--        return Some(format!("    {out_mnem} {src}, {}", rax_alias(dst_tier)));
-+    // Defined bit-count roots (`tzcnt`, `lzcnt`, `popcnt`): all three write
-+    // their destination fresh after reading their source and answer in
-+    // `[0, width]` for every input (`bsf`/`bsr` stay out because a zero source
-+    // leaves their destination architecturally undefined). Crucially, even a
-+    // 64-bit `q`-form count lies in `[0, 64]`, so bits 63..32 of its 64-bit
-+    // result are architecturally zero — re-issuing `tzcntq %rdi, %r9; movl
-+    // %r9d, %eax` (`force_32`) as `tzcntq %rdi, %rax` produces the exact same
-+    // 64-bit `%rax` image as the truncating 32-bit return copy.
-+    if let Some(out) = reissue_count_or_vex3_root(mnem, src, natural_tier, dst_tier, force_32) {
-+        return Some(out);
-     }
- 
-     // FP -> integer truncation: written fresh from an XMM register or memory
-@@ -1405,6 +1452,32 @@ mod tests {
-         assert!(out.contains("addq $5, %rax"), "middle renamed:\n{out}");
-     }
- 
-+    #[test]
-+    fn bmi2_and_bit_count_roots_retarget_into_return_register() {
-+        let bzhi = run_home(&frame(concat!(
-+            "    bzhiq %rsi, %rax, %r9\n",
-+            "    movq %r9, %rax\n",
-+            "    ret\n",
-+        )));
-+        assert!(bzhi.contains("bzhiq %rsi, %rax, %rax"), "{bzhi}");
-+        assert!(!bzhi.contains("movq %r9, %rax"), "{bzhi}");
-+
-+        let lz64_ret_i32 = run_home(&frame(concat!(
-+            "    lzcntq %rdi, %r9\n",
-+            "    movl %r9d, %eax\n",
-+            "    ret\n",
-+        )));
-+        assert!(lz64_ret_i32.contains("lzcntq %rdi, %rax"), "{lz64_ret_i32}");
-+        assert!(!lz64_ret_i32.contains("movl %r9d, %eax"), "{lz64_ret_i32}");
-+
-+        let bzhi_trunc = run_home(&frame(concat!(
-+            "    bzhiq %rsi, %rdi, %r9\n",
-+            "    movl %r9d, %eax\n",
-+            "    ret\n",
-+        )));
-+        assert!(bzhi_trunc.contains("movl %r9d, %eax"), "{bzhi_trunc}");
++int main(void) {
++    static const uint32_t xs[] = {0u, 1u, 2u, 0x80000000u, 0xFFFFFFFFu,
++                                  0xA5A5A5A5u, 0x00FF00FFu, 0x12345678u};
++    for (unsigned i = 0; i < sizeof xs / sizeof *xs; i++) {
++        for (unsigned c = 0; c < 32; c++) {
++            uint32_t x = xs[i];
++            uint32_t want_clear = x & ~(1u << (c & 31));
++            uint32_t want_low = x & ((1u << (c & 31)) - 1u);
++            uint32_t got_clear = clear_bits(x, c);
++            uint32_t got_low = keep_low(x, c);
++            if (got_clear != want_clear) {
++                printf("CLEAR MISMATCH x=%08x c=%u got=%08x want=%08x\n",
++                       x, c, got_clear, want_clear);
++                return 1;
++            }
++            if (got_low != want_low) {
++                printf("LOW MISMATCH x=%08x c=%u got=%08x want=%08x\n",
++                       x, c, got_low, want_low);
++                return 1;
++            }
++        }
 +    }
++    printf("bit-clear-vs-low-mask: OK\n");
++    return 0;
++}
++"""
 +
-     #[test]
-     fn the_skip_key_disables_the_pass_in_the_pipeline() {
-         use super::super::super::peephole_optimize;
--- 
-2.47.3
-
-
-From 888a2166bb76d7bc1a2d8df292214fcbfa0e7302 Mon Sep 17 00:00:00 2001
-From: arena-agent <297053741+arena-agent@users.noreply.github.com>
-Date: Thu, 3 Dec 2026 03:14:53 +0000
-Subject: [PATCH 2/4] Collapse side-effect-free finite affine counting loops to
- closed form
-
-Add passes::loop_closed_form before cfg_simplify2 in the main optimization
-fixpoint to prove exact back-edge trip counts in modular 2^w arithmetic for
-innermost pure 1-block (do-while) and 2-block (while) counting loops,
-including truncated exit compares (Cast(iv_next) < const). Materialize the
-closed-form counter values in the preheader and redirect it straight to the
-loop exit, cutting count_observations.c::main runtime on Xeon from 42.42ms to
-0.56ms (matching GCC 16.2) and shrinking main across all four targets.
----
- src/passes/loop_closed_form.rs | 886 +++++++++++++++++++++++++++++++++
- src/passes/mod.rs              |  18 +
- 2 files changed, 904 insertions(+)
- create mode 100644 src/passes/loop_closed_form.rs
-
-diff --git a/src/passes/loop_closed_form.rs b/src/passes/loop_closed_form.rs
++TEST_ADDITIONS = [
++    ("shift_self_consistency", _SHIFT_SELF_CONSISTENCY_SRC, ["-O2"], None),
++    ("shift_self_consistency_o0", _SHIFT_SELF_CONSISTENCY_SRC, ["-O0"], None),
++    ("bit_clear_vs_low_mask", _BIT_CLEAR_VS_LOW_MASK_SRC, ["-O2"], None),
++    ("bit_clear_vs_low_mask_o3", _BIT_CLEAR_VS_LOW_MASK_SRC, ["-O3"], None),
++]
++
+ TESTS = [
+     # ── Integer edge cases ──────────────────────────────────────────────
+     ("int_overflow_signed", r'''
+@@ -1415,8 +1526,7 @@ main (void)
+   return 0;
+ }
+     ''', [], None),
+-]
+-
++] + TEST_ADDITIONS
+ # Multi-file test (handled specially)
+ MULTI_FILE_A = r'''
+ int add(int a, int b) { return a + b; }
+diff --git a/tests/regression/i686_narrow_ebp_load_is_not_a_dword_kill.c b/tests/regression/i686_narrow_ebp_load_is_not_a_dword_kill.c
 new file mode 100644
-index 00000000..8e716676
+index 00000000..4ddcd88c
 --- /dev/null
-+++ b/src/passes/loop_closed_form.rs
-@@ -0,0 +1,886 @@
-+//! Closed-form exit-value replacement for pure finite affine counting loops.
-+//!
-+//! When earlier optimization passes (inlining, `bit_idioms`, `simplify`, `dce`)
-+//! fold the body of a benchmark or driver loop down to pure integer counter
-+//! updates (`sum += k`, `i += s`) with no memory accesses, calls, volatile
-+//! operations, or inline assembly, leaving the O(N) loop intact wastes tens of
-+//! milliseconds executing `N` scalar increments at runtime (for example,
-+//! `count_observations.c::main`'s 134,217,728-iteration loop after `co_cap64`
-+//! folds to `1`).
-+//!
-+//! This pass proves an exact finite back-edge count `K` in modular `2^w`
-+//! integer arithmetic (valid under both default C and `-fwrapv`) for innermost
-+//! 1-block (`do-while`) and 2-block (`while`) natural loops, materializes the
-+//! closed-form exit values in the preheader, and redirects the preheader edge
-+//! straight to the loop exit so `cfg_simplify` removes the dead loop blocks.
++++ b/tests/regression/i686_narrow_ebp_load_is_not_a_dword_kill.c
+@@ -0,0 +1,83 @@
++/* An i686 narrow frame-slot load into a register is NOT a 32-bit kill.
++ *
++ * The i686 text peephole proves "this scratch register is dead" by scanning
++ * forward from a seed `movl $IMM, %C` to the first line it believes has
++ * overwritten `%C`. It used to classify `LineKind::LoadEbp` structurally,
++ * without reading the `MoveSize` the classifier stores with it, so a byte or
++ * word frame-slot load (`movb -off(%ebp), %al`) counted as a full dword write.
++ * That stopped the scan early and let the fold delete a seed constant whose
++ * upper three bytes were still live.
++ *
++ * The narrow loads come from the small-struct copy path, which stages each
++ * trailing 1- or 2-byte chunk through a scratch register; that is the only
++ * place the i686 emitter produces a narrowed frame-slot load at all, and it
++ * only appears at -O0 (from -O1 up the chunk is widened). The i686 text
++ * peephole runs at every optimization level, so this is a live path, and the
++ * `-O0 -m32` sidecar is deliberate.
++ *
++ * Every copied value is written through a `volatile` sink and read back, so a
++ * wrongly deleted constant changes the observable result instead of only
++ * shrinking the assembly.
++ */
++#include <stdio.h>
 +
-+use super::loop_analysis::{self, NaturalLoop};
-+use crate::common::fx_hash::{FxHashMap, FxHashSet};
-+use crate::common::source::Span;
-+use crate::common::types::IrType;
-+use crate::ir::analysis::CfgAnalysis;
-+use crate::ir::reexports::{
-+    BlockId, Instruction, IrBinOp, IrCmpOp, IrConst, IrFunction, Operand, Terminator, Value,
-+    replace_operand_value, replace_terminator_value,
-+};
++typedef struct { char a[3]; } S3;
++typedef struct { char a[5]; } S5;
++typedef struct { short a[3]; } S6;
++typedef struct { char a[7]; } S7;
 +
-+#[derive(Clone, Copy, Debug)]
-+struct AffinePhi {
-+    phi_val: Value,
-+    step_val: Value,
-+    ty: IrType,
-+    bits: u32,
-+    init: Operand,
-+    delta_u64: u64,
++__attribute__((noinline)) static S3 cp3(S3 v) { S3 w = v; return w; }
++__attribute__((noinline)) static S5 cp5(S5 v) { S5 w = v; return w; }
++__attribute__((noinline)) static S6 cp6(S6 v) { S6 w = v; return w; }
++__attribute__((noinline)) static S7 cp7(S7 v) { S7 w = v; return w; }
++
++static volatile unsigned sink;
++
++int main(void) {
++  int failed = 0;
++
++  {
++    S3 v = {{ (char)0x11, (char)0x22, (char)0x33 }};
++    S3 w = cp3(v);
++    sink = (unsigned char)w.a[0] * 65536u + (unsigned char)w.a[1] * 256u +
++           (unsigned char)w.a[2];
++    if (sink != 0x112233u) {
++      printf("S3 got %06x expected 112233\n", (unsigned)sink);
++      failed = 1;
++    }
++  }
++  {
++    S5 v = {{ 1, 2, 3, 4, 5 }};
++    S5 w = cp5(v);
++    sink = (unsigned char)w.a[0] + (unsigned char)w.a[1] * 2u +
++           (unsigned char)w.a[2] * 3u + (unsigned char)w.a[3] * 4u +
++           (unsigned char)w.a[4] * 5u;
++    if (sink != 1u + 4u + 9u + 16u + 25u) {
++      printf("S5 got %u expected 55\n", (unsigned)sink);
++      failed = 1;
++    }
++  }
++  {
++    S6 v = {{ 0x1234, -7, 300 }};
++    S6 w = cp6(v);
++    sink = (unsigned)w.a[0] + (unsigned)(unsigned short)w.a[1] * 1000u +
++           (unsigned)w.a[2] * 100000u;
++    if (sink != 0x1234u + (unsigned)(unsigned short)-7 * 1000u + 300u * 100000u) {
++      printf("S6 got %u\n", (unsigned)sink);
++      failed = 1;
++    }
++  }
++  {
++    S7 v = {{ 9, 8, 7, 6, 5, 4, 3 }};
++    S7 w = cp7(v);
++    sink = 0;
++    for (int i = 0; i < 7; i++) {
++      sink = sink * 10u + (unsigned char)w.a[i];
++    }
++    if (sink != 9876543u) {
++      printf("S7 got %u expected 9876543\n", (unsigned)sink);
++      failed = 1;
++    }
++  }
++  return failed;
 +}
-+
-+#[derive(Clone, Copy, Debug)]
-+struct LiveOutExpr {
-+    phi_idx: usize,
-+    extra_step: bool,
-+    out_ty: IrType,
-+}
-+
-+pub(crate) fn run_function(func: &mut IrFunction) -> usize {
-+    if func.is_declaration || func.blocks.len() < 2 {
-+        return 0;
-+    }
-+    let mut rewrites = 0usize;
-+    // Bounded fixpoint so collapsing an inner pure counting loop can expose an
-+    // enclosing pure counting loop in the same pass invocation if CFG cleanup
-+    // already merged its blocks.
-+    for _ in 0..8 {
-+        let cfg = CfgAnalysis::build(func);
-+        let loops = loop_analysis::merge_loops_by_header(loop_analysis::find_natural_loops(
-+            cfg.num_blocks,
-+            &cfg.preds,
-+            &cfg.succs,
-+            &cfg.idom,
-+        ));
-+        let mut changed_round = false;
-+        for lp in &loops {
-+            let innermost = !loops.iter().any(|o| {
-+                o.header != lp.header
-+                    && o.body.len() < lp.body.len()
-+                    && o.body.iter().all(|b| lp.body.contains(b))
-+            });
-+            if !innermost {
-+                continue;
-+            }
-+            if try_collapse_loop(func, lp, &cfg) {
-+                rewrites += 1;
-+                changed_round = true;
-+                break;
-+            }
-+        }
-+        if !changed_round {
-+            break;
-+        }
-+    }
-+    rewrites
-+}
-+
-+fn int_bits(ty: IrType) -> Option<u32> {
-+    match ty {
-+        IrType::I8 | IrType::U8 => Some(8),
-+        IrType::I16 | IrType::U16 => Some(16),
-+        IrType::I32 | IrType::U32 => Some(32),
-+        IrType::I64 | IrType::U64 => Some(64),
-+        _ => None,
-+    }
-+}
-+
-+fn mask_w(v: u64, bits: u32) -> u64 {
-+    if bits >= 64 {
-+        v
-+    } else {
-+        v & ((1u64 << bits) - 1)
-+    }
-+}
-+
-+fn to_signed_w(v: u64, bits: u32) -> i128 {
-+    let m = mask_w(v, bits);
-+    let sign_bit = 1u64 << (bits - 1);
-+    if (m & sign_bit) != 0 {
-+        i128::from(m) - (1i128 << bits)
-+    } else {
-+        i128::from(m)
-+    }
-+}
-+
-+fn swap_cmp(op: IrCmpOp) -> IrCmpOp {
-+    match op {
-+        IrCmpOp::Eq => IrCmpOp::Eq,
-+        IrCmpOp::Ne => IrCmpOp::Ne,
-+        IrCmpOp::Slt => IrCmpOp::Sgt,
-+        IrCmpOp::Sle => IrCmpOp::Sge,
-+        IrCmpOp::Sgt => IrCmpOp::Slt,
-+        IrCmpOp::Sge => IrCmpOp::Sle,
-+        IrCmpOp::Ult => IrCmpOp::Ugt,
-+        IrCmpOp::Ule => IrCmpOp::Uge,
-+        IrCmpOp::Ugt => IrCmpOp::Ult,
-+        IrCmpOp::Uge => IrCmpOp::Ule,
-+    }
-+}
-+
-+fn negate_cmp(op: IrCmpOp) -> IrCmpOp {
-+    match op {
-+        IrCmpOp::Eq => IrCmpOp::Ne,
-+        IrCmpOp::Ne => IrCmpOp::Eq,
-+        IrCmpOp::Slt => IrCmpOp::Sge,
-+        IrCmpOp::Sle => IrCmpOp::Sgt,
-+        IrCmpOp::Sgt => IrCmpOp::Sle,
-+        IrCmpOp::Sge => IrCmpOp::Slt,
-+        IrCmpOp::Ult => IrCmpOp::Uge,
-+        IrCmpOp::Ule => IrCmpOp::Ugt,
-+        IrCmpOp::Ugt => IrCmpOp::Ule,
-+        IrCmpOp::Uge => IrCmpOp::Ult,
-+    }
-+}
-+
-+fn eval_cmp_w(op: IrCmpOp, bits: u32, lhs_u: u64, rhs_u: u64) -> bool {
-+    let a = mask_w(lhs_u, bits);
-+    let b = mask_w(rhs_u, bits);
-+    match op {
-+        IrCmpOp::Eq => a == b,
-+        IrCmpOp::Ne => a != b,
-+        IrCmpOp::Ult => a < b,
-+        IrCmpOp::Ule => a <= b,
-+        IrCmpOp::Ugt => a > b,
-+        IrCmpOp::Uge => a >= b,
-+        IrCmpOp::Slt => to_signed_w(a, bits) < to_signed_w(b, bits),
-+        IrCmpOp::Sle => to_signed_w(a, bits) <= to_signed_w(b, bits),
-+        IrCmpOp::Sgt => to_signed_w(a, bits) > to_signed_w(b, bits),
-+        IrCmpOp::Sge => to_signed_w(a, bits) >= to_signed_w(b, bits),
-+    }
-+}
-+
-+/// Compute the smallest `k >= 0` for which `v(k) = (v0 + k * step_u) mod 2^bits`
-+/// violates `stay_op(v(k), bound_u)`. Returns `None` if the loop does not exit
-+/// monotonically without wrapping past the boundary.
-+fn compute_first_exit_k(
-+    stay_op: IrCmpOp,
-+    bits: u32,
-+    v0_raw: u64,
-+    step_raw: u64,
-+    bound_raw: u64,
-+) -> Option<u64> {
-+    let v0 = mask_w(v0_raw, bits);
-+    let step_u = mask_w(step_raw, bits);
-+    let bound_u = mask_w(bound_raw, bits);
-+
-+    if !eval_cmp_w(stay_op, bits, v0, bound_u) {
-+        return Some(0);
-+    }
-+    if step_u == 0 {
-+        return None;
-+    }
-+
-+    let s_step = to_signed_w(step_u, bits);
-+    let max_u = (1u128 << bits) - 1;
-+    let min_s = -(1i128 << (bits - 1));
-+    let max_s = (1i128 << (bits - 1)) - 1;
-+
-+    let k_cand: u128 = match stay_op {
-+        IrCmpOp::Eq => 1,
-+        IrCmpOp::Ne => {
-+            if s_step > 0 && u128::from(bound_u) > u128::from(v0) {
-+                let dist = u128::from(bound_u) - u128::from(v0);
-+                let st = s_step as u128;
-+                if dist % st != 0 {
-+                    return None;
-+                }
-+                dist / st
-+            } else if s_step < 0 && u128::from(v0) > u128::from(bound_u) {
-+                let dist = u128::from(v0) - u128::from(bound_u);
-+                let down = (-s_step) as u128;
-+                if dist % down != 0 {
-+                    return None;
-+                }
-+                dist / down
-+            } else {
-+                return None;
-+            }
-+        }
-+        IrCmpOp::Ult | IrCmpOp::Ule => {
-+            if s_step <= 0 {
-+                return None;
-+            }
-+            let st = s_step as u128;
-+            let limit = if stay_op == IrCmpOp::Ult {
-+                u128::from(bound_u)
-+            } else {
-+                u128::from(bound_u) + 1
-+            };
-+            if u128::from(v0) >= limit || limit > max_u + 1 {
-+                return None;
-+            }
-+            let dist = limit - u128::from(v0);
-+            let k = (dist + st - 1) / st;
-+            if u128::from(v0).checked_add(k.checked_mul(st)?)? > max_u {
-+                return None;
-+            }
-+            k
-+        }
-+        IrCmpOp::Ugt | IrCmpOp::Uge => {
-+            if s_step >= 0 {
-+                return None;
-+            }
-+            let down = (-s_step) as u128;
-+            let dist = if stay_op == IrCmpOp::Ugt {
-+                u128::from(v0).checked_sub(u128::from(bound_u))?
-+            } else {
-+                u128::from(v0)
-+                    .checked_sub(u128::from(bound_u))?
-+                    .checked_add(1)?
-+            };
-+            let k = (dist + down - 1) / down;
-+            if k.checked_mul(down)? > u128::from(v0) {
-+                return None;
-+            }
-+            k
-+        }
-+        IrCmpOp::Slt | IrCmpOp::Sle => {
-+            if s_step <= 0 {
-+                return None;
-+            }
-+            let sv0 = to_signed_w(v0, bits);
-+            let sb = to_signed_w(bound_u, bits);
-+            let limit = if stay_op == IrCmpOp::Slt { sb } else { sb + 1 };
-+            if sv0 >= limit {
-+                return None;
-+            }
-+            let dist = (limit - sv0) as u128;
-+            let st = s_step as u128;
-+            let k = (dist + st - 1) / st;
-+            let end_s = sv0.checked_add(i128::try_from(k).ok()?.checked_mul(s_step)?)?;
-+            if end_s > max_s {
-+                return None;
-+            }
-+            k
-+        }
-+        IrCmpOp::Sgt | IrCmpOp::Sge => {
-+            if s_step >= 0 {
-+                return None;
-+            }
-+            let sv0 = to_signed_w(v0, bits);
-+            let sb = to_signed_w(bound_u, bits);
-+            let limit = if stay_op == IrCmpOp::Sgt { sb } else { sb - 1 };
-+            if sv0 <= limit {
-+                return None;
-+            }
-+            let dist = (sv0 - limit) as u128;
-+            let down = (-s_step) as u128;
-+            let k = (dist + down - 1) / down;
-+            let end_s = sv0.checked_add(i128::try_from(k).ok()?.checked_mul(s_step)?)?;
-+            if end_s < min_s {
-+                return None;
-+            }
-+            k
-+        }
-+    };
-+
-+    let k = u64::try_from(k_cand).ok()?;
-+    let v_at_k = mask_w(
-+        v0.wrapping_add((u128::from(k).wrapping_mul(u128::from(step_u))) as u64),
-+        bits,
-+    );
-+    if eval_cmp_w(stay_op, bits, v_at_k, bound_u) {
-+        return None;
-+    }
-+    if k > 0 {
-+        let v_prev = mask_w(
-+            v0.wrapping_add((u128::from(k - 1).wrapping_mul(u128::from(step_u))) as u64),
-+            bits,
-+        );
-+        if !eval_cmp_w(stay_op, bits, v_prev, bound_u) {
-+            return None;
-+        }
-+    }
-+    Some(k)
-+}
-+
-+fn resolve_loop_copy(defs: &FxHashMap<u32, &Instruction>, mut v: Value) -> Value {
-+    for _ in 0..16 {
-+        if let Some(Instruction::Copy {
-+            src: Operand::Value(inner),
-+            ..
-+        }) = defs.get(&v.0)
-+        {
-+            v = *inner;
-+        } else {
-+            break;
-+        }
-+    }
-+    v
-+}
-+
-+fn try_collapse_loop(func: &mut IrFunction, lp: &NaturalLoop, cfg: &CfgAnalysis) -> bool {
-+    let h_idx = lp.header;
-+    let h_label = func.blocks[h_idx].label;
-+    let Some(pre_idx) = loop_analysis::find_preheader(h_idx, &lp.body, &cfg.preds) else {
-+        return false;
-+    };
-+    if !matches!(func.blocks[pre_idx].terminator, Terminator::Branch(lbl) if lbl == h_label) {
-+        return false;
-+    }
-+    let pre_label = func.blocks[pre_idx].label;
-+
-+    // Recognize either 1-block do-while (`lp.body == {h_idx}`) or 2-block while
-+    // (`lp.body == {h_idx, latch_idx}`).
-+    let (is_do_while, latch_idx) = match lp.body.len() {
-+        1 => (true, h_idx),
-+        2 => {
-+            let Some(&other) = lp.body.iter().find(|&&b| b != h_idx) else {
-+                return false;
-+            };
-+            if cfg.preds.row(other) != [h_idx as u32]
-+                || !matches!(func.blocks[other].terminator, Terminator::Branch(lbl) if lbl == h_label)
-+            {
-+                return false;
-+            }
-+            (false, other)
-+        }
-+        _ => return false,
-+    };
-+    let latch_label = func.blocks[latch_idx].label;
-+
-+    let Terminator::CondBranch {
-+        cond: Operand::Value(cond_val),
-+        true_label,
-+        false_label,
-+    } = func.blocks[h_idx].terminator
-+    else {
-+        return false;
-+    };
-+    if true_label == false_label {
-+        return false;
-+    }
-+    let cont_label = if is_do_while { h_label } else { latch_label };
-+    let (stay_on_true, exit_label) = if true_label == cont_label {
-+        (true, false_label)
-+    } else if false_label == cont_label {
-+        (false, true_label)
-+    } else {
-+        return false;
-+    };
-+    let Some(exit_idx) = func.blocks.iter().position(|b| b.label == exit_label) else {
-+        return false;
-+    };
-+    if lp.body.contains(&exit_idx) {
-+        return false;
-+    }
-+
-+    // Purity scan and local instruction map over `lp.body`.
-+    let mut loop_defs: FxHashMap<u32, &Instruction> = FxHashMap::default();
-+    for &bi in &lp.body {
-+        for inst in &func.blocks[bi].instructions {
-+            let ok = match inst {
-+                Instruction::Phi { ty, .. } if bi == h_idx => int_bits(*ty).is_some(),
-+                Instruction::Copy { .. } => true,
-+                Instruction::Cast { from_ty, to_ty, .. } => {
-+                    int_bits(*from_ty).is_some() && int_bits(*to_ty).is_some()
-+                }
-+                Instruction::BinOp {
-+                    op: IrBinOp::Add | IrBinOp::Sub,
-+                    ty,
-+                    ..
-+                } => int_bits(*ty).is_some(),
-+                Instruction::Cmp { ty, .. } => int_bits(*ty).is_some(),
-+                _ => false,
-+            };
-+            if !ok {
-+                return false;
-+            }
-+            if let Some(d) = inst.dest() {
-+                if loop_defs.insert(d.0, inst).is_some() {
-+                    return false;
-+                }
-+            }
-+        }
-+    }
-+
-+    // Extract affine header phis: `phi_next = phi (+|-) const`.
-+    let phis = collect_affine_phis(
-+        &func.blocks[h_idx].instructions,
-+        pre_label,
-+        latch_label,
-+        &loop_defs,
-+    );
-+    let Some(phis) = phis else {
-+        return false;
-+    };
-+    if phis.is_empty() {
-+        return false;
-+    }
-+
-+    // Match exit `Cmp` on `(Trunc?)(iv_phi | iv_next)` vs constant bound.
-+    let k_backedges =
-+        match_exit_backedge_count(cond_val, stay_on_true, is_do_while, &phis, &loop_defs);
-+    let Some(k_backedges) = k_backedges else {
-+        return false;
-+    };
-+
-+    // Classify every value defined in `lp.body` that has a use outside `lp.body`
-+    // (including exit-block Phis incoming from `h_label`).
-+    let Some(live_outs) =
-+        classify_live_outs(func, &lp.body, h_label, is_do_while, &phis, &loop_defs)
-+    else {
-+        return false;
-+    };
-+
-+    // Materialize closed-form values at the end of `pre_idx` and rewrite uses.
-+    apply_closed_form(
-+        func,
-+        &lp.body,
-+        pre_idx,
-+        pre_label,
-+        h_label,
-+        exit_idx,
-+        exit_label,
-+        k_backedges,
-+        &phis,
-+        &live_outs,
-+    );
-+    true
-+}
-+
-+fn collect_affine_phis(
-+    h_insts: &[Instruction],
-+    pre_label: BlockId,
-+    latch_label: BlockId,
-+    loop_defs: &FxHashMap<u32, &Instruction>,
-+) -> Option<Vec<AffinePhi>> {
-+    let mut phis = Vec::new();
-+    for inst in h_insts {
-+        let Instruction::Phi { dest, ty, incoming } = inst else {
-+            continue;
-+        };
-+        let bits = int_bits(*ty)?;
-+        if incoming.len() != 2 {
-+            return None;
-+        }
-+        let mut init_op = None;
-+        let mut back_op = None;
-+        for (op, blk) in incoming {
-+            if *blk == pre_label && init_op.is_none() {
-+                init_op = Some(*op);
-+            } else if *blk == latch_label && back_op.is_none() {
-+                back_op = Some(*op);
-+            } else {
-+                return None;
-+            }
-+        }
-+        let init = init_op?;
-+        let Operand::Value(raw_back) = back_op? else {
-+            return None;
-+        };
-+        let step_val = resolve_loop_copy(loop_defs, raw_back);
-+        let delta_u64 = if step_val == *dest {
-+            0
-+        } else {
-+            match loop_defs.get(&step_val.0)? {
-+                Instruction::BinOp {
-+                    op: IrBinOp::Add,
-+                    lhs,
-+                    rhs,
-+                    ty: bty,
-+                    ..
-+                } if *bty == *ty => match (lhs, rhs) {
-+                    (Operand::Value(v), Operand::Const(c))
-+                    | (Operand::Const(c), Operand::Value(v))
-+                        if resolve_loop_copy(loop_defs, *v) == *dest =>
-+                    {
-+                        mask_w(c.to_i64()? as u64, bits)
-+                    }
-+                    _ => return None,
-+                },
-+                Instruction::BinOp {
-+                    op: IrBinOp::Sub,
-+                    lhs: Operand::Value(v),
-+                    rhs: Operand::Const(c),
-+                    ty: bty,
-+                    ..
-+                } if *bty == *ty && resolve_loop_copy(loop_defs, *v) == *dest => {
-+                    mask_w((c.to_i64()? as u64).wrapping_neg(), bits)
-+                }
-+                _ => return None,
-+            }
-+        };
-+        phis.push(AffinePhi {
-+            phi_val: *dest,
-+            step_val,
-+            ty: *ty,
-+            bits,
-+            init,
-+            delta_u64,
-+        });
-+    }
-+    Some(phis)
-+}
-+
-+fn match_exit_backedge_count(
-+    cond_val: Value,
-+    stay_on_true: bool,
-+    is_do_while: bool,
-+    phis: &[AffinePhi],
-+    loop_defs: &FxHashMap<u32, &Instruction>,
-+) -> Option<u64> {
-+    let cmp_v = resolve_loop_copy(loop_defs, cond_val);
-+    let Instruction::Cmp {
-+        op: raw_op,
-+        lhs: raw_lhs,
-+        rhs: raw_rhs,
-+        ty: cmp_ty,
-+        ..
-+    } = *loop_defs.get(&cmp_v.0)?
-+    else {
-+        return None;
-+    };
-+    let cmp_bits = int_bits(*cmp_ty)?;
-+    let (op, var_val, bound_c) = match (raw_lhs, raw_rhs) {
-+        (Operand::Value(v), Operand::Const(c)) => (*raw_op, *v, *c),
-+        (Operand::Const(c), Operand::Value(v)) => (swap_cmp(*raw_op), *v, *c),
-+        _ => return None,
-+    };
-+    let bound_u = mask_w(bound_c.to_i64()? as u64, cmp_bits);
-+    let stay_op = if stay_on_true { op } else { negate_cmp(op) };
-+
-+    // Peel at most one narrowing/same-width integer `Cast` (`from_bits >= cmp_bits`).
-+    let mut cur = resolve_loop_copy(loop_defs, var_val);
-+    if let Some(Instruction::Cast {
-+        src: Operand::Value(inner),
-+        from_ty,
-+        to_ty,
-+        ..
-+    }) = loop_defs.get(&cur.0)
-+    {
-+        let from_bits = int_bits(*from_ty)?;
-+        let to_bits = int_bits(*to_ty)?;
-+        if to_bits != cmp_bits || from_bits < cmp_bits {
-+            return None;
-+        }
-+        cur = resolve_loop_copy(loop_defs, *inner);
-+    }
-+
-+    let (phi, pre_stepped) = phis.iter().find_map(|p| {
-+        if p.bits < cmp_bits {
-+            return None;
-+        }
-+        if cur == p.phi_val {
-+            Some((p, false))
-+        } else if is_do_while && cur == p.step_val {
-+            Some((p, true))
-+        } else {
-+            None
-+        }
-+    })?;
-+
-+    let Operand::Const(init_c) = phi.init else {
-+        return None;
-+    };
-+    let init_u = mask_w(init_c.to_i64()? as u64, phi.bits);
-+    let v0 = if pre_stepped {
-+        mask_w(init_u.wrapping_add(phi.delta_u64), cmp_bits)
-+    } else {
-+        mask_w(init_u, cmp_bits)
-+    };
-+    let step_u = mask_w(phi.delta_u64, cmp_bits);
-+    compute_first_exit_k(stay_op, cmp_bits, v0, step_u, bound_u)
-+}
-+
-+fn classify_live_outs(
-+    func: &IrFunction,
-+    loop_body: &FxHashSet<usize>,
-+    h_label: BlockId,
-+    is_do_while: bool,
-+    phis: &[AffinePhi],
-+    loop_defs: &FxHashMap<u32, &Instruction>,
-+) -> Option<Vec<(Value, LiveOutExpr)>> {
-+    let mut needed: FxHashSet<u32> = FxHashSet::default();
-+    for (bi, block) in func.blocks.iter().enumerate() {
-+        if loop_body.contains(&bi) {
-+            continue;
-+        }
-+        for inst in &block.instructions {
-+            if let Instruction::Phi { incoming, .. } = inst {
-+                for (op, blk) in incoming {
-+                    if let Operand::Value(v) = op {
-+                        if loop_defs.contains_key(&v.0) {
-+                            if *blk != h_label {
-+                                return None;
-+                            }
-+                            needed.insert(v.0);
-+                        }
-+                    }
-+                }
-+            } else {
-+                for u in inst.used_values() {
-+                    if loop_defs.contains_key(&u) {
-+                        needed.insert(u);
-+                    }
-+                }
-+            }
-+        }
-+        for u in block.terminator.used_values() {
-+            if loop_defs.contains_key(&u) {
-+                needed.insert(u);
-+            }
-+        }
-+    }
-+
-+    let mut out = Vec::with_capacity(needed.len());
-+    let mut sorted_ids: Vec<u32> = needed.into_iter().collect();
-+    sorted_ids.sort_unstable();
-+    for vid in sorted_ids {
-+        let orig = Value(vid);
-+        let mut cur = resolve_loop_copy(loop_defs, orig);
-+        let mut cast_to: Option<IrType> = None;
-+        if let Some(Instruction::Cast {
-+            src: Operand::Value(inner),
-+            from_ty,
-+            to_ty,
-+            ..
-+        }) = loop_defs.get(&cur.0)
-+        {
-+            if int_bits(*from_ty)? < int_bits(*to_ty)? {
-+                return None;
-+            }
-+            cast_to = Some(*to_ty);
-+            cur = resolve_loop_copy(loop_defs, *inner);
-+        }
-+        let (phi_idx, extra_step) = phis.iter().enumerate().find_map(|(idx, p)| {
-+            if cur == p.phi_val {
-+                Some((idx, false))
-+            } else if is_do_while && cur == p.step_val {
-+                Some((idx, true))
-+            } else {
-+                None
-+            }
-+        })?;
-+        let out_ty = cast_to.unwrap_or(phis[phi_idx].ty);
-+        out.push((
-+            orig,
-+            LiveOutExpr {
-+                phi_idx,
-+                extra_step,
-+                out_ty,
-+            },
-+        ));
-+    }
-+    Some(out)
-+}
-+
-+#[allow(clippy::too_many_arguments)]
-+fn apply_closed_form(
-+    func: &mut IrFunction,
-+    loop_body: &FxHashSet<usize>,
-+    pre_idx: usize,
-+    pre_label: BlockId,
-+    h_label: BlockId,
-+    exit_idx: usize,
-+    exit_label: BlockId,
-+    k_backedges: u64,
-+    phis: &[AffinePhi],
-+    live_outs: &[(Value, LiveOutExpr)],
-+) {
-+    let mut next_vid = func.sound_next_value_id();
-+    let mut replacements: Vec<(Value, Value)> = Vec::with_capacity(live_outs.len());
-+    let mut new_pre_insts: Vec<Instruction> = Vec::new();
-+
-+    for &(old_val, expr) in live_outs {
-+        let p = &phis[expr.phi_idx];
-+        let total_steps = u128::from(k_backedges) + u128::from(u8::from(expr.extra_step));
-+        let out_bits = int_bits(expr.out_ty).unwrap_or(p.bits);
-+        let total_delta = mask_w(
-+            total_steps.wrapping_mul(u128::from(p.delta_u64)) as u64,
-+            p.bits,
-+        );
-+
-+        let closed_val = match p.init {
-+            Operand::Const(c) => {
-+                let init_u = mask_w(c.to_i64().unwrap_or(0) as u64, p.bits);
-+                let final_u = mask_w(init_u.wrapping_add(total_delta), out_bits);
-+                let dest = Value(next_vid);
-+                next_vid = next_vid.saturating_add(1);
-+                new_pre_insts.push(Instruction::Copy {
-+                    dest,
-+                    src: Operand::Const(IrConst::from_i64(final_u as i64, expr.out_ty)),
-+                });
-+                dest
-+            }
-+            Operand::Value(init_v) => {
-+                let sum_v = if total_delta == 0 {
-+                    init_v
-+                } else {
-+                    let dest = Value(next_vid);
-+                    next_vid = next_vid.saturating_add(1);
-+                    new_pre_insts.push(Instruction::BinOp {
-+                        dest,
-+                        op: IrBinOp::Add,
-+                        lhs: Operand::Value(init_v),
-+                        rhs: Operand::Const(IrConst::from_i64(total_delta as i64, p.ty)),
-+                        ty: p.ty,
-+                    });
-+                    dest
-+                };
-+                if expr.out_ty == p.ty {
-+                    sum_v
-+                } else {
-+                    let dest = Value(next_vid);
-+                    next_vid = next_vid.saturating_add(1);
-+                    new_pre_insts.push(Instruction::Cast {
-+                        dest,
-+                        src: Operand::Value(sum_v),
-+                        from_ty: p.ty,
-+                        to_ty: expr.out_ty,
-+                    });
-+                    dest
-+                }
-+            }
-+        };
-+        replacements.push((old_val, closed_val));
-+    }
-+
-+    if !new_pre_insts.is_empty() {
-+        let insert_at = func.blocks[pre_idx].instructions.len();
-+        func.blocks[pre_idx].insert_insts(insert_at, new_pre_insts, Span::dummy());
-+    }
-+    func.blocks[pre_idx].terminator = Terminator::Branch(exit_label);
-+    func.next_value_id = func.next_value_id.max(next_vid);
-+
-+    for inst in &mut func.blocks[exit_idx].instructions {
-+        if let Instruction::Phi { incoming, .. } = inst {
-+            for (_, blk) in incoming.iter_mut() {
-+                if *blk == h_label {
-+                    *blk = pre_label;
-+                }
-+            }
-+        }
-+    }
-+
-+    for (bi, block) in func.blocks.iter_mut().enumerate() {
-+        if loop_body.contains(&bi) || bi == pre_idx {
-+            continue;
-+        }
-+        for &(old_v, new_v) in &replacements {
-+            for inst in &mut block.instructions {
-+                replace_operand_value(inst, old_v, Operand::Value(new_v));
-+            }
-+            replace_terminator_value(&mut block.terminator, old_v, Operand::Value(new_v));
-+        }
-+    }
-+}
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+    use crate::ir::reexports::BasicBlock;
-+
-+    #[test]
-+    fn exit_k_math_covers_unsigned_signed_and_wrapping_refusals() {
-+        // `for (u32 i = 0; i < 134217728; ++i)` -> 134217728 back-edges.
-+        assert_eq!(
-+            compute_first_exit_k(IrCmpOp::Ult, 32, 0, 1, 134_217_728),
-+            Some(134_217_728)
-+        );
-+        // Rotated `do { ++r11; } while ((u32)r11 < 134217728)` -> v0=1, 134217727 back-edges.
-+        assert_eq!(
-+            compute_first_exit_k(IrCmpOp::Ult, 32, 1, 1, 134_217_728),
-+            Some(134_217_727)
-+        );
-+        // `for (u8 i = 0; i <= 255; ++i)` never exits (wraps u8).
-+        assert_eq!(compute_first_exit_k(IrCmpOp::Ule, 8, 0, 1, 255), None);
-+        // `for (u32 i = 0; i != 10; i += 4)` wraps instead of hitting 10 -> refuse.
-+        assert_eq!(compute_first_exit_k(IrCmpOp::Ne, 32, 0, 4, 10), None);
-+        // `for (u32 i = 0; i != 12; i += 4)` -> 3 steps.
-+        assert_eq!(compute_first_exit_k(IrCmpOp::Ne, 32, 0, 4, 12), Some(3));
-+        // Signed countdown `for (i32 i = 10; i > -5; i -= 3)` -> dist=15, k=5.
-+        assert_eq!(
-+            compute_first_exit_k(
-+                IrCmpOp::Sgt,
-+                32,
-+                10,
-+                (-3i32 as u32) as u64,
-+                (-5i32 as u32) as u64
-+            ),
-+            Some(5)
-+        );
-+    }
-+
-+    #[test]
-+    fn collapses_rotated_trunc_compare_counting_loop() {
-+        let mk_block = |id: u32, insts: Vec<Instruction>, term: Terminator| BasicBlock {
-+            label: BlockId(id),
-+            instructions: insts,
-+            terminator: term,
-+            source_spans: Vec::new(),
-+            source_inline_ids: Vec::new(),
-+        };
-+        let mut func = IrFunction::new("f".to_string(), IrType::U64, vec![], false);
-+        let b0 = mk_block(0, vec![], Terminator::Branch(BlockId(1)));
-+        let b1 = mk_block(
-+            1,
-+            vec![
-+                Instruction::Phi {
-+                    dest: Value(0),
-+                    ty: IrType::U64,
-+                    incoming: vec![
-+                        (Operand::Const(IrConst::I64(0)), BlockId(0)),
-+                        (Operand::Value(Value(1)), BlockId(1)),
-+                    ],
-+                },
-+                Instruction::BinOp {
-+                    dest: Value(1),
-+                    op: IrBinOp::Add,
-+                    lhs: Operand::Value(Value(0)),
-+                    rhs: Operand::Const(IrConst::I64(1)),
-+                    ty: IrType::U64,
-+                },
-+                Instruction::Cast {
-+                    dest: Value(2),
-+                    src: Operand::Value(Value(1)),
-+                    from_ty: IrType::U64,
-+                    to_ty: IrType::U32,
-+                },
-+                Instruction::Cmp {
-+                    dest: Value(3),
-+                    op: IrCmpOp::Ult,
-+                    lhs: Operand::Value(Value(2)),
-+                    rhs: Operand::Const(IrConst::from_i64(134_217_728, IrType::U32)),
-+                    ty: IrType::U32,
-+                },
-+            ],
-+            Terminator::CondBranch {
-+                cond: Operand::Value(Value(3)),
-+                true_label: BlockId(1),
-+                false_label: BlockId(2),
-+            },
-+        );
-+        let b2 = mk_block(
-+            2,
-+            vec![],
-+            Terminator::Return(Some(Operand::Value(Value(1)))),
-+        );
-+
-+        func.blocks = vec![b0, b1, b2];
-+        func.next_value_id = 4;
-+
-+        assert_eq!(run_function(&mut func), 1);
-+        assert!(matches!(
-+            func.blocks[0].terminator,
-+            Terminator::Branch(BlockId(2))
-+        ));
-+        assert!(matches!(
-+            func.blocks[0].instructions.as_slice(),
-+            [Instruction::Copy {
-+                dest: Value(4),
-+                src: Operand::Const(IrConst::I64(134_217_728)),
-+            }]
-+        ));
-+        assert!(matches!(
-+            func.blocks[2].terminator,
-+            Terminator::Return(Some(Operand::Value(Value(4))))
-+        ));
-+    }
-+}
-diff --git a/src/passes/mod.rs b/src/passes/mod.rs
-index aed5fb0f..0817f3f1 100644
---- a/src/passes/mod.rs
-+++ b/src/passes/mod.rs
-@@ -78,6 +78,7 @@ pub(crate) mod loop_align;
- pub(crate) mod loop_analysis;
- pub(crate) mod loop_bound;
- pub(crate) mod loop_carried_forward;
-+pub(crate) mod loop_closed_form;
- pub(crate) mod loop_idiom;
- pub(crate) mod loop_idiom_fill;
- pub(crate) mod loop_invert;
-@@ -4161,6 +4162,23 @@ pub(crate) fn run_passes(
-             }
-         }
- 
-+        // Closed-form exit-value replacement for innermost side-effect-free
-+        // finite affine counting loops exposed once inlining, bit_idioms, and
-+        // DCE strip their bodies down to pure counter increments. Runs right
-+        // before cfg_simplify2 so the bypassed loop blocks are removed on the
-+        // spot and the next fixpoint round folds the materialized constants.
-+        if opt_level >= 2 && !dis.dce && !dis.cfg && should_run!(10, 4, 7, 9) {
-+            let n = timed_pass!(
-+                "loop_closed_form",
-+                run_on_visited(module, &dirty, &mut changed, loop_closed_form::run_function)
-+            );
-+            if n > 0 {
-+                verify::verify_after_pass(module, "loop_closed_form");
-+                total_changes += n;
-+                total_changes_excl_dce += n;
-+            }
-+        }
-+
-         // Phase 10: CFG simplification again
-         // Upstream: constfold (constant branches), dce (dead blocks), if_convert
-         if !dis.cfg && should_run!(10, 4, 7, 9) {
--- 
-2.47.3
-
-
-From 28f24597bee7b04bd6a450cea0b9e37da593b2d3 Mon Sep 17 00:00:00 2001
-From: arena-agent <297053741+arena-agent@users.noreply.github.com>
-Date: Thu, 3 Dec 2026 04:15:29 +0000
-Subject: [PATCH 3/4] passes/bit_idioms: merge split half-word scans, propagate
- select/ashr known bits, and lower surviving popcount predicates
-
----
- src/passes/bit_idioms.rs             | 474 +++++++++++++++++++++++++++
- src/passes/bit_idioms_count_merge.rs | 242 +++++++++++++-
- src/passes/bit_idioms_facts.rs       | 182 ++++++++--
- src/passes/mod.rs                    |  20 ++
- 4 files changed, 896 insertions(+), 22 deletions(-)
-
-diff --git a/src/passes/bit_idioms.rs b/src/passes/bit_idioms.rs
-index bc94fc59..4ccdc1a4 100644
---- a/src/passes/bit_idioms.rs
-+++ b/src/passes/bit_idioms.rs
-@@ -3942,6 +3942,277 @@ pub(crate) fn recognize_function_with_bmi2(
-     changes + observe::run(func, &defs) + demand::run(func) + facts::run_with_bmi2(func, has_bmi2)
- }
- 
-+/// Lower surviving single-use `Popcount(x)` predicates after all `facts::run`
-+/// and `observe::run` iterations have completed:
-+/// - `Popcount(x) <= 1` / `< 2` -> `(x & (x - 1)) == 0`
-+/// - `Popcount(x) > 1`  / `>= 2` -> `(x & (x - 1)) != 0`
-+/// - `Popcount(x) == 0` / `!= 0` -> `x == 0` / `x != 0`
-+/// - When `!has_gp_popcnt`:
-+///   `Popcount(x) == 1` / `!= 1` -> `(x ^ (x - 1)) >_u / <=_u (x - 1)`
-+pub(crate) fn lower_surviving_popcount_predicates(
-+    func: &mut IrFunction,
-+    has_gp_popcnt: bool,
-+) -> usize {
-+    if func
-+        .blocks
-+        .iter()
-+        .any(|b| !b.source_spans.is_empty() && b.source_spans.len() != b.instructions.len())
-+    {
-+        return 0;
-+    }
-+    let mut next_val = func.sound_next_value_id();
-+    if next_val >= 4_000_000 {
-+        return 0;
-+    }
-+    let cap = (next_val as usize).saturating_add(1);
-+    let mut use_counts = vec![0u32; cap];
-+    let mut defs: Vec<Option<Instruction>> = vec![None; cap];
-+    let mut def_counts = vec![0u8; cap];
-+    let mut add_use = |id: u32| {
-+        if let Some(slot) = use_counts.get_mut(id as usize) {
-+            *slot = slot.saturating_add(1);
-+        }
-+    };
-+    for block in &func.blocks {
-+        for inst in &block.instructions {
-+            if let Some(d) = inst.dest()
-+                && let Some(slot) = def_counts.get_mut(d.0 as usize)
-+            {
-+                *slot = slot.saturating_add(1);
-+                if *slot == 1 {
-+                    defs[d.0 as usize] = Some(inst.clone());
-+                } else {
-+                    defs[d.0 as usize] = None;
-+                }
-+            }
-+            inst.for_each_used_value(&mut add_use);
-+        }
-+        block.terminator.for_each_used_value(&mut add_use);
-+    }
-+
-+    #[derive(Clone, Copy)]
-+    enum PopPredKind {
-+        IsZero(bool),
-+        AtMostOne(bool),
-+        ExactOne(bool),
-+    }
-+
-+    let peel_popcount = |mut op: Operand| -> Option<(Operand, IrType)> {
-+        for _ in 0..4 {
-+            let Operand::Value(v) = op else {
-+                return None;
-+            };
-+            if use_counts.get(v.0 as usize) != Some(&1) || def_counts.get(v.0 as usize) != Some(&1)
-+            {
-+                return None;
-+            }
-+            match defs.get(v.0 as usize)?.as_ref()? {
-+                Instruction::Copy { src, .. } => op = *src,
-+                Instruction::Cast {
-+                    src,
-+                    from_ty,
-+                    to_ty,
-+                    ..
-+                } if from_ty.is_integer()
-+                    && to_ty.is_integer()
-+                    && matches!(to_ty.size(), 1 | 2 | 4 | 8) =>
-+                {
-+                    op = *src;
-+                }
-+                Instruction::UnaryOp {
-+                    op: IrUnaryOp::Popcount,
-+                    src,
-+                    ty,
-+                    ..
-+                } if ty.is_integer() && matches!(ty.size(), 1 | 2 | 4 | 8) => {
-+                    let src_ty = match src {
-+                        Operand::Value(sv) => defs
-+                            .get(sv.0 as usize)
-+                            .and_then(|d| d.as_ref())
-+                            .and_then(|d| d.result_type())
-+                            .unwrap_or(*ty),
-+                        Operand::Const(_) => *ty,
-+                    };
-+                    if src_ty.is_integer() && matches!(src_ty.size(), 1 | 2 | 4 | 8) {
-+                        return Some((*src, src_ty.to_unsigned()));
-+                    }
-+                    return None;
-+                }
-+                _ => return None,
-+            }
-+        }
-+        None
-+    };
-+
-+    let const_signed_or_unsigned = |op: Operand, ty: IrType, signed: bool| -> Option<i128> {
-+        let w = ty.size() * 8;
-+        let bits = const_in_ring(op, w)?;
-+        if signed {
-+            let shift = 64 - w;
-+            Some((((bits << shift) as i64) >> shift) as i128)
-+        } else {
-+            Some(bits as i128)
-+        }
-+    };
-+
-+    let classify = |cmp_op: IrCmpOp, k: i128| -> Option<PopPredKind> {
-+        match (cmp_op, k) {
-+            (IrCmpOp::Eq, 0)
-+            | (IrCmpOp::Ule, 0)
-+            | (IrCmpOp::Sle, 0)
-+            | (IrCmpOp::Ult, 1)
-+            | (IrCmpOp::Slt, 1) => Some(PopPredKind::IsZero(true)),
-+            (IrCmpOp::Ne, 0)
-+            | (IrCmpOp::Ugt, 0)
-+            | (IrCmpOp::Sgt, 0)
-+            | (IrCmpOp::Uge, 1)
-+            | (IrCmpOp::Sge, 1) => Some(PopPredKind::IsZero(false)),
-+            (IrCmpOp::Ule, 1) | (IrCmpOp::Sle, 1) | (IrCmpOp::Ult, 2) | (IrCmpOp::Slt, 2) => {
-+                Some(PopPredKind::AtMostOne(true))
-+            }
-+            (IrCmpOp::Ugt, 1) | (IrCmpOp::Sgt, 1) | (IrCmpOp::Uge, 2) | (IrCmpOp::Sge, 2) => {
-+                Some(PopPredKind::AtMostOne(false))
-+            }
-+            (IrCmpOp::Eq, 1) if !has_gp_popcnt => Some(PopPredKind::ExactOne(true)),
-+            (IrCmpOp::Ne, 1) if !has_gp_popcnt => Some(PopPredKind::ExactOne(false)),
-+            _ => None,
-+        }
-+    };
-+
-+    let mut plans: Vec<(usize, usize, Vec<Instruction>)> = Vec::new();
-+    for (bi, block) in func.blocks.iter().enumerate() {
-+        for (ii, inst) in block.instructions.iter().enumerate() {
-+            if let Instruction::Cmp {
-+                dest,
-+                op,
-+                lhs,
-+                rhs,
-+                ty,
-+            } = inst
-+                && ty.is_integer()
-+                && matches!(ty.size(), 1 | 2 | 4 | 8)
-+            {
-+                let swap_op = |c: IrCmpOp| match c {
-+                    IrCmpOp::Eq => IrCmpOp::Eq,
-+                    IrCmpOp::Ne => IrCmpOp::Ne,
-+                    IrCmpOp::Ult => IrCmpOp::Ugt,
-+                    IrCmpOp::Ule => IrCmpOp::Uge,
-+                    IrCmpOp::Ugt => IrCmpOp::Ult,
-+                    IrCmpOp::Uge => IrCmpOp::Ule,
-+                    IrCmpOp::Slt => IrCmpOp::Sgt,
-+                    IrCmpOp::Sle => IrCmpOp::Sge,
-+                    IrCmpOp::Sgt => IrCmpOp::Slt,
-+                    IrCmpOp::Sge => IrCmpOp::Sle,
-+                };
-+                let cand = if let Some((x, uty)) = peel_popcount(*lhs) {
-+                    let signed = matches!(
-+                        op,
-+                        IrCmpOp::Slt | IrCmpOp::Sle | IrCmpOp::Sgt | IrCmpOp::Sge
-+                    );
-+                    const_signed_or_unsigned(*rhs, *ty, signed)
-+                        .and_then(|k| classify(*op, k).map(|kind| (*dest, x, uty, kind)))
-+                } else if let Some((x, uty)) = peel_popcount(*rhs) {
-+                    let sop = swap_op(*op);
-+                    let signed = matches!(
-+                        sop,
-+                        IrCmpOp::Slt | IrCmpOp::Sle | IrCmpOp::Sgt | IrCmpOp::Sge
-+                    );
-+                    const_signed_or_unsigned(*lhs, *ty, signed)
-+                        .and_then(|k| classify(sop, k).map(|kind| (*dest, x, uty, kind)))
-+                } else {
-+                    None
-+                };
-+                let Some((dest, x, uty, kind)) = cand else {
-+                    continue;
-+                };
-+                if next_val.checked_add(3).is_none() {
-+                    continue;
-+                }
-+                let zero = Operand::Const(IrConst::from_i64(0, uty));
-+                let one = Operand::Const(IrConst::from_i64(1, uty));
-+                let rep = match kind {
-+                    PopPredKind::IsZero(eq_zero) => vec![Instruction::Cmp {
-+                        dest,
-+                        op: if eq_zero { IrCmpOp::Eq } else { IrCmpOp::Ne },
-+                        lhs: x,
-+                        rhs: zero,
-+                        ty: uty,
-+                    }],
-+                    PopPredKind::AtMostOne(at_most_one) => {
-+                        let xm1 = Value(next_val);
-+                        let clr = Value(next_val + 1);
-+                        next_val += 2;
-+                        vec![
-+                            Instruction::BinOp {
-+                                dest: xm1,
-+                                op: IrBinOp::Sub,
-+                                lhs: x,
-+                                rhs: one,
-+                                ty: uty,
-+                            },
-+                            Instruction::BinOp {
-+                                dest: clr,
-+                                op: IrBinOp::And,
-+                                lhs: x,
-+                                rhs: Operand::Value(xm1),
-+                                ty: uty,
-+                            },
-+                            Instruction::Cmp {
-+                                dest,
-+                                op: if at_most_one {
-+                                    IrCmpOp::Eq
-+                                } else {
-+                                    IrCmpOp::Ne
-+                                },
-+                                lhs: Operand::Value(clr),
-+                                rhs: zero,
-+                                ty: uty,
-+                            },
-+                        ]
-+                    }
-+                    PopPredKind::ExactOne(eq_one) => {
-+                        let xm1 = Value(next_val);
-+                        let xr = Value(next_val + 1);
-+                        next_val += 2;
-+                        vec![
-+                            Instruction::BinOp {
-+                                dest: xm1,
-+                                op: IrBinOp::Sub,
-+                                lhs: x,
-+                                rhs: one,
-+                                ty: uty,
-+                            },
-+                            Instruction::BinOp {
-+                                dest: xr,
-+                                op: IrBinOp::Xor,
-+                                lhs: x,
-+                                rhs: Operand::Value(xm1),
-+                                ty: uty,
-+                            },
-+                            Instruction::Cmp {
-+                                dest,
-+                                op: if eq_one { IrCmpOp::Ugt } else { IrCmpOp::Ule },
-+                                lhs: Operand::Value(xr),
-+                                rhs: Operand::Value(xm1),
-+                                ty: uty,
-+                            },
-+                        ]
-+                    }
-+                };
-+                plans.push((bi, ii, rep));
-+            }
-+        }
-+    }
-+    let changes = plans.len();
-+    for (bi, ii, rep) in plans.into_iter().rev() {
-+        func.blocks[bi].splice_inst(ii, rep);
-+    }
-+    if changes > 0 {
-+        func.next_value_id = next_val;
-+    }
-+    changes
-+}
-+
- #[cfg(test)]
- mod tests {
-     use super::*;
-@@ -6647,3 +6918,206 @@ mod facts;
- 
- #[path = "bit_idioms_bytes.rs"]
- mod bytes;
-+
-+#[cfg(test)]
-+mod split_scan_and_popcount_pred_tests {
-+    use super::*;
-+    use crate::ir::reexports::{BasicBlock, BlockId, Terminator, Value};
-+
-+    fn single_block_fn(insts: Vec<Instruction>, ret: Value, max_id: u32) -> IrFunction {
-+        let mut func = IrFunction::new("test".to_string(), IrType::I32, vec![], false);
-+        func.blocks.push(BasicBlock {
-+            label: BlockId(0),
-+            instructions: insts,
-+            terminator: Terminator::Return(Some(Operand::Value(ret))),
-+            source_spans: vec![],
-+            source_inline_ids: vec![],
-+        });
-+        func.next_value_id = max_id;
-+        func
-+    }
-+
-+    #[test]
-+    fn merges_split_u64_ctz_into_wide_ctz() {
-+        crate::common::types::set_target_ptr_size(8);
-+        let insts = vec![
-+            Instruction::ParamRef {
-+                dest: Value(0),
-+                param_idx: 0,
-+                ty: IrType::U64,
-+            },
-+            Instruction::Cast {
-+                dest: Value(1),
-+                src: Operand::Value(Value(0)),
-+                from_ty: IrType::U64,
-+                to_ty: IrType::U32,
-+            },
-+            Instruction::UnaryOp {
-+                dest: Value(2),
-+                op: IrUnaryOp::Ctz,
-+                src: Operand::Value(Value(1)),
-+                ty: IrType::U32,
-+            },
-+            Instruction::BinOp {
-+                dest: Value(3),
-+                op: IrBinOp::LShr,
-+                lhs: Operand::Value(Value(0)),
-+                rhs: Operand::Const(IrConst::I32(32)),
-+                ty: IrType::U64,
-+            },
-+            Instruction::Cast {
-+                dest: Value(4),
-+                src: Operand::Value(Value(3)),
-+                from_ty: IrType::U64,
-+                to_ty: IrType::U32,
-+            },
-+            Instruction::UnaryOp {
-+                dest: Value(5),
-+                op: IrUnaryOp::Ctz,
-+                src: Operand::Value(Value(4)),
-+                ty: IrType::U32,
-+            },
-+            Instruction::BinOp {
-+                dest: Value(6),
-+                op: IrBinOp::Add,
-+                lhs: Operand::Value(Value(5)),
-+                rhs: Operand::Const(IrConst::I32(32)),
-+                ty: IrType::I32,
-+            },
-+            Instruction::Select {
-+                dest: Value(7),
-+                cond: Operand::Value(Value(1)),
-+                true_val: Operand::Value(Value(2)),
-+                false_val: Operand::Value(Value(6)),
-+                ty: IrType::I32,
-+            },
-+        ];
-+        let mut func = single_block_fn(insts, Value(7), 8);
-+        assert!(facts::run(&mut func) > 0);
-+        assert!(func.blocks[0].instructions.iter().any(|i| matches!(
-+            i,
-+            Instruction::UnaryOp {
-+                op: IrUnaryOp::Ctz,
-+                src: Operand::Value(Value(0)),
-+                ty: IrType::U64,
-+                ..
-+            }
-+        )));
-+    }
-+
-+    #[test]
-+    fn elides_narrow_roundtrip_cast_across_select_and_ashr() {
-+        let insts = vec![
-+            Instruction::ParamRef {
-+                dest: Value(0),
-+                param_idx: 0,
-+                ty: IrType::U8,
-+            },
-+            Instruction::Cast {
-+                dest: Value(1),
-+                src: Operand::Value(Value(0)),
-+                from_ty: IrType::U8,
-+                to_ty: IrType::I32,
-+            },
-+            Instruction::BinOp {
-+                dest: Value(2),
-+                op: IrBinOp::AShr,
-+                lhs: Operand::Value(Value(1)),
-+                rhs: Operand::Const(IrConst::I32(6)),
-+                ty: IrType::I32,
-+            },
-+            Instruction::Cast {
-+                dest: Value(3),
-+                src: Operand::Value(Value(2)),
-+                from_ty: IrType::I32,
-+                to_ty: IrType::U8,
-+            },
-+            Instruction::Cast {
-+                dest: Value(4),
-+                src: Operand::Value(Value(3)),
-+                from_ty: IrType::U8,
-+                to_ty: IrType::I32,
-+            },
-+        ];
-+        let mut func = single_block_fn(insts, Value(4), 5);
-+        assert!(facts::run(&mut func) > 0);
-+        assert!(func.blocks[0].instructions.iter().any(|i| matches!(
-+            i,
-+            Instruction::BinOp {
-+                dest: Value(2),
-+                op: IrBinOp::LShr,
-+                ..
-+            }
-+        )));
-+        assert!(func.blocks[0].instructions.iter().any(|i| matches!(
-+            i,
-+            Instruction::Copy {
-+                dest: Value(4),
-+                src: Operand::Value(Value(2)),
-+            }
-+        )));
-+    }
-+
-+    #[test]
-+    fn lowers_surviving_popcount_predicates_respecting_gp_popcnt() {
-+        let build = || {
-+            let insts = vec![
-+                Instruction::ParamRef {
-+                    dest: Value(0),
-+                    param_idx: 0,
-+                    ty: IrType::U64,
-+                },
-+                Instruction::UnaryOp {
-+                    dest: Value(1),
-+                    op: IrUnaryOp::Popcount,
-+                    src: Operand::Value(Value(0)),
-+                    ty: IrType::U64,
-+                },
-+                Instruction::Cast {
-+                    dest: Value(2),
-+                    src: Operand::Value(Value(1)),
-+                    from_ty: IrType::U64,
-+                    to_ty: IrType::I32,
-+                },
-+                Instruction::Cmp {
-+                    dest: Value(3),
-+                    op: IrCmpOp::Eq,
-+                    lhs: Operand::Value(Value(2)),
-+                    rhs: Operand::Const(IrConst::I32(1)),
-+                    ty: IrType::I32,
-+                },
-+                Instruction::UnaryOp {
-+                    dest: Value(4),
-+                    op: IrUnaryOp::Popcount,
-+                    src: Operand::Value(Value(0)),
-+                    ty: IrType::U64,
-+                },
-+                Instruction::Cmp {
-+                    dest: Value(5),
-+                    op: IrCmpOp::Ule,
-+                    lhs: Operand::Value(Value(4)),
-+                    rhs: Operand::Const(IrConst::I64(1)),
-+                    ty: IrType::U64,
-+                },
-+                Instruction::BinOp {
-+                    dest: Value(6),
-+                    op: IrBinOp::Or,
-+                    lhs: Operand::Value(Value(3)),
-+                    rhs: Operand::Value(Value(5)),
-+                    ty: IrType::I32,
-+                },
-+            ];
-+            single_block_fn(insts, Value(6), 7)
-+        };
-+        let mut with_popcnt = build();
-+        assert_eq!(
-+            lower_surviving_popcount_predicates(&mut with_popcnt, true),
-+            1
-+        );
-+        let mut without_popcnt = build();
-+        assert_eq!(
-+            lower_surviving_popcount_predicates(&mut without_popcnt, false),
-+            2
-+        );
-+    }
-+}
-diff --git a/src/passes/bit_idioms_count_merge.rs b/src/passes/bit_idioms_count_merge.rs
-index f3514b87..3f3de8dc 100644
---- a/src/passes/bit_idioms_count_merge.rs
-+++ b/src/passes/bit_idioms_count_merge.rs
-@@ -1,5 +1,7 @@
--//! Compose scalar zero counts at a minimum consumer. Exact widths and use
--//! counts keep shared scans intact; no variable shifts or vector costs enter.
-+//! Compose scalar zero counts at a minimum consumer or across split low/high
-+//! half-word zero scans (`low ? ctz(low) : 32 + ctz(hi)` -> `ctz64(x)`).
-+//! Exact widths and use counts keep shared scans intact; no variable shifts or
-+//! vector costs enter.
- use super::*;
- 
- fn count(cx: &Context<'_>, operand: Operand, ty: IrType) -> Option<(IrUnaryOp, Operand)> {
-@@ -26,12 +28,248 @@ fn nonzero(op: IrUnaryOp) -> Option<IrUnaryOp> {
-         _ => None,
-     }
- }
-+
-+fn peel_copy_op(cx: &Context<'_>, mut op: Operand) -> Operand {
-+    for _ in 0..8 {
-+        if let Some(Instruction::Copy { src, .. }) = cx.def(op) {
-+            op = *src;
-+        } else {
-+            break;
-+        }
-+    }
-+    op
-+}
-+
-+fn extract_low_half(
-+    cx: &Context<'_>,
-+    op: Operand,
-+    half_w: usize,
-+    full_w: usize,
-+) -> Option<Operand> {
-+    match cx.def(peel_copy_op(cx, op))? {
-+        Instruction::Cast {
-+            src,
-+            from_ty,
-+            to_ty,
-+            ..
-+        } if from_ty.is_integer()
-+            && to_ty.is_integer()
-+            && to_ty.size() * 8 == half_w
-+            && from_ty.size() * 8 == full_w =>
-+        {
-+            Some(peel_copy_op(cx, *src))
-+        }
-+        _ => None,
-+    }
-+}
-+
-+fn extract_high_half(
-+    cx: &Context<'_>,
-+    op: Operand,
-+    half_w: usize,
-+    full_w: usize,
-+) -> Option<Operand> {
-+    let shr = extract_low_half(cx, op, half_w, full_w)?;
-+    match cx.def(shr)? {
-+        Instruction::BinOp {
-+            op: IrBinOp::LShr,
-+            lhs,
-+            rhs,
-+            ty,
-+            ..
-+        } if ty.is_integer()
-+            && ty.size() * 8 == full_w
-+            && fixed_shift_count(*rhs, full_w) == Some(half_w as u32) =>
-+        {
-+            Some(peel_copy_op(cx, *lhs))
-+        }
-+        _ => None,
-+    }
-+}
-+
-+/// Fold `low != 0 ? ctz(low) : (half_w + ctz(hi))` -> `(ty)ctz_wide(x)` and
-+/// `hi != 0 ? clz(hi) : (half_w + clz(low))` -> `(ty)clz_wide(x)`.
-+fn fold_split_half(
-+    inst: &Instruction,
-+    cx: &Context<'_>,
-+    facts: &Facts,
-+    fresh: Value,
-+) -> Option<Vec<Instruction>> {
-+    let Instruction::Select {
-+        dest,
-+        cond,
-+        true_val,
-+        false_val,
-+        ty,
-+    } = inst
-+    else {
-+        return None;
-+    };
-+    if !scalar(*ty) {
-+        return None;
-+    }
-+    let half_w = ty.size() * 8;
-+    let full_w = half_w * 2;
-+    let full_ty = match full_w {
-+        16 => IrType::U16,
-+        32 => IrType::U32,
-+        64 if crate::common::types::target_ptr_size() >= 8 => IrType::U64,
-+        _ => return None,
-+    };
-+
-+    let (cond_subj, nz_arm, z_arm) = match cx.def(peel_copy_op(cx, *cond)) {
-+        Some(Instruction::Cmp {
-+            op: cmp_op @ (IrCmpOp::Ne | IrCmpOp::Eq | IrCmpOp::Ugt),
-+            lhs,
-+            rhs,
-+            ty: cty,
-+            ..
-+        }) if scalar(*cty) && uses(cx, *cond, 1) => {
-+            let cw = cty.size() * 8;
-+            let subj = if const_in_ring(*rhs, cw) == Some(0) {
-+                *lhs
-+            } else if *cmp_op != IrCmpOp::Ugt && const_in_ring(*lhs, cw) == Some(0) {
-+                *rhs
-+            } else {
-+                return None;
-+            };
-+            if *cmp_op == IrCmpOp::Eq {
-+                (peel_copy_op(cx, subj), *false_val, *true_val)
-+            } else {
-+                (peel_copy_op(cx, subj), *true_val, *false_val)
-+            }
-+        }
-+        _ => (peel_copy_op(cx, *cond), *true_val, *false_val),
-+    };
-+
-+    let nz_op = peel_copy_op(cx, nz_arm);
-+    let z_op = peel_copy_op(cx, z_arm);
-+    if !uses(cx, nz_op, 1) || !uses(cx, z_op, 1) {
-+        return None;
-+    }
-+
-+    let Instruction::UnaryOp {
-+        op: op_a,
-+        src: part_a,
-+        ty: ty_a,
-+        ..
-+    } = cx.def(nz_op)?
-+    else {
-+        return None;
-+    };
-+    if !same_width_scalar(*ty_a, *ty) || peel_copy_op(cx, *part_a) != cond_subj {
-+        return None;
-+    }
-+    let is_ctz = matches!(op_a, IrUnaryOp::Ctz | IrUnaryOp::CtzNonZero);
-+    let is_clz = matches!(op_a, IrUnaryOp::Clz | IrUnaryOp::ClzNonZero);
-+    if !is_ctz && !is_clz {
-+        return None;
-+    }
-+
-+    let Instruction::BinOp {
-+        op: add_op @ (IrBinOp::Add | IrBinOp::Or),
-+        lhs: z_lhs,
-+        rhs: z_rhs,
-+        ty: z_ty,
-+        ..
-+    } = cx.def(z_op)?
-+    else {
-+        return None;
-+    };
-+    if !same_width_scalar(*z_ty, *ty) {
-+        return None;
-+    }
-+    let scan_b = if const_in_ring(*z_rhs, half_w) == Some(half_w as u64) {
-+        *z_lhs
-+    } else if const_in_ring(*z_lhs, half_w) == Some(half_w as u64) {
-+        *z_rhs
-+    } else {
-+        return None;
-+    };
-+    let mut scan_b_peeled = peel_copy_op(cx, scan_b);
-+    if let Some(Instruction::Cast {
-+        src,
-+        from_ty,
-+        to_ty,
-+        ..
-+    }) = cx.def(scan_b_peeled)
-+        && same_width_scalar(*from_ty, *to_ty)
-+    {
-+        scan_b_peeled = peel_copy_op(cx, *src);
-+    }
-+    if !uses(cx, scan_b_peeled, 1) {
-+        return None;
-+    }
-+    let Instruction::UnaryOp {
-+        op: op_b,
-+        src: part_b,
-+        ty: ty_b,
-+        ..
-+    } = cx.def(scan_b_peeled)?
-+    else {
-+        return None;
-+    };
-+    if !same_width_scalar(*ty_b, *ty)
-+        || (is_ctz && !matches!(op_b, IrUnaryOp::Ctz | IrUnaryOp::CtzNonZero))
-+        || (is_clz && !matches!(op_b, IrUnaryOp::Clz | IrUnaryOp::ClzNonZero))
-+    {
-+        return None;
-+    }
-+
-+    let (x_from_a, x_from_b) = if is_ctz {
-+        (
-+            extract_low_half(cx, *part_a, half_w, full_w)?,
-+            extract_high_half(cx, *part_b, half_w, full_w)?,
-+        )
-+    } else {
-+        (
-+            extract_high_half(cx, *part_a, half_w, full_w)?,
-+            extract_low_half(cx, *part_b, half_w, full_w)?,
-+        )
-+    };
-+    if x_from_a != x_from_b {
-+        return None;
-+    }
-+    let x = x_from_a;
-+    let x_nonzero = cx.known(x, full_ty, facts, 8).1 != 0;
-+    // `op_a` sits on the `part_a != 0` arm of the Select, so `CtzNonZero` /
-+    // `ClzNonZero` on `part_a` already agrees with total `Ctz` / `Clz` for all
-+    // `x` (including `x == 0`, which chooses `z_arm`). Only `op_b` + `Add`
-+    // determine the `x == 0` value (`half_w + half_w = full_w`).
-+    let zero_safe = matches!(op_b, IrUnaryOp::Ctz | IrUnaryOp::Clz) && *add_op == IrBinOp::Add;
-+    if !zero_safe && !x_nonzero {
-+        return None;
-+    }
-+    let wide_op = match (is_ctz, x_nonzero) {
-+        (true, true) => IrUnaryOp::CtzNonZero,
-+        (true, false) => IrUnaryOp::Ctz,
-+        (false, true) => IrUnaryOp::ClzNonZero,
-+        (false, false) => IrUnaryOp::Clz,
-+    };
-+    Some(vec![
-+        Instruction::UnaryOp {
-+            dest: fresh,
-+            op: wide_op,
-+            src: x,
-+            ty: full_ty,
-+        },
-+        Instruction::Cast {
-+            dest: *dest,
-+            src: Operand::Value(fresh),
-+            from_ty: full_ty,
-+            to_ty: *ty,
-+        },
-+    ])
-+}
- pub(super) fn fold(
-     inst: &Instruction,
-     cx: &Context<'_>,
-     facts: &Facts,
-     fresh: Value,
- ) -> Option<Vec<Instruction>> {
-+    if let Some(split) = fold_split_half(inst, cx, facts, fresh) {
-+        return Some(split);
-+    }
-     let Instruction::Select {
-         dest,
-         cond,
-diff --git a/src/passes/bit_idioms_facts.rs b/src/passes/bit_idioms_facts.rs
-index 0a153994..8a449127 100644
---- a/src/passes/bit_idioms_facts.rs
-+++ b/src/passes/bit_idioms_facts.rs
-@@ -142,8 +142,39 @@ impl Context<'_> {
-             }) if same_width_scalar(*t, ty) => match self.truth(*cond, facts, depth - 1) {
-                 Some(true) => self.known(*true_val, ty, facts, depth - 1),
-                 Some(false) => self.known(*false_val, ty, facts, depth - 1),
--                None => (0, 0),
-+                None => {
-+                    let tb = self.known(*true_val, ty, facts, depth - 1);
-+                    let fb = self.known(*false_val, ty, facts, depth - 1);
-+                    (tb.0 & fb.0, tb.1 & fb.1)
-+                }
-             },
-+            Some(Instruction::UnaryOp { op, src, ty: t, .. }) if same_width_scalar(*t, ty) => {
-+                match op {
-+                    IrUnaryOp::Parity => (mask ^ 1, 0),
-+                    IrUnaryOp::Popcount
-+                    | IrUnaryOp::Clz
-+                    | IrUnaryOp::ClzNonZero
-+                    | IrUnaryOp::Ctz
-+                    | IrUnaryOp::CtzNonZero => {
-+                        let sw = self
-+                            .def(*src)
-+                            .and_then(|d| d.result_type())
-+                            .map_or(w, |st| st.size() * 8);
-+                        let max_val = match op {
-+                            IrUnaryOp::ClzNonZero | IrUnaryOp::CtzNonZero => sw.saturating_sub(1),
-+                            _ => sw,
-+                        } as u64;
-+                        let bits_used = 64 - max_val.leading_zeros();
-+                        let low_mask = if bits_used >= 64 {
-+                            u64::MAX
-+                        } else {
-+                            (1u64 << bits_used) - 1
-+                        };
-+                        ((mask ^ (low_mask & mask)) & mask, 0)
-+                    }
-+                    _ => (0, 0),
-+                }
-+            }
-             Some(Instruction::BinOp {
-                 op,
-                 lhs,
-@@ -168,6 +199,18 @@ impl Context<'_> {
-                             )
-                         }
-                     }
-+                    IrBinOp::AShr if fixed_shift_count(*rhs, w).is_some() => {
-+                        let n = fixed_shift_count(*rhs, w).unwrap_or(0);
-+                        let sign_bit = 1u64 << (w - 1);
-+                        let fill = mask ^ (mask >> n);
-+                        if (a.0 & sign_bit) != 0 {
-+                            ((a.0 >> n) | fill, a.1 >> n)
-+                        } else if (a.1 & sign_bit) != 0 {
-+                            (a.0 >> n, (a.1 >> n) | fill)
-+                        } else {
-+                            (a.0 >> n, a.1 >> n)
-+                        }
-+                    }
-                     IrBinOp::Add | IrBinOp::Sub if a.0 | a.1 == mask && b.0 | b.1 == mask => {
-                         let n = if *op == IrBinOp::Add {
-                             a.1.wrapping_add(b.1)
-@@ -542,6 +585,60 @@ fn fold_known_bitop(
-     cx: &Context<'_>,
-     facts: &Facts,
- ) -> Option<Vec<Instruction>> {
-+    if let Instruction::Cast {
-+        dest,
-+        src,
-+        from_ty,
-+        to_ty,
-+    } = inst
-+        && scalar(*from_ty)
-+        && scalar(*to_ty)
-+        && from_ty.size() < to_ty.size()
-+        && let Some(Instruction::Cast {
-+            src: orig,
-+            from_ty: orig_ty,
-+            to_ty: mid_ty,
-+            ..
-+        }) = cx.def(*src)
-+        && *mid_ty == *from_ty
-+        && same_width_scalar(*orig_ty, *to_ty)
-+    {
-+        let w = to_ty.size() * 8;
-+        let nw = from_ty.size() * 8;
-+        let mask = u64::MAX >> (64 - w);
-+        let nmask = u64::MAX >> (64 - nw);
-+        let upper = mask ^ nmask;
-+        let (kz, ko) = cx.known(*orig, *to_ty, facts, 8);
-+        let same_rep = *orig_ty == *to_ty || (kz & (1u64 << (w - 1))) != 0;
-+        if same_rep {
-+            if from_ty.is_unsigned() && (kz & upper) == upper {
-+                return Some(copy(*dest, *orig));
-+            }
-+            if from_ty.is_signed() {
-+                let sign_and_upper = upper | (1u64 << (nw - 1));
-+                if (kz & sign_and_upper) == sign_and_upper
-+                    || (ko & sign_and_upper) == sign_and_upper
-+                {
-+                    return Some(copy(*dest, *orig));
-+                }
-+            }
-+        }
-+    }
-+    if let Instruction::BinOp {
-+        dest,
-+        op: IrBinOp::AShr,
-+        lhs,
-+        rhs,
-+        ty,
-+    } = inst
-+        && scalar(*ty)
-+    {
-+        let w = ty.size() * 8;
-+        let (kz, _) = cx.known(*lhs, *ty, facts, 8);
-+        if (kz & (1u64 << (w - 1))) != 0 {
-+            return Some(vec![bin(*dest, IrBinOp::LShr, *lhs, *rhs, *ty)]);
-+        }
-+    }
-     if facts.0.is_empty() {
-         return None;
-     }
-@@ -1204,34 +1301,53 @@ fn fold_bzhi_mask(inst: &Instruction, cx: &Context<'_>, facts: &Facts) -> Option
-         return None;
-     }
-     let w = ty.size() * 8;
--    let ring = u64::MAX >> (64 - w);
--    let req_zero: u64 = if w == 64 { 0xC0 } else { 0xE0 };
--    for (x, mask_op) in [(*lhs, *rhs), (*rhs, *lhs)] {
--        let Operand::Value(mv) = mask_op else {
-+    for (x, raw_mask_op) in [(*lhs, *rhs), (*rhs, *lhs)] {
-+        let Operand::Value(raw_mv) = raw_mask_op else {
-             continue;
-         };
--        if cx.uses.get(mv.0 as usize) != Some(&1) {
-+        if cx.uses.get(raw_mv.0 as usize) != Some(&1) {
-             continue;
-         }
-+        // Peel an optional zero-extending U32 -> 64-bit Cast on the mask.
-+        let (mask_op, mw) = match cx.def(raw_mask_op) {
-+            Some(Instruction::Cast {
-+                src: Operand::Value(inner_v),
-+                from_ty: IrType::U32,
-+                to_ty,
-+                ..
-+            }) if w == 64
-+                && same_width_scalar(*to_ty, *ty)
-+                && cx.uses.get(inner_v.0 as usize) == Some(&1) =>
-+            {
-+                (Operand::Value(*inner_v), 32usize)
-+            }
-+            _ => (raw_mask_op, w),
-+        };
-+        let ring = u64::MAX >> (64 - mw);
-         cx.visits.set(256);
--        let (shl_op, want_base) = match cx.def(mask_op) {
-+        let (raw_shl_op, want_base) = match cx.def(mask_op) {
-             Some(Instruction::BinOp {
-                 op: IrBinOp::Sub,
-                 lhs: s,
-                 rhs: one,
-                 ty: mty,
-                 ..
--            }) if same_width_scalar(*mty, *ty) && const_in_ring(*one, w) == Some(1) => (*s, 1u64),
-+            }) if mty.is_integer()
-+                && mty.size() * 8 == mw
-+                && const_in_ring(*one, mw) == Some(1) =>
-+            {
-+                (*s, 1u64)
-+            }
-             Some(Instruction::BinOp {
-                 op: IrBinOp::Add,
-                 lhs: a,
-                 rhs: b,
-                 ty: mty,
-                 ..
--            }) if same_width_scalar(*mty, *ty) => {
--                if const_in_ring(*b, w) == Some(ring) {
-+            }) if mty.is_integer() && mty.size() * 8 == mw => {
-+                if const_in_ring(*b, mw) == Some(ring) {
-                     (*a, 1u64)
--                } else if const_in_ring(*a, w) == Some(ring) {
-+                } else if const_in_ring(*a, mw) == Some(ring) {
-                     (*b, 1u64)
-                 } else {
-                     continue;
-@@ -1242,17 +1358,17 @@ fn fold_bzhi_mask(inst: &Instruction, cx: &Context<'_>, facts: &Facts) -> Option
-                 src: s,
-                 ty: mty,
-                 ..
--            }) if same_width_scalar(*mty, *ty) => (*s, ring),
-+            }) if mty.is_integer() && mty.size() * 8 == mw => (*s, ring),
-             Some(Instruction::BinOp {
-                 op: IrBinOp::Xor,
-                 lhs: a,
-                 rhs: b,
-                 ty: mty,
-                 ..
--            }) if same_width_scalar(*mty, *ty) => {
--                if const_in_ring(*b, w) == Some(ring) {
--                    (*a, ring)
--                } else if const_in_ring(*a, w) == Some(ring) {
-+            }) if mty.is_integer() && mty.size() * 8 == mw => {
-+                if const_in_ring(*b, mw) == Some(ring) {
-+                    (*a, 1u64)
-+                } else if const_in_ring(*a, mw) == Some(ring) {
-                     (*b, ring)
-                 } else {
-                     continue;
-@@ -1260,12 +1376,30 @@ fn fold_bzhi_mask(inst: &Instruction, cx: &Context<'_>, facts: &Facts) -> Option
-             }
-             _ => continue,
-         };
--        let Operand::Value(sv) = shl_op else {
-+        let Operand::Value(raw_sv) = raw_shl_op else {
-             continue;
-         };
--        if cx.uses.get(sv.0 as usize) != Some(&1) {
-+        if cx.uses.get(raw_sv.0 as usize) != Some(&1) {
-             continue;
-         }
-+        // Peel an optional U32/I32 -> 64-bit Cast on `1 << count` when `want_base == 1`
-+        // (`(uint64_t)(1u << count) - 1`, valid for `count < 32`, or `< 31` if signed).
-+        let (shl_op, sw, signed_shl_ext) = match cx.def(raw_shl_op) {
-+            Some(Instruction::Cast {
-+                src: Operand::Value(inner_sv),
-+                from_ty: from_s @ (IrType::U32 | IrType::I32),
-+                to_ty,
-+                ..
-+            }) if mw == 64
-+                && want_base == 1
-+                && to_ty.is_integer()
-+                && to_ty.size() * 8 == 64
-+                && cx.uses.get(inner_sv.0 as usize) == Some(&1) =>
-+            {
-+                (Operand::Value(*inner_sv), 32usize, from_s.is_signed())
-+            }
-+            _ => (raw_shl_op, mw, false),
-+        };
-         let Some(Instruction::BinOp {
-             op: IrBinOp::Shl,
-             lhs: base,
-@@ -1276,8 +1410,9 @@ fn fold_bzhi_mask(inst: &Instruction, cx: &Context<'_>, facts: &Facts) -> Option
-         else {
-             continue;
-         };
--        if !same_width_scalar(*sty, *ty)
--            || const_in_ring(*base, w) != Some(want_base)
-+        if !sty.is_integer()
-+            || sty.size() * 8 != sw
-+            || const_in_ring(*base, sw) != Some(want_base)
-             || !matches!(count, Operand::Value(_))
-         {
-             continue;
-@@ -1286,6 +1421,13 @@ fn fold_bzhi_mask(inst: &Instruction, cx: &Context<'_>, facts: &Facts) -> Option
-         if !scalar(count_ty) {
-             continue;
-         }
-+        let req_zero: u64 = if signed_shl_ext {
-+            0xF0
-+        } else if sw == 64 {
-+            0xC0
-+        } else {
-+            0xE0
-+        };
-         let (kz, _) = cx.known(*count, count_ty, facts, 8);
-         if (kz & req_zero) == req_zero {
-             return Some(vec![bin(*dest, IrBinOp::Bzhi, x, *count, *ty)]);
-diff --git a/src/passes/mod.rs b/src/passes/mod.rs
-index 0817f3f1..62324b11 100644
---- a/src/passes/mod.rs
-+++ b/src/passes/mod.rs
-@@ -4302,6 +4302,26 @@ pub(crate) fn run_passes(
-         std::mem::swap(&mut dirty, &mut changed);
-     }
- 
-+    // Lower surviving single-use Popcount(x) predicates (`<= 1`, `> 1`, and on
-+    // targets without scalar GP POPCNT `== 1` / `!= 1`) now that all fixpoint
-+    // `facts::run` / `observe::run` iterations have finished observing Popcount.
-+    if opt_level >= 2 && !pass_disabled(&disabled, "bit_idioms") {
-+        let has_gp_popcnt = matches!(
-+            target,
-+            crate::backend::Target::X86_64 | crate::backend::Target::I686
-+        ) && loop_idiom_capabilities.native_popcount;
-+        let pop_pred_changes = module.for_each_function(|func| {
-+            let n = bit_idioms::lower_surviving_popcount_predicates(func, has_gp_popcnt);
-+            if n > 0 {
-+                let _ = dce::eliminate_dead_code(func);
-+            }
-+            n
-+        });
-+        if pop_pred_changes > 0 {
-+            verify::verify_after_pass(module, "popcount_predicates");
-+        }
-+    }
-+
-     // The branches a way in decides, behind the rounds: the threads of the
-     // late `jump_thread` position below (which stays for what the late passes
-     // expose and for the latch copies), taken where the late passes still
--- 
-2.47.3
-
-
-From 8e1c51961057d6f5cc80752caae17a68cb1ce44f Mon Sep 17 00:00:00 2001
-From: arena-agent <297053741+arena-agent@users.noreply.github.com>
-Date: Thu, 3 Dec 2026 04:54:26 +0000
-Subject: [PATCH 4/4] switch_lut/i686: support 33..=64-bit split-dword packed
- LUTs and broaden i686 cmov diamond folding
-
----
- src/backend/i686/codegen/peephole.rs | 218 +++++++++++++++++++++------
- src/passes/switch_lut.rs             | 110 +++++++++++++-
- 2 files changed, 282 insertions(+), 46 deletions(-)
-
-diff --git a/src/backend/i686/codegen/peephole.rs b/src/backend/i686/codegen/peephole.rs
-index a2f144b3..ec915183 100644
---- a/src/backend/i686/codegen/peephole.rs
-+++ b/src/backend/i686/codegen/peephole.rs
-@@ -6327,7 +6327,21 @@ fn propagate_reg_copies(store: &mut LineStore, infos: &mut [LineInfo]) -> bool {
-                     .split_ascii_whitespace()
-                     .next()
-                     .is_some_and(|mn| mn.starts_with("xchg"));
--                let new_line = if is_xchg {
-+                // Never break a self-clearing zero idiom (`xorl %eax, %eax` or
-+                // `subl %eax, %eax`) into `xorl %src, %eax`: the self-xor has
-+                // no true input dependency, keeps `movl %src, %eax` dead, and
-+                // preserves `SelectArmOp::Imm(0)` for `try_fold_select_diamond`.
-+                let is_self_zero = {
-+                    if let Some((mn, rest)) = line.split_once(' ')
-+                        && matches!(mn, "xorl" | "xorw" | "xorb" | "subl" | "subw" | "subb")
-+                        && let Some((a_op, b_op)) = rest.split_once(',')
-+                    {
-+                        a_op.trim() == b_op.trim()
-+                    } else {
-+                        false
-+                    }
-+                };
-+                let new_line = if is_xchg || is_self_zero {
-                     None
-                 } else if is_flag_only_cmp {
-                     replace_att_operand_reg(store.get(j), dst_name, src_name, true)
-@@ -15509,32 +15523,53 @@ fn try_fold_select_diamond(
-     let cc = cc.to_string();
-     let true_label = true_label.to_string();
- 
--    // Producer: the previous significant line must be a pure flag-writing
--    // compare/test (or `bt` for CF-only conditions). These write no GP register,
--    // so the false move's sources are what the original false path observed.
-+    // Producer: walk backwards across at most 4 flag-preserving register moves
-+    // (`setcc`, `mov*`, `leal`) to reach a pure flag-writing compare/test (or
-+    // `bt` for CF-only conditions). Nothing before `a` is reordered by this
-+    // rewrite (`cmov` is emitted after `a`), so intervening flag-preserving
-+    // instructions execute identically on both paths.
-     let mut p = a;
--    while p > fstart {
--        p -= 1;
--        if !infos[p].is_steppable() && infos[p].kind != LineKind::Empty {
--            break;
-+    let mut skipped_flag_free = 0usize;
-+    let prod_ok = loop {
-+        while p > fstart {
-+            p -= 1;
-+            if !infos[p].is_steppable() && infos[p].kind != LineKind::Empty {
-+                break;
-+            }
-         }
--    }
--    if p == a || infos[p].is_steppable() || infos[p].kind == LineKind::Empty {
--        return false;
--    }
--    if infos[p].kind == LineKind::InlineAsm {
--        return false;
--    }
--    let prod_mn = trimmed(store, &infos[p], p)
--        .split_ascii_whitespace()
--        .next()
--        .unwrap_or("")
--        .to_string();
--    let prod_ok = matches!(
--        prod_mn.as_str(),
--        "cmpl" | "cmpw" | "cmpb" | "testl" | "testw" | "testb"
--    ) || (matches!(prod_mn.as_str(), "btl" | "btw")
--        && matches!(cc.as_str(), "c" | "nc" | "b" | "ae" | "nb" | "nae"));
-+        if p == a
-+            || infos[p].is_steppable()
-+            || infos[p].kind == LineKind::Empty
-+            || infos[p].kind == LineKind::InlineAsm
-+        {
-+            break false;
-+        }
-+        let prod_mn = trimmed(store, &infos[p], p)
-+            .split_ascii_whitespace()
-+            .next()
-+            .unwrap_or("");
-+        if matches!(
-+            prod_mn,
-+            "cmpl" | "cmpw" | "cmpb" | "testl" | "testw" | "testb"
-+        ) || (matches!(prod_mn, "btl" | "btw")
-+            && matches!(cc.as_str(), "c" | "nc" | "b" | "ae" | "nb" | "nae"))
-+        {
-+            break true;
-+        }
-+        let preserves_flags = matches!(
-+            infos[p].kind,
-+            LineKind::SetCC { .. } | LineKind::Move { .. }
-+        ) || (matches!(infos[p].kind, LineKind::Other { .. })
-+            && matches!(
-+                prod_mn,
-+                "movl" | "movw" | "movb" | "movzbl" | "movzwl" | "movsbl" | "movswl" | "leal"
-+            ));
-+        if preserves_flags && skipped_flag_free < 4 && p > fstart {
-+            skipped_flag_free += 1;
-+            continue;
-+        }
-+        break false;
-+    };
-     if !prod_ok {
-         return false;
-     }
-@@ -15604,13 +15639,88 @@ fn try_fold_select_diamond(
-         return false;
-     }
- 
--    apply_select_diamond_rewrite(store, infos, (a, b, c, d, e), &cc, false_arm, true_arm)
-+    apply_select_diamond_rewrite(
-+        store,
-+        infos,
-+        (a, b, c, d, e),
-+        (f, fend),
-+        &cc,
-+        false_arm,
-+        true_arm,
-+    )
-+}
-+
-+/// Find a caller-saved GPR (`%eax`, `%ecx`, `%edx`) distinct from `exclude`
-+/// that is provably overwritten by a full 32-bit write within 8 straight-line
-+/// instructions after `after_idx` before any read of that register.
-+fn find_dead_scratch_after(
-+    store: &LineStore,
-+    infos: &[LineInfo],
-+    after_idx: usize,
-+    fend: usize,
-+    exclude: RegId,
-+) -> Option<RegId> {
-+    for cand in [REG_EAX, REG_ECX, REG_EDX] {
-+        if cand == exclude {
-+            continue;
-+        }
-+        let mut idx = after_idx + 1;
-+        let mut steps = 0usize;
-+        while idx < fend && steps < 8 {
-+            if infos[idx].is_nop()
-+                || infos[idx].kind == LineKind::Empty
-+                || is_debug_location(store, infos, idx)
-+            {
-+                idx += 1;
-+                continue;
-+            }
-+            if infos[idx].is_barrier() || infos[idx].kind == LineKind::InlineAsm {
-+                break;
-+            }
-+            steps += 1;
-+            let line = trimmed(store, &infos[idx], idx);
-+            let (reads, _) = line_reg_use_def(store, infos, idx);
-+            if (reads & (1u16 << cand)) != 0 {
-+                // Self-zero `xorl %cand, %cand` overwrites without reading.
-+                let is_cand_zero = if let Some((mn, rest)) = line.split_once(' ')
-+                    && mn == "xorl"
-+                    && let Some((lo, ro)) = rest.split_once(',')
-+                {
-+                    lo.trim() == reg32_name(cand) && ro.trim() == reg32_name(cand)
-+                } else {
-+                    false
-+                };
-+                if is_cand_zero {
-+                    return Some(cand);
-+                }
-+                break;
-+            }
-+            let full_overwrite = match infos[idx].kind {
-+                LineKind::Move { dst, src } => dst == cand && src != cand,
-+                LineKind::LoadEbp { reg, .. } | LineKind::Pop { reg } => reg == cand,
-+                LineKind::Other { dest_reg } if dest_reg == cand => {
-+                    let mn = line.split_ascii_whitespace().next().unwrap_or("");
-+                    matches!(
-+                        mn,
-+                        "movl" | "movzbl" | "movzwl" | "movsbl" | "movswl" | "leal"
-+                    ) && line.ends_with(reg32_name(cand))
-+                }
-+                _ => false,
-+            };
-+            if full_overwrite {
-+                return Some(cand);
-+            }
-+            idx += 1;
-+        }
-+    }
-+    None
- }
- 
- fn apply_select_diamond_rewrite(
-     store: &mut LineStore,
-     infos: &mut [LineInfo],
-     (a, b, c, d, e): (usize, usize, usize, usize, usize),
-+    (f, fend): (usize, usize),
-     cc: &str,
-     false_arm: SelectArmOp,
-     true_arm: SelectArmOp,
-@@ -15627,6 +15737,7 @@ fn apply_select_diamond_rewrite(
-             MoveSize::B => None,
-         }
-     };
-+    let mut new_a: Option<String> = None;
-     let (new_b, new_c): (Option<String>, String) = match (false_arm, true_arm) {
-         (SelectArmOp::Reg { src: fs, .. }, SelectArmOp::Reg { src: ts, .. }) => {
-             if ts == fd {
-@@ -15668,28 +15779,45 @@ fn apply_select_diamond_rewrite(
-             )
-         }
-         (SelectArmOp::Imm { imm: f_imm, .. }, SelectArmOp::Imm { imm: t_imm, .. }) => {
--            if size != MoveSize::L || !((f_imm == 0 && t_imm == 1) || (f_imm == 1 && t_imm == 0)) {
-+            if size != MoveSize::L {
-                 return false;
-             }
--            let Some(byte_dst) = narrow_reg_name(fd, MoveSize::B) else {
--                return false;
--            };
--            let set_cc = if f_imm == 0 {
--                cc
--            } else {
--                let Some(inv) = invert_select_cc(cc) else {
-+            if (f_imm == 0 && t_imm == 1) || (f_imm == 1 && t_imm == 0) {
-+                let Some(byte_dst) = narrow_reg_name(fd, MoveSize::B) else {
-                     return false;
-                 };
--                inv
--            };
--            let dst_name = reg32_name(fd);
--            (
--                Some(format!("    movl $0, {dst_name}")),
--                format!("    set{set_cc} {byte_dst}"),
--            )
-+                let set_cc = if f_imm == 0 {
-+                    cc
-+                } else {
-+                    let Some(inv) = invert_select_cc(cc) else {
-+                        return false;
-+                    };
-+                    inv
-+                };
-+                let dst_name = reg32_name(fd);
-+                (
-+                    Some(format!("    movl $0, {dst_name}")),
-+                    format!("    set{set_cc} {byte_dst}"),
-+                )
-+            } else if let Some(scratch) = find_dead_scratch_after(store, infos, f, fend, fd) {
-+                let dst_name = reg32_name(fd);
-+                let scratch_name = reg32_name(scratch);
-+                new_a = Some(format!("    movl ${f_imm}, {dst_name}"));
-+                (
-+                    Some(format!("    movl ${t_imm}, {scratch_name}")),
-+                    format!("    cmov{cc}l {scratch_name}, {dst_name}"),
-+                )
-+            } else {
-+                return false;
-+            }
-         }
-     };
--    infos[a].kind = LineKind::Nop;
-+    if let Some(a_str) = new_a {
-+        store.replace(a, a_str);
-+        infos[a] = classify_line_ctx(store.get(a), infos[a].ebp_gpr);
-+    } else {
-+        infos[a].kind = LineKind::Nop;
-+    }
-     if let Some(b_str) = new_b {
-         store.replace(b, b_str);
-         infos[b] = classify_line_ctx(store.get(b), infos[b].ebp_gpr);
-@@ -17781,6 +17909,12 @@ mod tests {
-         assert!(out3.contains("movl $0, %eax"), "{out3}");
-         assert!(out3.contains("setb %al"), "{out3}");
- 
-+        // Flag-preserving `setc + movzbl` between `btl` and `jc` + `(Imm, Imm)`
-+        // with `%eax` overwritten right after `.Le:` -> `movl $7, %ecx; movl $42, %eax; cmovcl %eax, %ecx`.
-+        let bt_imm_imm = "f:\n    btl %ebx, %eax\n    setc %al\n    movzbl %al, %eax\n    jc .Lt\n    movl $7, %ecx\n    jmp .Le\n.Lt:\n    movl $42, %ecx\n.Le:\n    testl %esi, %esi\n    movl $7, %eax\n    cmovnel %ecx, %eax\n    ret\n";
-+        let out4 = run_cmov_fold(bt_imm_imm);
-+        assert!(out4.contains("cmovcl %eax, %ecx"), "{out4}");
-+
-         // `btl` leaves ZF undefined, so `je` after `btl` must NOT fold.
-         let bt_zf = "f:\n    btl %ecx, %edx\n    je .Lt\n    movl %esi, %eax\n    jmp .Le\n.Lt:\n    movl %ebx, %eax\n.Le:\n    ret\n";
-         let out4 = run_cmov_fold(bt_zf);
-diff --git a/src/passes/switch_lut.rs b/src/passes/switch_lut.rs
-index 39bd491b..acd1a11e 100644
---- a/src/passes/switch_lut.rs
-+++ b/src/passes/switch_lut.rs
-@@ -638,9 +638,10 @@ fn choose_encoding(table: &[i64], def_val: i64, word_bits: u64) -> Option<LutEnc
-     } else {
-         return None;
-     };
--    if span.checked_mul(bits_per_entry)? > word_bits {
-+    if span.checked_mul(bits_per_entry)? > 64 {
-         return None;
-     }
-+    let _ = word_bits;
-     let entry_mask = (1u64 << bits_per_entry) - 1;
-     let mut packed = 0u64;
-     for (i, &v) in table.iter().enumerate() {
-@@ -924,8 +925,8 @@ fn apply_plan(func: &mut IrFunction, plan: SwitchPlan, is_32bit: bool, next_vid:
-                 base,
-                 def_val,
-             } => emit_packed_lookup(
--                block, tracked, span, is_32bit, word_ty, res_ty, in_range, idx, packed, shift_log2,
--                entry_mask, base, def_val, next_vid,
-+                block, tracked, span, is_32bit, word_ty, res_ty, plan.span, in_range, idx, packed,
-+                shift_log2, entry_mask, base, def_val, next_vid,
-             ),
-         };
- 
-@@ -1156,6 +1157,7 @@ fn emit_packed_lookup(
-     is_32bit: bool,
-     word_ty: IrType,
-     res_ty: IrType,
-+    table_span: u64,
-     in_range: Value,
-     idx: Operand,
-     packed: u64,
-@@ -1178,6 +1180,45 @@ fn emit_packed_lookup(
-             ty: word_ty,
-         },
-     );
-+    let total_bits = table_span << shift_log2;
-+    let packed_word = if is_32bit && total_bits > 32 {
-+        let lo32 = packed as u32;
-+        let hi32 = (packed >> 32) as u32;
-+        if lo32 == hi32 {
-+            Operand::Const(IrConst::I32(lo32 as i32))
-+        } else {
-+            let half_entries = 32u64 >> shift_log2;
-+            let in_lo = fresh(next_vid);
-+            push_inst(
-+                block,
-+                tracked,
-+                span,
-+                Instruction::Cmp {
-+                    dest: in_lo,
-+                    op: IrCmpOp::Ult,
-+                    lhs: idx,
-+                    rhs: Operand::Const(IrConst::I32(half_entries as i32)),
-+                    ty: IrType::U32,
-+                },
-+            );
-+            let chosen = fresh(next_vid);
-+            push_inst(
-+                block,
-+                tracked,
-+                span,
-+                Instruction::Select {
-+                    dest: chosen,
-+                    cond: Operand::Value(in_lo),
-+                    true_val: Operand::Const(IrConst::I32(lo32 as i32)),
-+                    false_val: Operand::Const(IrConst::I32(hi32 as i32)),
-+                    ty: IrType::U32,
-+                },
-+            );
-+            Operand::Value(chosen)
-+        }
-+    } else {
-+        make_word_const(packed, is_32bit)
-+    };
-     let shr = fresh(next_vid);
-     push_inst(
-         block,
-@@ -1186,7 +1227,7 @@ fn emit_packed_lookup(
-         Instruction::BinOp {
-             dest: shr,
-             op: IrBinOp::LShr,
--            lhs: make_word_const(packed, is_32bit),
-+            lhs: packed_word,
-             rhs: Operand::Value(shift_amt),
-             ty: word_ty,
-         },
-@@ -1838,4 +1879,65 @@ mod tests {
-             .count();
-         assert_eq!(bittests, 2, "{:#?}", func.blocks[0]);
-     }
-+
-+    #[test]
-+    fn packed_wide_64bit_table_splits_into_two_dwords_on_ilp32() {
-+        let vals: [i32; 16] = [3, 7, 1, 12, 5, 9, 2, 15, 6, 11, 4, 14, 0, 10, 8, 13];
-+        let mut func = IrFunction::new("packed16".into(), IrType::I32, vec![], false);
-+        let mut blocks = Vec::with_capacity(18);
-+        let cases: Vec<(i64, BlockId)> = (0..16).map(|i| (i as i64, BlockId(i + 1))).collect();
-+        blocks.push(BasicBlock {
-+            label: BlockId(0),
-+            instructions: vec![Instruction::ParamRef {
-+                dest: Value(0),
-+                param_idx: 0,
-+                ty: IrType::U32,
-+            }],
-+            terminator: Terminator::Switch {
-+                val: Operand::Value(Value(0)),
-+                cases,
-+                default: BlockId(17),
-+                ty: IrType::U32,
-+            },
-+            source_spans: Vec::new(),
-+            source_inline_ids: Vec::new(),
-+        });
-+        for (i, &v) in vals.iter().enumerate() {
-+            blocks.push(block(
-+                (i + 1) as u32,
-+                Terminator::Return(Some(Operand::Const(IrConst::I32(v)))),
-+            ));
-+        }
-+        blocks.push(block(
-+            17,
-+            Terminator::Return(Some(Operand::Const(IrConst::I32(16)))),
-+        ));
-+        func.blocks = blocks;
-+        func.next_value_id = 1;
-+        assert_eq!(run_function(&mut func, true), 1);
-+        let insts = &func.blocks[0].instructions;
-+        assert_eq!(
-+            insts
-+                .iter()
-+                .filter(|i| matches!(i, Instruction::Select { .. }))
-+                .count(),
-+            2,
-+            "ILP32 64-bit packed LUT must select dword half + out-of-range default: {insts:#?}"
-+        );
-+        assert_eq!(
-+            insts
-+                .iter()
-+                .filter(|i| matches!(
-+                    i,
-+                    Instruction::BinOp {
-+                        op: IrBinOp::LShr,
-+                        ty: IrType::U32,
-+                        ..
-+                    }
-+                ))
-+                .count(),
-+            1,
-+            "{insts:#?}"
-+        );
-+    }
- }
--- 
-2.47.3
-
+diff --git a/tests/regression/i686_narrow_ebp_load_is_not_a_dword_kill.flags b/tests/regression/i686_narrow_ebp_load_is_not_a_dword_kill.flags
+new file mode 100644
+index 00000000..bc3ac548
+--- /dev/null
++++ b/tests/regression/i686_narrow_ebp_load_is_not_a_dword_kill.flags
+@@ -0,0 +1 @@
++-O0 -m32
