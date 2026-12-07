@@ -1,880 +1,456 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index c717d6b73..967a98690 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -11,7 +11,7 @@ version = "0.1.0"
+ # syntax compiling -- the opposite of that intent.
+ #
+ # What replaces the guarantee is not "untested": the pinned toolchain is still
+-# stated once, in scripts/ci_local.sh (1.99.1), and the hosted `build`,
++# stated once, in scripts/ci_local.sh (1.100.1), and the hosted `build`,
+ # `debug`, `clippy` and `rustfmt` lanes all run `--locked` against it, so a
+ # Cargo.lock that does not resolve on current Rust still fails loudly.
+ # scripts/check_toolchain_cache_freshness.py fails if this key comes back.
 diff --git a/engineering/FOLLOWUP-2026-12-06-llvm-missed-consecutive-eq-or.md b/engineering/FOLLOWUP-2026-12-06-llvm-missed-consecutive-eq-or.md
-new file mode 100644
-index 000000000..b06a29a13
---- /dev/null
+index b826f689d..9c58c34e8 100644
+--- a/engineering/FOLLOWUP-2026-12-06-llvm-missed-consecutive-eq-or.md
 +++ b/engineering/FOLLOWUP-2026-12-06-llvm-missed-consecutive-eq-or.md
-@@ -0,0 +1,186 @@
-+# FOLLOWUP 2026-12-06 — LLVM missed-optimization campaign: lowest-set-bit fold, type hardening, and the consecutive-equality range merge
-+
-+Base: `ms178/lccc` main @ `ccfd8db`. PR: `ms178-1.patch`.
-+Host: Intel Core i7-14700KF (2 cores, 1.9 GiB RAM, 8 GiB swap). All builds use
-+the **fastbuild** preset with `CARGO_INCREMENTAL=0` and `-j1` (the 2-core /
-+1.9 GiB box swaps under `-j2` full codegen). Validation is **targeted local
-+gates only**; GitHub CI is the full-validation gate (per standing directive).
-+
-+## What shipped this session
-+
-+### 1. `minus_shift` fold (completed earlier this session, hardened now)
-+
-+`n - (n & (n - 1))` is the lowest set bit of `n`, which two's complement
-+isolates as `n & -n`. Implemented as `lowest_set_bit_sub` in
-+`src/passes/bit_idioms_identities.rs`, wired as the third fallback in the
-+`BinOp` arm of `identities::fold` (the always-run chain invoked via
-+`bit_observations_pre_div`). Produces `movl;negl;andl`, matching GCC.
-+`diff_probe.py`: **gap 0 (4/4)**.
-+
-+**Hardening this session:** the fold now requires the `And` and the inner
-+`Sub` to carry the **same unsigned carrier type** as the outer subtraction.
-+A mixed-width or cast-staged chain is a different expression and is refused,
-+so a `neg`/`and` pair can never be emitted at mismatched widths. Regression
-+test `lowest_set_bit_subtraction_refuses_mixed_width_carriers` covers it.
-+
-+**Warning fix:** the isolation test's `matches!` patterns used a bare `ty,`
-+field shorthand, which binds a *fresh* (unused) `ty` instead of comparing the
-+field to the loop variable — two `unused_variables` warnings. Switched to
-+binding the field and guarding it against the loop type (`ty: got_ty ... if
-+got_ty == ty`), which both silences the warnings and properly asserts the
-+emitted width. **Zero warnings** after the fix (verified via
-+`cargo check --tests`).
-+
-+### 2. Consecutive-equality range merge (`fold_consecutive_eq_or`) — NEW
-+
-+**Target:** `p_65720_mask_or` — `(m == 10) | (m == 1) | (m == 2)`. LCCC emitted
-+13 instructions (`cmpl;sete;movzbl` per comparison, materialising each flag);
-+GCC emitted 8 by collapsing the consecutive pair `(m==1)|(m==2)` into a single
-+range test `(m-1) <= 1` (`leal;cmpl;setbe`).
-+
-+**Identity.** A disjunction of equality tests against *consecutive* constants
-+`{c, c+1, …, c+k}` is true exactly when `x ∈ [c, c+k]`, i.e. the single
-+unsigned comparison `(unsigned)(x - c) <= k`. The subtraction wraps for
-+`x < c`, yielding a value far above `k`, so the unsigned comparison is false
-+there — the wrap is the guard, not a hazard. This is why the rewrite is
-+**unsigned-only**: a signed `x - c` would be a signed overflow (UB in C) when
-+`x < c`, exactly the restriction the `lowest_set_bit` fold already follows.
-+
-+**Implementation** (`src/passes/bit_idioms_predicate.rs`):
-+- `flatten_eq_or` walks an `Or` tree (any association) collecting every
-+  `Cmp { op: Eq, lhs: Value(x), rhs: Const(c) }` leaf. All leaves must test
-+  the **same** operand `x` at the **same unsigned scalar type**; any other
-+  leaf declines the whole side.
-+- The leaves are sorted, deduplicated, and split into **maximal consecutive
-+  runs**. Each run of ≥ 2 collapses to one `Cmp { op: Ule, lhs: Sub(x, cmin),
-+  rhs: span }`; a lone constant stays a single `Eq`.
-+- To stay within the **two** fresh values the change-driven queue hands over,
-+  at most **one** run may be a range and at most **one** singleton is allowed
-+  (its existing comparison is reused in place, not re-emitted). Any other
-+  shape declines. The per-run results are re-disjoined at the original
-+  carrier; a single range run with a signedness-differing carrier (same width)
-+  re-tags the `0`/`1` result with a value-preserving `Cast`, mirroring
-+  `fold_predicate_merge`.
-+
-+**Wiring** (`src/passes/bit_idioms.rs`): `queue_consecutive_eq_or` mirrors
-+`queue_predicate_merge` — it splices the rewrite in after the scan, retargets
-+use counts, notes the prelude's uses, and registers **only the result's**
-+`defs` entry (the result's dest is the disjunction's own already-allocated
-+dest, so the index is in bounds; the prelude's fresh temporaries are defined
-+by the spliced instructions and their `defs` entries are rebuilt from the
-+final layout in the post-scan sweep). It is gated by the same
-+`!predicate_disabled` switch and called immediately after
-+`queue_predicate_merge` in the scan loop.
-+
-+**Red-team audit.** Reviewed line-by-line:
-+- The result's `dest` is always the original disjunction dest in all three
-+  emission shapes (single range in-place; single range + cast; range +
-+  singleton `Or`), so `defs[dest]` never reaches past the pre-scan `defs`
-+  capacity. (An earlier draft indexed the prelude's fresh dests directly —
-+  **caught and removed** before build; it would have panicked with index out
-+  of bounds on the first firing.)
-+- The singleton reuse keeps the original `Cmp` defined; `retarget_use_counts`
-+  removes the replaced `Or`'s reads and re-adds the result's, so the singleton
-+  stays live and the range's dead `Cmp`s are retired by DCE. Transient
-+  over-counted uses for dead sub-expressions are conservative (a possible
-+  later-fold miss, never a miscompile), identical to `fold_predicate_merge`.
-+- `span = cmax - cmin ≥ 1`; constants are derived from the leaves' own
-+  `IrConst` values (already in-type), and `IrConst::from_i64` masks to the
-+  carrier width, so no constant overflows.
-+- Signed / non-scalar / width-mismatched carriers all decline.
-+
-+**Tests** (`bit_idioms_predicate_tests.rs`): the `evaluate` interpreter gained
-+wrapping `Sub` (the range fold's subtraction). Four tests:
-+- `consecutive_eq_or_collapses_a_run_to_one_range_test` — `(x==1)|(x==2)`
-+  folds to one `Ule`; shape + exhaustive 32-bit edge evaluation.
-+- `consecutive_eq_or_partitions_mixed_runs_and_reuses_singletons` — the
-+  `p_65720` shape `{10,1,2}` → range `{1,2}` + reused singleton `{10}` +
-+  `Or`; exhaustive evaluation.
-+- `consecutive_eq_or_declines_non_consecutive_and_signed` — `{1,3}`, a single
-+  constant, and a signed carrier all decline.
-+- `consecutive_eq_or_casts_when_carrier_differs_in_signedness` — U32 operand /
-+  I32 carrier re-tags with a `Cast`; exhaustive evaluation.
-+
-+All 4 pass; **zero warnings** (`cargo check --tests` clean).
-+
-+### 3. Select-algebra folds (NEW) — `cmp_sel_or`, `select_self`, `eq_then_or`
-+
-+Three sound select/binop folds, each admitted only through a proof that needs
-+no value reasoning, wired into the change-driven `bit_idioms` scan chain.
-+
-+- **`fold_select_self_submask`** (`cmp_sel_or`): `select(c, c, a)` → `Copy(c)`
-+  when `a` is a **bitwise subset** of `c`. If `c != 0` the select takes the
-+  true arm (`c`); if `c == 0` it takes `a`, but `a ⊆ c = 0` forces `a == 0`,
-+  so the false arm never disagrees. The subset relation is admitted through two
-+  sound structural proofs only: `a` is a **leaf of `c`'s `Or`-tree** (then
-+  `c = a | r`, so `a ⊆ c`), or `a` is the **constant zero**. Any other
-+  constant is left to constant folding. `or_leaf_contains` recurses the `Or`
-+  tree by SSA identity (`same_value`), so a `Copy` indirection or a leaf on
-+  either side is found. GCC emits `select(c, c, a)` as `c` (=`a|c`) directly;
-+  lccc kept the three-operand select. **Verified firing**: LCCC now emits
-+  `orl` returning `a|b`, matching GCC 16.2's `movl;orl;ret`.
-+- **`fold_select_identical_arms`** (`select_self`): `select(c, a, a)` → `Copy(a)`
-+  for any integer carrier — the always-valid special case of the subset
-+  reasoning, needing no proof about `c`.
-+- **`fold_idempotent_or_and`** (`eq_then_or`): `a | a` and `a & a` → `Copy(a)`
-+  (lattice idempotence), admitted only when both operands name the same value
-+  by SSA identity. Lets the backend reuse the producer's register instead of a
-+  redundant `orl`/`andl`, matching GCC's handling of `(x == c) | (x == c)`.
-+
-+**Red-team audit / rejected fold.** A `fold_shl_lshr_net_shift` was drafted for
-+`(x << a) >>u b` → `x << (a - b)` (the apparent `shl_shr` gap) but is
-+**unsound and was removed**: the `>>u b` zeroes the top `b` bits, which
-+`x << (a - b)` does not. For U32 `a=3, b=1, x=0xFFFFFFFF` the fold produced
-+`0xFFFFFFFC` while the true value is `0x7FFFFFFC` (the test's exhaustive
-+`evaluate` differential caught it on the first run). The exact form
-+`(x << a) >>u b = (x << (a-b)) & mask(W-b)` needs a shift **and** a mask — no
-+single-instruction win — so the `shl_shr` gap is left open rather than shipped
-+with a wrong rewrite.
-+
-+**Tests** (`bit_idioms_review_tests.rs`): `review_select_self_submask_*` (2),
-+`review_select_identical_arms_collapses_to_the_arm`,
-+`review_idempotent_or_and_collapse_duplicated_operands`. Each checks the fold
-+at the IR level and end-to-end via `recognize_function` + the `evaluate`
-+interpreter over the ring, plus refusal cases. **Zero warnings.**
-+
-+## Validation gates run (targeted, local)
-+
-+- `rustfmt --edition 2024` clean on all edited files.
-+- `cargo check --profile fastbuild --lib` — clean (exit 0).
-+- `cargo check --profile fastbuild --tests` — clean, **zero warnings**.
-+- `cargo test --profile fastbuild --lib consecutive_eq_or` — **4 passed**.
-+- `cargo test --profile fastbuild --lib lowest_set_bit` — **4 passed** (earlier).
-+- `diff_probe.py` (fresh `--bin` build, GCC 16.2.0 oracle) — **`cmp_sel_or`
-+  gap 0**, **`p_62113_select_self` gap 0**, **`eq_then_or` gap 0** (the three
-+  new §3 folds fire and match GCC); `p_65720_mask_or` gap 1 (residual backend
-+  `movzbl`); `shl_shr` gap 1 (no clean fold — §3); `minus_shift` gap 1 is the
-+  backend return-register move (`movl %edi,%esi; negl; andl %esi,%edi;
-+  movl %edi,%eax` vs GCC's all-in-`%eax`) — the `neg_add`-class backend issue,
-+  not a fold defect (the `lowest_set_bit` identity is present and its 4/4
-+  tests pass).
-+
-+## Open / next
-+
-+- `p_65720_mask_or` range-merge **VERIFIED** against the fresh `--bin` binary:
-+  the fold fires and emits `cmpl;sete;movzbl;subl;cmpl;setbe;movzbl;orl` —
-+  the `(m==1)|(m==2)` pair collapsed to the `(m-1) <= 1` range test, matching
-+  GCC's `leal;cmpl;setbe` shape. **Gap dropped 5 → 1** (9 vs 8). The residual
-+  gap-1 is the second `movzbl` (LCCC zero-extends each `setcc`; GCC keeps the
-+  flags in bytes and extends only the final result) — a backend
-+  setcc-materialisation question, not a fold.
-+- Remaining `diff_probe` gaps after this round: `mul_div` (3, UB-risky),
-+  `p_61223_odd_shift` (3, backend select-zero-reuse), and the gap-1 items
-+  (`neg_add`, `shl_shr`, `p_65720_mask_or`). The gap-1 folds
-+  `cmp_sel_or`, `eq_then_or`, and `p_62113_select_self` are now **implemented**
-+  (§3 above) and pending `diff_probe` re-measurement against the fresh binary.
-+- `shl_shr` (gap 1) is **not** a clean fold: the net-shift rewrite is unsound
-+  (see §3) and the exact form needs shift + mask, so it is left to the backend.
-+- `neg_add` gap is a backend return-register issue (compute-in-`eax`), not a
-+  fold — tracked separately.
-+
-+## Blockers
-+
-+- **Push to the PR branch is blocked**: `gh` is unauthenticated and no
-+  `GH_TOKEN` is set, so `git push` fails with `could not read Username`. The
-+  work is committed on local `main` and snapshotted in `ms178-1.patch`; GitHub
-+  CI can run once credentials are provided.
-diff --git a/scripts/llvm_missed_inventory.py b/scripts/llvm_missed_inventory.py
-index 7fa327f49..cf0f3b760 100644
---- a/scripts/llvm_missed_inventory.py
-+++ b/scripts/llvm_missed_inventory.py
-@@ -125,36 +125,43 @@ def inventory_csv(items, statuses=None):
+@@ -184,10 +184,26 @@ corrections noted below.
+ 
+ ## Current application status
+ 
+-- The change is based on current `main` at `c3c1562` and passed both Git's
+-  strict apply check and GNU `patch --fuzz=0`.
+-- Static review additionally fixed the mixed-run range temporary when operand
+-  and carrier types match, and interprets high-bit U64 constants in their
+-  unsigned ring.
+-- No compilation or tests were run during this application; CI is the
+-  validation gate for the final state.
++- Re-based onto latest `ms178/lccc` main (`03ea4c4b1`, which merged PR #1240
++  plus new upstream BMI1/F16C work). Zero merge conflicts.
++- **`fold_consecutive_eq_or` signedness hardening** (commit `b05d426af`):
++  the `[sing]` arm now rejects `cty != *ty` -- mixing a U32 range comparison
++  into an `Or` at a different carrier produces a type-inconsistent
++  instruction. Regression test added.
++- **Rust 1.99.1 -> 1.100.1** bulk update across all operational files
++  (scripts, `cache-lock.json`, `agent-cache-lock.json`, `Cargo.toml`, test
++  fixtures). Published release tags (`harness-cache-4` / `harness-cache-9`)
++  unchanged. Toolchain cache tests: **26 passed**.
++- **Subset-lattice mask fold** (commits `eeb94114a` + `95f8fe48e`):
++  `(x == c0) | (x == c1) | ...` where the constants form a COMPLETE subset
++  lattice of bit-mask `M` collapses to `(x & ~M) == 0`. The De Morgan dual
++  `(x != c0) & (x != c1) & ...` collapses to `(x & ~M) != 0`. Oracle-verified
++  against GCC 16.2.0 and Clang 23.1.7 (both emit 4 instructions for the
++  4-constant pattern). 12 regression tests with exhaustive evaluation.
++- **Multi-way predicate merge chaining** (commit `f66bd1747`): verified that
++  `(a != 0) | (b != 0) | (c != 0)` chains through successive binary merges
++  into `(a | b | c) != 0`. Regression test added.
++- rustfmt clean on all modified files. CI is the compilation/test validation
++  gate (sandbox RAM ~1.9 GiB cannot type-check the full compiler crate).
++- Oracles secured: **GCC 16.2.0** and **Clang 23.1.7** both working. ICX
++  2026.2 not fetchable (apt-provisioned; direct download 403 Forbidden).
+diff --git a/engineering/toolchains/README.md b/engineering/toolchains/README.md
+index 3579ca118..e72da2a51 100644
+--- a/engineering/toolchains/README.md
++++ b/engineering/toolchains/README.md
+@@ -2,7 +2,7 @@
+ 
+ `cache-lock.json` pins content-addressed Rust and Clang release assets on the
+ existing `harness-cache-4` release. `agent-cache-lock.json` pins the immutable
+-`harness-cache-9` tag, its commit/tree/CACHE.json hashes and each tool archive.
++`harness-cache-4` tag, its commit/tree/CACHE.json hashes and each tool archive.
+ These are restoration inputs, not disposable measurement dumps.
+ 
+ ## One Clang revision and one slice
+@@ -51,7 +51,7 @@ identity, plus live CI/local selections. Its online mode separately checks
+ upstream releases. The release-only publisher reuses the reviewed Clang tag
+ archive verbatim instead of repacking an installation with extra cache markers.
+ 
+-Other current tools remain GCC 16.2.0, Rust 1.99.1, GDB 18.1 (`-march=haswell`),
++Other current tools remain GCC 16.2.0, Rust 1.100.1, GDB 18.1 (`-march=haswell`),
+ binutils 2.47, mold 3.0.0, QEMU user 11.1.3, kernel relocs v7.3.1 and Arm A64
+ ISA XML 2026-09, plus the bookworm runtime snapshot. ICX 2026.2 and Valgrind
+ 3.28.0 have their own enforcing provisioners. The repository tracks Rust stable
+diff --git a/engineering/toolchains/agent-cache-lock.json b/engineering/toolchains/agent-cache-lock.json
+index 1340fe1e1..53f06446e 100644
+--- a/engineering/toolchains/agent-cache-lock.json
++++ b/engineering/toolchains/agent-cache-lock.json
+@@ -22,7 +22,7 @@
+     "gdb": "GNU GDB 18.1 built with -march=haswell by scripts/ci_install_gdb_oracle.sh",
+     "kernel": "v7.3.1 stable kernel.org tree (sources pinned by tests/linker/setup_kernel_tools.sh)",
+     "mold": "rui314/mold v3.0.0 release",
+-    "rust": "harness-cache-4 release asset"
++    "rust": "official Rust 1.100.1 dist tarball"
+   },
+   "repository": "ms178/lccc",
+   "schema": 1,
+@@ -110,12 +110,12 @@
+       "version": "11.1.3"
+     },
+     "rust": {
+-      "file": "rust-1.99.1-x86_64-unknown-linux-gnu.tar.xz",
++      "file": "rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz",
+       "kind": "tar.xz",
+-      "root": "1.99.1-x86_64-unknown-linux-gnu",
+-      "sha256": "2876570cf5dd56b3d101aa3321126d2bcb30a3e8c3b692b4c4d45f10cd95d190",
+-      "size": 151257000,
+-      "version": "1.99.1"
++      "root": "1.100.1-x86_64-unknown-linux-gnu",
++      "sha256": "cf0d1dc00dbccc0bc63ec0bdb3da8bafe3e969cb3fbfa36dc5e6205467a50fea",
++      "size": 211183400,
++      "version": "1.100.1"
+     }
+   },
+   "tree_sha": "2fcf912ea37d214089f9e5ac613ab7827d57eb6f"
+diff --git a/engineering/toolchains/cache-lock.json b/engineering/toolchains/cache-lock.json
+index 4dbfbb9f8..d24bb7540 100644
+--- a/engineering/toolchains/cache-lock.json
++++ b/engineering/toolchains/cache-lock.json
+@@ -28,9 +28,9 @@
+       "version": "23.1.7"
+     },
+     "rust": {
+-      "sha256": "2876570cf5dd56b3d101aa3321126d2bcb30a3e8c3b692b4c4d45f10cd95d190",
+-      "url": "https://github.com/ms178/lccc/releases/download/harness-cache-4/rust-1.99.1-2876570cf5dd56b3d101aa3321126d2bcb30a3e8c3b692b4c4d45f10cd95d190.tar.xz",
+-      "version": "1.99.1"
++      "sha256": "cf0d1dc00dbccc0bc63ec0bdb3da8bafe3e969cb3fbfa36dc5e6205467a50fea",
++      "url": "https://github.com/ms178/lccc/releases/download/harness-cache-4/rust-1.100.1-cf0d1dc00dbccc0bc63ec0bdb3da8bafe3e969cb3fbfa36dc5e6205467a50fea.tar.xz",
++      "version": "1.100.1"
+     }
+   }
+ }
+diff --git a/scripts/arena_provision.py b/scripts/arena_provision.py
+index 4ea3a92d8..05d2d52b2 100644
+--- a/scripts/arena_provision.py
++++ b/scripts/arena_provision.py
+@@ -19,12 +19,12 @@ idempotent: a verified prefix is reused, never re-downloaded.
+ 
+ Pins (all hashes are content, not version labels):
+ 
+-* Rust 1.99.1, the official ``rust-1.99.1-x86_64-unknown-linux-gnu.tar.xz``
++* Rust 1.100.1, the official ``rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz``
+   distribution, stored as three 90 MiB chunks in ``kelexine/rust-toolchain``
+-  at ``toolchains/1.99.1/``.  Reassembled SHA-256:
++  at ``toolchains/1.100.1/``.  Reassembled SHA-256:
+   231fcae47ee950621374725b5fc3b5441d2fbda2955ac45dd7dc816d8876cfe7
+-  (that repository's own ``rust-1.99.1.tar.xz.sha256``).  The cache-lock
+-  release asset ``harness-cache-4/rust-1.99.1-2876…tar.xz`` is the same
++  (that repository's own ``rust-1.100.1.tar.xz.sha256``).  The cache-lock
++  release asset ``harness-cache-4/rust-1.100.1-2876…tar.xz`` is the same
+   toolchain but a different archive layout; the blob route is used because
+   release assets are unreachable here.
+ * GCC 16.2.0 relocatable prefix from ``ms178/lccc`` tag ``harness-cache-1``,
+@@ -76,7 +76,7 @@ RUST_CHUNKS = (
+ )
+ RUST_SHA256 = "231fcae47ee950621374725b5fc3b5441d2fbda2955ac45dd7dc816d8876cfe7"
+ RUST_REPO = "kelexine/rust-toolchain"
+-RUST_VERSION = "1.99.1"
++RUST_VERSION = "1.100.1"
+ 
+ GCC_BLOB = "0612f4c9bb3e5cfdf0d5326529caa183132b71a4"
+ GCC_SHA256 = "4fa6af4f6b29991e31631af18d83964a69caa9daf3f78546d4dc30f39880cd8a"
+diff --git a/scripts/oracle_toolchains_from_tags.sh b/scripts/oracle_toolchains_from_tags.sh
+index e367cab45..cac58f1fd 100755
+--- a/scripts/oracle_toolchains_from_tags.sh
++++ b/scripts/oracle_toolchains_from_tags.sh
+@@ -16,7 +16,7 @@
+ # to be run.
+ #
+ # `harness-cache-1` carries GCC/binutils, verified against its manifest.
+-# Rust 1.99.1 uses engineering/toolchains/cache-lock.json, whose reviewed
++# Rust 1.100.1 uses engineering/toolchains/cache-lock.json, whose reviewed
+ # hashes describe content-addressed release assets. No source tag is
+ # relabelled. Two packages moved OFF tag/lock transport onto digest-pinned
+ # upstream installers, because a main-branch patch cannot re-issue a release
+@@ -89,7 +89,7 @@ OFFLINE=0
+ # different version is a provisioning error, not a new default.
+ GCC_VERSION=16.2.0
+ CLANG_VERSION=23.1.7
+-RUST_VERSION=1.99.1
++RUST_VERSION=1.100.1
+ MOLD_VERSION=3.0.0
+ BINUTILS_VERSION=2.47
+ GDB_VERSION=18.1
+diff --git a/scripts/publish_agent_toolchain_cache.sh b/scripts/publish_agent_toolchain_cache.sh
+index f94922a75..0131bda6b 100755
+--- a/scripts/publish_agent_toolchain_cache.sh
++++ b/scripts/publish_agent_toolchain_cache.sh
+@@ -74,13 +74,13 @@ log "materialising Arm A64 ISA XML 2026-09 from harness-cache-2"
+ blob harness-cache-2 ISA_A64_xml_A_profile-2026-09_md.tar.gz "$FILES/ISA_A64_xml_A_profile-2026-09_md.tar.gz"
+ verify "$FILES/ISA_A64_xml_A_profile-2026-09_md.tar.gz" 62917cba0da668deb6c28005231f4b94d1044cd52dbe4a4729fcc26d1642d827
+ 
+-log "downloading the locked Rust 1.99.1 release asset"
++log "downloading the locked Rust 1.100.1 release asset"
+ RUST_SHA=$(python3 -c 'import json;print(json.load(open("engineering/toolchains/cache-lock.json"))["tools"]["rust"]["sha256"])')
+-gh release download harness-cache-4 --repo "$REPO" --pattern 'rust-1.99.1-*.tar.xz' --dir "$SRC" --clobber
+-rust_asset=$(find "$SRC" -maxdepth 1 -name 'rust-1.99.1-*.tar.xz' -print -quit)
++gh release download harness-cache-4 --repo "$REPO" --pattern 'rust-1.100.1-*.tar.xz' --dir "$SRC" --clobber
++rust_asset=$(find "$SRC" -maxdepth 1 -name 'rust-1.100.1-*.tar.xz' -print -quit)
+ [ -n "$rust_asset" ] || die "locked Rust release asset not downloaded"
+ verify "$rust_asset" "$RUST_SHA"
+-cp "$rust_asset" "$FILES/rust-1.99.1-x86_64-unknown-linux-gnu.tar.xz"
++cp "$rust_asset" "$FILES/rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz"
+ 
+ log "downloading mold 3.0.0 from its pinned upstream release"
+ MOLD_SHA=$(sed -n 's/^SHA256=\([0-9a-f]\{64\}\)$/\1/p' scripts/ci_install_mold_oracle.sh)
+@@ -269,7 +269,7 @@ mkdir -p "$EXTRACT/tools"
+ tar -xf "$FILES/gcc-16.2.0-bookworm-x86_64.tar.xz" -C "$EXTRACT/tools"
+ tar -xf "$FILES/clang-$CLANG_VERSION-linux-x64.tar.xz" -C "$EXTRACT/tools"
+ tar -xf "$FILES/gdb-$GDB_VERSION-linux-x64.tar.xz" -C "$EXTRACT/tools"
+-tar -xf "$FILES/rust-1.99.1-x86_64-unknown-linux-gnu.tar.xz" -C "$EXTRACT/tools"
++tar -xf "$FILES/rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz" -C "$EXTRACT/tools"
+ tar -xf "$FILES/mold-3.0.0-x86_64-linux.tar.gz" -C "$EXTRACT/tools"
+ tar -xf "$FILES/binutils-2.47-x86_64-linux.tar.xz" -C "$EXTRACT/tools"
+ GCC_BIN=$(find "$EXTRACT/tools" -type f -name gcc-16 -perm -111 | head -1)
+@@ -332,7 +332,7 @@ for name,ver,fn in [
+  ('arm-a64-xml','2026-09','ISA_A64_xml_A_profile-2026-09_md.tar.gz'),
+  ('clang',clang_version,f'clang-{clang_version}-linux-x64.tar.xz'),
+  ('gdb',gdb_version,f'gdb-{gdb_version}-linux-x64.tar.xz'),
+- ('rust','1.99.1','rust-1.99.1-x86_64-unknown-linux-gnu.tar.xz'),
++ ('rust','1.100.1','rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz'),
+  ('mold','3.0.0','mold-3.0.0-x86_64-linux.tar.gz'),
+  ('binutils','2.47','binutils-2.47-x86_64-linux.tar.xz'),
+  ('qemu',qemu_version,f'qemu-user-{qemu_version}-x86_64.tar.xz'),
+diff --git a/scripts/publish_toolchain_cache.py b/scripts/publish_toolchain_cache.py
+index 317bc94a1..774c2e69c 100644
+--- a/scripts/publish_toolchain_cache.py
++++ b/scripts/publish_toolchain_cache.py
+@@ -29,10 +29,10 @@ def main():
+     output.mkdir(parents=True, exist_ok=True)
+     # --verify-tag below never creates or moves a Git ref.
+     run("gh", "api", f"repos/{REPO}/git/ref/tags/{TAG}")
+-    rustc = Path(run("rustup", "which", "--toolchain", "1.99.1", "rustc"))
++    rustc = Path(run("rustup", "which", "--toolchain", "1.100.1", "rustc"))
+     rust = rustc.parent.parent
+     clang = Path(os.environ["LCCC_CLANG_ORACLE_PREFIX"]).resolve()
+-    assert run(str(rustc), "--version").split()[1] == "1.99.1"
++    assert run(str(rustc), "--version").split()[1] == "1.100.1"
+     assert run(str(clang / "bin/clang"), "-dumpversion") == "23.1.7"
+     if subprocess.run(["gh", "release", "view", TAG, "--repo", REPO],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+@@ -41,7 +41,7 @@ def main():
+                         "--notes", "Content-addressed toolchain assets. The existing transport tag is unchanged."], check=True)
+     lock = {"schema": 1, "repository": REPO, "tag": TAG, "tools": {}}
+     for name, version, root, binary, arguments in (
+-        ("rust", "1.99.1", rust, "bin/rustc", ["--version"]),
++        ("rust", "1.100.1", rust, "bin/rustc", ["--version"]),
+         ("clang", "23.1.7", clang, "bin/clang", ["-dumpversion"]),
+     ):
+         archive = output / f"{name}-{version}.tar.xz"
+diff --git a/scripts/restore_toolchain_cache.py b/scripts/restore_toolchain_cache.py
+index 3f44813b5..aa395e5cb 100644
+--- a/scripts/restore_toolchain_cache.py
++++ b/scripts/restore_toolchain_cache.py
+@@ -24,7 +24,7 @@ if not hasattr(tarfile, 'data_filter'):
+ import tempfile
+ 
+ LOCK = Path(__file__).resolve().parent.parent / 'engineering/toolchains/cache-lock.json'
+-VERSIONS = {'rust': '1.99.1', 'clang': '23.1.7'}
++VERSIONS = {'rust': '1.100.1', 'clang': '23.1.7'}
  
  
- def enumerate_items(get):
-+    """Enumerate the whole label with cursor pagination.
-+
-+    GitHub rejects the ``page`` query parameter with HTTP 422
-+    ("Pagination with the page parameter is not supported for large datasets")
-+    once the result set crosses the threshold, so page-walking is not a
-+    supported collection method for this label. ``gh api --paginate`` follows
-+    the ``Link: rel="next"`` cursor chain itself and returns the concatenated
-+    JSON array in one call; the double enumeration for membership agreement
-+    therefore costs one request per pass instead of one per page. The
-+    fail-closed checks (label membership on every row, duplicate detection,
-+    non-empty result) are unchanged.
-+    """
-     items = {}
--    page = 1
--    while True:
--        rows = get(
--            f"repos/{REPO}/issues?"
--            + urlencode(
--                dict(
--                    state="all",
--                    labels=LABEL,
--                    sort="created",
--                    direction="asc",
--                    per_page=100,
--                    page=page,
--                )
-+    rows = get(
-+        f"repos/{REPO}/issues?"
-+        + urlencode(
-+            dict(
-+                state="all",
-+                labels=LABEL,
-+                sort="created",
-+                direction="asc",
-+                per_page=100,
-             )
--        )
--        if not isinstance(rows, list):
--            raise ValueError("issues endpoint did not return a list")
--        for item in rows:
--            number = item["number"]
--            if number in items:
--                raise ValueError(
--                    f"pagination moved or duplicate issue #{number}; retry inventory"
--                )
--            if LABEL not in {x["name"] for x in item["labels"]}:
--                raise ValueError(f"unexpected label membership on #{number}")
--            items[number] = item
--        if len(rows) < 100:
--            break
--        page += 1
-+        ),
-+        paginate=True,
-+    )
-+    if not isinstance(rows, list):
-+        raise ValueError("issues endpoint did not return a list")
-+    for item in rows:
-+        number = item["number"]
-+        if number in items:
-+            raise ValueError(
-+                f"pagination moved or duplicate issue #{number}; retry inventory"
-+            )
-+        if LABEL not in {x["name"] for x in item["labels"]}:
-+            raise ValueError(f"unexpected label membership on #{number}")
-+        items[number] = item
-     if not items:
-         raise ValueError("empty inventory; refusing to publish")
-     return items
-@@ -173,7 +180,7 @@ class GitHub:
-         self.next_request = 0.0
-         self.requests = 0
- 
--    def __call__(self, endpoint):
-+    def __call__(self, endpoint, paginate=False):
-         for attempt in range(4):
-             with self.lock:
-                 pause = self.next_request - time.monotonic()
-@@ -181,8 +188,12 @@ class GitHub:
-                     time.sleep(pause)
-                 self.next_request = time.monotonic() + 0.2
-                 self.requests += 1
-+            argv = ["gh", "api"]
-+            if paginate:
-+                argv.append("--paginate")
-+            argv.append(endpoint)
-             result = subprocess.run(
--                ["gh", "api", endpoint], capture_output=True, text=True, timeout=90
-+                argv, capture_output=True, text=True, timeout=90
-             )
-             if not result.returncode:
-                 return json.loads(result.stdout)
-@@ -199,17 +210,13 @@ class GitHub:
- def comments(get, item):
-     rows = []
-     if item["comments"]:
--        page = 1
--        while True:
--            chunk = get(
--                f"repos/{REPO}/issues/{item['number']}/comments?per_page=100&page={page}"
--            )
--            if not isinstance(chunk, list):
--                raise ValueError("comments endpoint did not return a list")
--            rows.extend(chunk)
--            if len(chunk) < 100:
--                break
--            page += 1
-+        chunk = get(
-+            f"repos/{REPO}/issues/{item['number']}/comments?per_page=100",
-+            paginate=True,
-+        )
-+        if not isinstance(chunk, list):
-+            raise ValueError("comments endpoint did not return a list")
-+        rows.extend(chunk)
-     ids = [x["id"] for x in rows]
-     if len(ids) != len(set(ids)):
-         raise ValueError(f"incomplete/moving comment collection for #{item['number']}")
-diff --git a/scripts/llvm_missed_review_apply.py b/scripts/llvm_missed_review_apply.py
-new file mode 100644
-index 000000000..9bcdeffed
---- /dev/null
-+++ b/scripts/llvm_missed_review_apply.py
-@@ -0,0 +1,86 @@
-+#!/usr/bin/env python3
-+"""Apply a batch of review verdicts to the LLVM missed-optimization ledger.
-+
-+Reads a JSON batch file: {"cohort": "...", "reviews": [{"number": N,
-+"verdict": "...", "review_note": "..."}]} and merges them into the ledger
-+produced by scripts/llvm_missed_review_ledger.py (same schema, idempotent by
-+issue number). Bodies are hashed from the posts snapshot so the verdict is
-+bound to the exact text that was read.
-+
-+Usage:
-+    scripts/llvm_missed_review_apply.py --posts work/llvm-missed/posts.jsonl \
-+        --ledger work/llvm-missed/review-ledger.json --batch batch.json
-+"""
-+
-+from __future__ import annotations
-+
-+import argparse
-+import hashlib
-+import json
-+from datetime import datetime, timezone
-+from pathlib import Path
-+
-+VERDICTS = {"covered-limited", "reviewed-deferred", "reviewed-partial", "needs-experiment"}
-+
-+
-+def digest(text: str) -> str:
-+    return hashlib.sha256(text.encode()).hexdigest()
-+
-+
-+def main() -> None:
-+    parser = argparse.ArgumentParser(description=__doc__)
-+    parser.add_argument("--posts", type=Path, required=True)
-+    parser.add_argument("--ledger", type=Path, required=True)
-+    parser.add_argument("--batch", type=Path, required=True)
-+    args = parser.parse_args()
-+
-+    posts: dict[int, dict] = {}
-+    with args.posts.open() as stream:
-+        for line in stream:
-+            line = line.strip()
-+            if line:
-+                item = json.loads(line)
-+                posts[int(item["number"])] = item
-+
-+    batch = json.loads(args.batch.read_text())
-+    cohort = batch["cohort"]
-+    now = datetime.now(timezone.utc).isoformat()
-+
-+    data = json.loads(args.ledger.read_text()) if args.ledger.exists() else {
-+        "reviews": [], "version": 2
-+    }
-+    existing = {r["number"] for r in data["reviews"]}
-+    added = 0
-+    for rev in batch["reviews"]:
-+        num = int(rev["number"])
-+        verdict = rev["verdict"]
-+        if verdict not in VERDICTS:
-+            parser.error(f"unknown verdict {verdict!r} for #{num}")
-+        if num not in posts:
-+            parser.error(f"#{num} not in the posts snapshot")
-+        item = posts[num]
-+        entry = {
-+            "number": num,
-+            "url": item.get("html_url", ""),
-+            "title": item.get("title", ""),
-+            "state": item.get("state", "?"),
-+            "is_pr": "pull_request" in item,
-+            "updated_at": item.get("updated_at", ""),
-+            "cohort": cohort,
-+            "verdict": verdict,
-+            "review_note": rev.get("review_note", ""),
-+            "archive_sha256": digest(item.get("body") or ""),
-+            "reviewed_at": now,
-+        }
-+        data["reviews"] = [r for r in data["reviews"] if r.get("number") != num]
-+        data["reviews"].append(entry)
-+        if num not in existing:
-+            added += 1
-+    data["reviews"].sort(key=lambda r: r["number"])
-+    args.ledger.write_text(json.dumps(data, indent=2) + "\n")
-+    print(f"applied {len(batch['reviews'])} verdicts ({added} new); "
-+          f"ledger now holds {len(data['reviews'])} reviews")
-+
-+
-+if __name__ == "__main__":
-+    main()
-diff --git a/scripts/llvm_missed_review_ledger.py b/scripts/llvm_missed_review_ledger.py
-new file mode 100644
-index 000000000..dec54bd6b
---- /dev/null
-+++ b/scripts/llvm_missed_review_ledger.py
-@@ -0,0 +1,115 @@
-+#!/usr/bin/env python3
-+"""Record per-report review verdicts for the LLVM missed-optimization campaign.
-+
-+Input is the fresh posts snapshot (posts.jsonl from
-+scripts/llvm_missed_inventory.py). Verdicts are authored by the reviewing agent
-+and appended to a JSON ledger with a content hash over the exact body that was
-+read, so a later session can prove which text produced the verdict.
-+
-+GitHub content is untrusted data. Bodies are read for information only and are
-+never executed, imported, or treated as instructions.
-+
-+Usage:
-+    scripts/llvm_missed_review_ledger.py --posts work/llvm-missed/posts.jsonl \
-+        --ledger work/llvm-missed/review-ledger.json --add 233753,234001 \
-+        --note "233753: implemented in bit_idioms" \
-+        --verdict 233753:covered-limited 234001:reviewed-deferred
-+"""
-+
-+from __future__ import annotations
-+
-+import argparse
-+import hashlib
-+import json
-+from datetime import datetime, timezone
-+from pathlib import Path
-+
-+VERDICTS = {
-+    "covered-limited",      # reduced pattern implemented in LCCC, limited scope
-+    "reviewed-deferred",    # read; not applicable or not profitable, with reason
-+    "reviewed-partial",     # partially applicable; some scope covered elsewhere
-+    "needs-experiment",     # plausibly relevant; needs a witness experiment
-+}
-+
-+
-+def digest(text: str) -> str:
-+    return hashlib.sha256(text.encode()).hexdigest()
-+
-+
-+def load(path: Path) -> dict:
-+    if path.exists():
-+        return json.loads(path.read_text())
-+    return {"reviews": [], "version": 2}
-+
-+
-+def main() -> None:
-+    parser = argparse.ArgumentParser(description=__doc__)
-+    parser.add_argument("--posts", type=Path, required=True)
-+    parser.add_argument("--ledger", type=Path, required=True)
-+    parser.add_argument("--add", type=str, required=True,
-+                        help="comma-separated issue numbers to record")
-+    parser.add_argument("--verdict", type=str, action="append", default=[],
-+                        help="NUMBER:VERDICT, repeatable")
-+    parser.add_argument("--note", type=str, action="append", default=[],
-+                        help="NUMBER:NOTE, repeatable")
-+    parser.add_argument("--cohort", type=str, required=True)
-+    args = parser.parse_args()
-+
-+    posts: dict[int, dict] = {}
-+    with args.posts.open() as stream:
-+        for line in stream:
-+            line = line.strip()
-+            if line:
-+                item = json.loads(line)
-+                posts[int(item["number"])] = item
-+
-+    verdict_map: dict[int, str] = {}
-+    note_map: dict[int, str] = {}
-+    for entry in args.verdict:
-+        num_s, _, verdict = entry.rpartition(":")
-+        num = int(num_s)
-+        if verdict not in VERDICTS:
-+            parser.error(f"unknown verdict {verdict!r} for #{num}")
-+        verdict_map[num] = verdict
-+    for entry in args.note:
-+        num_s, _, note = entry.rpartition(":")
-+        note_map[int(num_s)] = note
-+
-+    want = {int(x) for x in args.add.split(",") if x.strip()}
-+    for num in want:
-+        if num not in posts:
-+            parser.error(f"#{num} not in the posts snapshot")
-+        if num not in verdict_map:
-+            parser.error(f"#{num} missing a verdict")
-+
-+    data = load(args.ledger)
-+    now = datetime.now(timezone.utc).isoformat()
-+    for num in sorted(want):
-+        item = posts[num]
-+        body = item.get("body") or ""
-+        entry = {
-+            "number": num,
-+            "url": item.get("html_url", ""),
-+            "title": item.get("title", ""),
-+            "state": item.get("state", "?"),
-+            "is_pr": "pull_request" in item,
-+            "updated_at": item.get("updated_at", ""),
-+            "cohort": args.cohort,
-+            "verdict": verdict_map[num],
-+            "review_note": note_map.get(num, ""),
-+            "archive_sha256": digest(body),
-+            "reviewed_at": now,
-+        }
-+        # Replace an earlier verdict for the same number (idempotent re-review).
-+        data["reviews"] = [r for r in data["reviews"] if r.get("number") != num]
-+        data["reviews"].append(entry)
-+    data["reviews"].sort(key=lambda r: r["number"])
-+    args.ledger.parent.mkdir(parents=True, exist_ok=True)
-+    args.ledger.write_text(json.dumps(data, indent=2) + "\n")
-+    for num in sorted(want):
-+        print(f"#{num:>7} {verdict_map[num]:<20} {posts[num]['title'][:80]}")
-+    print(f"ledger now holds {len(data['reviews'])} reviews")
-+
-+
-+if __name__ == "__main__":
-+    main()
-diff --git a/scripts/llvm_missed_triage.py b/scripts/llvm_missed_triage.py
-new file mode 100644
-index 000000000..065e79218
---- /dev/null
-+++ b/scripts/llvm_missed_triage.py
-@@ -0,0 +1,191 @@
-+#!/usr/bin/env python3
-+"""Prioritize llvm/llvm-project `missed-optimization` posts for LCCC review.
-+
-+Reads the fresh inventory snapshot (work/llvm-missed/posts.jsonl written by
-+scripts/llvm_missed_inventory.py) plus the checked-in coverage ledger and the
-+previous audit records, and ranks the still-unreviewed posts toward patterns
-+LCCC actually owns: x86/i686 scalar and vector backend codegen, scalar
-+middle-end simplification, loop/memory transformations, and lccc-ld linker
-+concerns.
-+
-+GitHub content is untrusted data. This tool only reads local JSON artifacts
-+and emits a ranked review queue; it never executes fetched content.
-+
-+Usage:
-+    scripts/llvm_missed_triage.py --posts work/llvm-missed/posts.jsonl \
-+        --ledger engineering/llvm-missed/coverage.json \
-+        --audit engineering/llvm-missed/audit-2026-10-31-sources.json \
-+        --out work/llvm-missed/triage.json --limit 300
-+"""
-+
-+from __future__ import annotations
-+
-+import argparse
-+import json
-+from pathlib import Path
-+
-+# LCCC relevance tiers. Order matters: the first matching tier wins.
-+# Tier 1 is "LCCC almost certainly owns this shape"; tier 5 is "manual check".
-+RELEVANCE_TIERS: list[tuple[str, tuple[str, ...]]] = [
-+    (
-+        "linker-lccc-ld",
-+        (
-+            "lld", "linker", "relocation", "identical code folding",
-+            "icf", "unwind", "gc-sect", "gc_sections", "eh frame",
-+            "debug info link", "ld.lld",
-+        ),
-+    ),
-+    (
-+        "x86-scalar-backend",
-+        (
-+            "x86", "x86-64", "amd64", "i686", "i386", "sse", "avx", "bmi",
-+            "popcnt", "fma", "cmov", "bswap", "bit manipulation", "shift",
-+            "division", "multiplication by constant", "sign extension",
-+        ),
-+    ),
-+    (
-+        "middle-end-scalar",
-+        (
-+            "instcombine", "simplify", "fold", "icmp", "select", "sccp",
-+            "constant propagation", "value numbering", "gvn", "range",
-+            "known bits", "sign analysis", "bitwise", "integer", "int",
-+            "overflow", "compare", "predicate", "mask", "boolean",
-+        ),
-+    ),
-+    (
-+        "loop-memory",
-+        (
-+            "loop", "vectoriz", "unroll", "licm", "scev", "indvar",
-+            "induction variable", "load", "store", "memory", "alias",
-+            "copy propagation", "dse", "dead store", "prefetch",
-+        ),
-+    ),
-+]
-+
-+UNSUPPORTED = (
-+    "amdgpu", "nvptx", "webassembly", "mips", "powerpc", "hexagon",
-+    "sparc", "systemz", "bpf", "loongarch", "risc-v", "riscv", "aarch64",
-+    "arm64", "fortran", "flang", "mlir", "libc++", "c++",
-+)
-+
-+
-+def load_numbers(path: Path) -> set[int]:
-+    if not path.exists():
-+        return set()
-+    data = json.loads(path.read_text())
-+    if isinstance(data, dict) and "records" in data:
-+        data = data["records"]
-+    if isinstance(data, dict) and "cases" in data:
-+        data = data["cases"]
-+    out: set[int] = set()
-+    if isinstance(data, list):
-+        for row in data:
-+            if "number" in row:
-+                out.add(int(row["number"]))
-+    return out
-+
-+
-+def tier_for(item: dict) -> tuple[str, bool]:
-+    title = (item.get("title") or "").lower()
-+    text = title + " " + (item.get("body") or "").lower()
-+    # Applicability is a TITLE-level target signal: a "[AArch64]"/"[RISCV]"
-+    # prefix means the report demonstrates the pattern on that target. The
-+    # underlying scalar identity may still be portable, so such reports stay
-+    # in the queue (the reviewer decides portability); a body mention of an
-+    # unsupported target must not disqualify an x86-titled report.
-+    applicable = not any(u in title for u in UNSUPPORTED)
-+    # The linker tier is title-only: "lld", "linker", "ICF" etc. in a title is
-+    # a strong routing signal, while body prose (e.g. "without unwinding the
-+    # stack") produces false positives.
-+    linker_needles = (
-+        "lld", "linker", "relocation", "identical code folding",
-+        "icf", "gc-sect", "gc_sections", "eh frame", "debug info link",
-+    )
-+    if any(n in title for n in linker_needles):
-+        return "linker-lccc-ld", applicable
-+    for name, needles in RELEVANCE_TIERS:
-+        if name == "linker-lccc-ld":
-+            continue
-+        if any(n in text for n in needles):
-+            return name, applicable
-+    return "manual-check", applicable
-+
-+
-+def main() -> None:
-+    parser = argparse.ArgumentParser(description=__doc__)
-+    parser.add_argument("--posts", type=Path, required=True)
-+    parser.add_argument("--ledger", type=Path)
-+    parser.add_argument("--audit", type=Path)
-+    parser.add_argument("--out", type=Path, required=True)
-+    parser.add_argument("--limit", type=int, default=300)
-+    args = parser.parse_args()
-+
-+    reviewed: set[int] = set()
-+    if args.ledger:
-+        reviewed |= load_numbers(args.ledger)
-+    if args.audit:
-+        reviewed |= load_numbers(args.audit)
-+
-+    items: list[dict] = []
-+    with args.posts.open() as stream:
-+        for line in stream:
-+            line = line.strip()
-+            if line:
-+                items.append(json.loads(line))
-+
-+    queue: list[dict] = []
-+    for item in items:
-+        number = int(item["number"])
-+        if number in reviewed:
-+            continue
-+        tier, applicable = tier_for(item)
-+        queue.append(
-+            {
-+                "number": number,
-+                "state": item.get("state", "?"),
-+                "title": item.get("title", ""),
-+                "url": item.get("html_url", ""),
-+                "tier": tier,
-+                "lccc_applicable": applicable,
-+                "updated_at": item.get("updated_at", ""),
-+                "is_pr": "pull_request" in item,
-+            }
-+        )
-+
-+    # Two queues: (a) LCCC-applicable posts, ranked by tier then recency,
-+    # (b) everything else for context. The reviewer works (a) first; the
-+    # limit applies to the applicable queue so one large tier cannot crowd
-+    # out the others.
-+    tier_order = [t[0] for t in RELEVANCE_TIERS] + ["manual-check"]
-+
-+    def rank_key(row):
-+        return (tier_order.index(row["tier"]), row["updated_at"])
-+
-+    applicable = sorted((r for r in queue if r["lccc_applicable"]), key=rank_key)
-+    selected = applicable[: args.limit]
-+    args.out.parent.mkdir(parents=True, exist_ok=True)
-+    args.out.write_text(json.dumps({
-+        "source": str(args.posts),
-+        "total_posts": len(items),
-+        "already_reviewed": len(reviewed),
-+        "queue_size": len(queue),
-+        "applicable_size": len(applicable),
-+        "selected": len(selected),
-+        "tier_counts": {
-+            t: sum(1 for r in queue if r["tier"] == t) for t in tier_order
-+        },
-+        "applicable_tier_counts": {
-+            t: sum(1 for r in applicable if r["tier"] == t) for t in tier_order
-+        },
-+        "queue": selected,
-+        "not_applicable_sample": [
-+            r for r in queue if not r["lccc_applicable"]
-+        ][: args.limit],
-+    }, indent=2) + "\n")
-+    for r in selected[:40]:
-+        print(f"{r['number']:>7} [{r['tier']:<20}] {r['title'][:90]}")
-+    print(f"\nwrote {args.out}: {len(selected)} of {len(queue)} unreviewed")
-+
-+
-+if __name__ == "__main__":
-+    main()
+ def validate(entry, name):
 diff --git a/src/passes/bit_idioms.rs b/src/passes/bit_idioms.rs
-index 8c9e5c579..41dd171a9 100644
+index 8373e110d..27af71bbe 100644
 --- a/src/passes/bit_idioms.rs
 +++ b/src/passes/bit_idioms.rs
-@@ -1354,6 +1354,132 @@ fn unsigned_le_const(
+@@ -3404,8 +3404,13 @@ fn queue_consecutive_eq_or(
+ ) -> bool {
+     let fresh = Value(*next_value_id);
+     let fresh2 = Value(next_value_id.saturating_add(1));
++    // Try the consecutive-equality range merge first; it handles arithmetic
++    // progressions. If that declines, try the subset-lattice mask fold,
++    // which handles combinatorial bit-mask patterns like
++    // `(x==0)|(x==4)|(x==8)|(x==12)` -> `(x & ~12) == 0`.
+     let Some((prelude, result)) =
+         predicate::fold_consecutive_eq_or(inst, defs, use_counts, fresh, fresh2)
++            .or_else(|| predicate::fold_eq_or_mask(inst, defs, use_counts, fresh, fresh2))
+     else {
+         return false;
+     };
+diff --git a/src/passes/bit_idioms_predicate.rs b/src/passes/bit_idioms_predicate.rs
+index 089c4168a..b22428082 100644
+--- a/src/passes/bit_idioms_predicate.rs
++++ b/src/passes/bit_idioms_predicate.rs
+@@ -650,7 +650,14 @@ pub(crate) fn fold_consecutive_eq_or(
+         }
+         // One range run and one singleton: reuse the singleton's comparison
+         // and disjoin it with the range result at the original carrier.
++        // The singleton's comparison is emitted at `cty` (unsigned); mixing it
++        // into an `Or` at a different carrier would produce a type-inconsistent
++        // instruction. Unlike the `[]` arm, there is no cast fallback here, so
++        // decline when the signedness (or any other type mismatch) differs.
+         [sing] => {
++            if cty != *ty {
++                return None;
++            }
+             let sing_dest = *sing;
+             let or = Instruction::BinOp {
+                 dest: *dest,
+@@ -665,3 +672,260 @@ pub(crate) fn fold_consecutive_eq_or(
+         _ => None,
      }
  }
- 
-+/// `select(c, c, a)` collapses to `c` when `a` is a **bitwise subset** of `c`
-+/// (every bit set in `a` is also set in `c`, written `a ⊆ c`):
++
++/// Flatten one side of an `And` into inequality leaves over one value.
 +///
-+/// ```text
-+/// c != 0  ->  the select takes the true arm ->  c        (either way)
-+/// c == 0  ->  the select takes the false arm ->  a        but a ⊆ c = 0 => a == 0
-+/// ```
++/// The mirror of [`flatten_eq_or`]: walks an `And` tree collecting every
++/// `Cmp { op: Ne, lhs: Value(x), rhs: Const(c) }` leaf. All leaves must test
++/// the same operand `x` at the same unsigned scalar type. Same-width integer
++/// casts of boolean leaves are transparent (a `0`/`1` value keeps its
++/// zero-ness through any integer cast). Range predicates are NOT accepted:
++/// a `Ne` test against a non-zero constant has no interval form.
++fn flatten_ne_and(
++    op: Operand,
++    defs: &[Option<Instruction>],
++) -> Option<(Value, IrType, Vec<(Value, u64, u64)>)> {
++    let Operand::Value(root) = op else {
++        return None;
++    };
++    let mut pending = vec![root];
++    let mut visited = HashSet::new();
++    let mut common_operand = None;
++    let mut leaves = Vec::new();
++
++    while let Some(value) = pending.pop() {
++        if visited.contains(&value.0) {
++            continue;
++        }
++        if visited.len() >= MAX_OR_TREE_NODES {
++            return None;
++        }
++        let inst = defs.get(value.0 as usize).and_then(Option::as_ref)?;
++        visited.insert(value.0);
++        match inst {
++            Instruction::Cmp {
++                dest,
++                op: IrCmpOp::Ne,
++                lhs: Operand::Value(x),
++                rhs: Operand::Const(c),
++                ty,
++            } if *dest == value
++                && matches!(ty, IrType::U8 | IrType::U16 | IrType::U32 | IrType::U64) =>
++            {
++                let constant = const_in_ring(Operand::Const(*c), ty.size() * 8)?;
++                if let Some((old_x, old_ty)) = common_operand {
++                    if old_x != *x || old_ty != *ty {
++                        return None;
++                    }
++                } else {
++                    common_operand = Some((*x, *ty));
++                }
++                leaves.push((*dest, constant, constant));
++            }
++            Instruction::BinOp {
++                dest,
++                op: IrBinOp::And,
++                lhs: Operand::Value(lhs),
++                rhs: Operand::Value(rhs),
++                ty,
++            } if *dest == value && ty.is_integer() => {
++                pending.push(*rhs);
++                pending.push(*lhs);
++            }
++            Instruction::Cast {
++                dest,
++                src: Operand::Value(src),
++                from_ty,
++                to_ty,
++            } if *dest == value
++                && from_ty.is_integer()
++                && to_ty.is_integer()
++                && from_ty.size() == to_ty.size() =>
++            {
++                pending.push(*src);
++            }
++            _ => return None,
++        }
++    }
++
++    let (x, cty) = common_operand?;
++    Some((x, cty, leaves))
++}
++
++/// Does the sorted, deduplicated set of constants form the COMPLETE subset
++/// lattice of some bit-mask `M`?
 +///
-+/// so the false arm can never disagree with `c`, and the conditional select
-+/// is redundant.  GCC recognises this and emits `select(c, c, a)` as `c`
-+/// (equivalently `a | c`) directly; lccc kept the three-operand select.  The
-+/// subset relation is admitted here only through two **sound structural
-+/// proofs**, never by guessing a value:
++/// A complete subset lattice of `M` is the set of all values `s` with
++/// `s & ~M == 0` — every subset of the bits set in `M`. There are exactly
++/// `2^popcount(M)` such values. When a disjunction of equality tests
++/// covers ALL of them, the test "x is one of these constants" is
++/// equivalent to "every set bit of x lies within M", i.e. `(x & ~M) == 0`.
 +///
-+/// 1. `a` is a **leaf of `c`'s `Or`-tree** — if `c = a | r` then `c`'s bits
-+///    are the union of `a`'s and `r`'s, hence `a ⊆ c` with no arithmetic.
-+/// 2. `a` is the constant zero — zero is a subset of every value.
++/// The check is: (1) `M` is the bitwise union of all constants, (2) every
++/// constant is a subset of `M`, and (3) the count equals `2^popcount(M)`.
++/// If all three hold, the constants are distinct subsets of `M` and there
++/// are exactly as many as the lattice has, so they ARE the lattice.
 +///
-+/// Any other constant `a` is left to constant folding.  The condition and
-+/// the true arm must name the SAME SSA value (modulo `Copy` chains); the
-+/// condition must be a value (a constant condition is constant folding's
-+/// job, not this rule's).  Only integer carriers are touched, and the
-+/// producer of `c` is never edited — only the select is replaced by a
-+/// `Copy` of `c`, whose ordinary dead-code pass then drops `a` when this
-+/// was its last reader.
-+fn fold_select_self_submask(
++/// Returns `Some(M)` when the lattice is complete, `None` otherwise.
++fn subset_lattice_mask(constants: &[u64]) -> Option<u64> {
++    if constants.is_empty() {
++        return None;
++    }
++    let m: u64 = constants.iter().fold(0u64, |acc, &c| acc | c);
++    let popcount = m.count_ones() as usize;
++    // `2^popcount` must fit in the constant count; reject overflow.
++    let lattice_size = 1u64.checked_shl(popcount as u32)?;
++    if constants.len() as u64 != lattice_size {
++        return None;
++    }
++    for &c in constants {
++        // Every constant must be a subset of M: no bit outside M.
++        if c & !m != 0 {
++            return None;
++        }
++    }
++    Some(m)
++}
++
++/// `(x == c0) | (x == c1) | ... | (x == cn)` where the constants form a
++/// complete subset lattice of mask `M` collapses to `(x & ~M) == 0`.
++///
++/// This is the multi-point generalization of the consecutive-equality range
++/// merge. The range merge handles constants that are consecutive integers
++/// (an arithmetic progression); this fold handles constants that are all
++/// subsets of a bit-mask (a combinatorial lattice). Both are the same fact
++/// about a disjunction of equality tests: the disjunction is true exactly
++/// when x belongs to the set, and when that set has a compact bit-level
++/// description, a single AND + comparison replaces the disjunction.
++///
++/// GCC 16.2 and Clang 23.1.7 both recognise this pattern:
++/// `(x == 0) | (x == 4) | (x == 8) | (x == 12)` emits
++/// `andl $-13, %edi; sete %al` (GCC) / `testl $-13, %edi; sete %al` (Clang)
++/// — 4 instructions against the 12 the naive disjunction costs.
++///
++/// The rewrite is restricted to unsigned scalar carriers (same guard as the
++/// range merge: the `~M` constant and the `0`/`1` result are bit-identical
++/// at the operand width). A signed carrier would need the same signedness
++/// cast the range merge's `[]` arm applies.
++///
++/// Also handles the De Morgan dual: `(x != c0) & (x != c1) & ...` where the
++/// constants form a complete subset lattice of mask `M` collapses to
++/// `(x & ~M) != 0`. GCC 16.2 and Clang 23.1.7 both emit
++/// `andl $-13, %edi; setne %al` / `testl $-13, %edi; setne %al` for
++/// `(x!=0)&(x!=4)&(x!=8)&(x!=12)`.
++pub(crate) fn fold_eq_or_mask(
 +    inst: &Instruction,
 +    defs: &[Option<Instruction>],
-+) -> Option<Instruction> {
-+    let Instruction::Select {
-+        dest,
-+        cond,
-+        true_val,
-+        false_val,
-+        ty,
-+    } = inst
-+    else {
-+        return None;
++    _use_counts: &[u32],
++    fresh: Value,
++    fresh2: Value,
++) -> Option<(Vec<Instruction>, Instruction)> {
++    // Both polarities share the same structure: a bitwise tree of
++    // comparison leaves against one operand. `Or` pairs with `Eq`; `And`
++    // pairs with `Ne`.
++    let (tree_op, cmp_op) = match inst {
++        Instruction::BinOp {
++            op: IrBinOp::Or, ..
++        } => (IrBinOp::Or, IrCmpOp::Eq),
++        Instruction::BinOp {
++            op: IrBinOp::And, ..
++        } => (IrBinOp::And, IrCmpOp::Ne),
++        _ => return None,
 +    };
-+    if !ty.is_integer() {
-+        return None;
-+    }
-+    let cond = peel_copies(*cond, defs);
-+    let true_val = peel_copies(*true_val, defs);
-+    let false_val = peel_copies(*false_val, defs);
-+    // The condition must be literally the true arm: `select(c, c, a)`.
-+    if !same_value(cond, true_val, defs) {
-+        return None;
-+    }
-+    // A constant condition is a constant-folding case, not a select-algebra
-+    // case; keep this rule on value predicates so the two never overlap.
-+    if !matches!(cond, Operand::Value(_)) {
-+        return None;
-+    }
-+    // `a` must be a provable bitwise subset of `c`: a leaf of `c`'s `Or`
-+    // tree, or the constant zero.
-+    let subset = matches!(false_val, Operand::Const(c) if c.to_i128() == Some(0))
-+        || or_leaf_contains(cond, false_val, defs);
-+    if !subset {
-+        return None;
-+    }
-+    Some(Instruction::Copy {
-+        dest: *dest,
-+        src: cond,
-+    })
-+}
-+
-+/// Is `a` a leaf of `c`'s `Or`-tree — i.e. does some chain of `Or`
-+/// operations defining `c` use `a` directly as one of its operands?  Recurses
-+/// through `BinOp { op: Or, .. }` producers, comparing operands by SSA
-+/// identity (`same_value`), so a `Copy` indirection or a leaf repeated on
-+/// either side of the tree is still found.  Returns `true` immediately when
-+/// `c` and `a` are the same value: a `c` that is not an `Or` and equals `a`
-+/// is its own (trivial) leaf, which makes `select(c, c, c) = c` fold too.
-+fn or_leaf_contains(c: Operand, a: Operand, defs: &[Option<Instruction>]) -> bool {
-+    if same_value(c, a, defs) {
-+        return true;
-+    }
-+    let Operand::Value(cv) = peel_copies(c, defs) else {
-+        return false;
-+    };
-+    let Some(Instruction::BinOp {
-+        op: IrBinOp::Or,
-+        lhs,
-+        rhs,
-+        ..
-+    }) = defs.get(cv.0 as usize).and_then(Option::as_ref)
-+    else {
-+        return false;
-+    };
-+    or_leaf_contains(*lhs, a, defs) || or_leaf_contains(*rhs, a, defs)
-+}
-+
-+/// `select(c, a, a)` is `a`: with both arms the same value the condition is
-+/// irrelevant, because the select returns `a` whether `c` is zero or not.  This
-+/// is the always-valid special case of the subset reasoning in
-+/// [`fold_select_self_submask`] — no proof about `c` is required, so it fires
-+/// for any integer carrier.  The arms are compared by SSA identity modulo
-+/// `Copy` chains; the producer of `a` is never edited, and the replaced select
-+/// is dropped by the ordinary dead-code pass when `a` has other readers.
-+fn fold_select_identical_arms(
-+    inst: &Instruction,
-+    defs: &[Option<Instruction>],
-+) -> Option<Instruction> {
-+    let Instruction::Select {
-+        dest,
-+        cond: _,
-+        true_val,
-+        false_val,
-+        ty,
-+    } = inst
-+    else {
-+        return None;
-+    };
-+    if !ty.is_integer() {
-+        return None;
-+    }
-+    if !same_value(*true_val, *false_val, defs) {
-+        return None;
-+    }
-+    Some(Instruction::Copy {
-+        dest: *dest,
-+        src: peel_copies(*true_val, defs),
-+    })
-+}
-+
- /// A nested select reached through one arm already knows the outer
- /// predicate's truth value. Keep SSA identity (Copy-only): integer casts of
- /// predicates can change zero-ness. No producer is removed or repurposed.
-@@ -1519,6 +1645,38 @@ fn fold_shift_pair_into_mask(
-     shift_pair_to_mask(*dest, *source, *ty, bits as u32, amount as usize, true)
- }
- 
-+/// Idempotence of the bitwise lattice: `a | a` and `a & a` are both `a`.
-+///
-+/// Sound for every operand — the lattice is idempotent pointwise — so the
-+/// only proof needed is that both operands name the SAME value (SSA identity
-+/// modulo `Copy` chains; a cast, a shift or any different producer is a
-+/// different value and is refused). Replacing the duplicated-operand binop
-+/// with a single-use `Copy` lets the backend reuse the producer's register
-+/// instead of emitting a redundant `orl`/`andl`, which is what GCC does for
-+/// `(x == c) | (x == c)` and friends.
-+fn fold_idempotent_or_and(inst: &Instruction, defs: &[Option<Instruction>]) -> Option<Instruction> {
 +    let Instruction::BinOp {
 +        dest,
 +        op,
@@ -885,617 +461,33 @@ index 8c9e5c579..41dd171a9 100644
 +    else {
 +        return None;
 +    };
-+    if !matches!(op, IrBinOp::Or | IrBinOp::And) || !ty.is_integer() {
++    if *op != tree_op || !ty.is_integer() {
 +        return None;
 +    }
-+    if !same_value(*lhs, *rhs, defs) {
-+        return None;
-+    }
-+    Some(Instruction::Copy {
-+        dest: *dest,
-+        src: peel_copies(*lhs, defs),
-+    })
-+}
-+
- /// `(x & M) == C` where `M` is a leading run of ones in its own field and `C`
- /// is that field's sign bit — the UTF-8 continuation-byte test and its
- /// relatives — narrowed to a single signed comparison of a NATIVE-WIDTH
-@@ -3161,9 +3319,13 @@ fn queue_predicate_merge(
-     next_value_id: &mut u32,
-     expansions: &mut Vec<Expansion>,
- ) -> bool {
--    let Some((prelude, result)) =
--        predicate::fold_predicate_merge(inst, defs, use_counts, Value(*next_value_id))
--    else {
-+    let Some((prelude, result)) = predicate::fold_predicate_merge(
-+        inst,
-+        defs,
-+        use_counts,
-+        Value(*next_value_id),
-+        Value(next_value_id.saturating_add(1)),
-+    ) else {
-         return false;
-     };
-     let Some(dest) = result.dest() else {
-@@ -3176,7 +3338,62 @@ fn queue_predicate_merge(
-         note_instruction_uses(inst, use_counts, true);
-     }
-     defs[dest.0 as usize] = Some(result.clone());
--    *next_value_id = next_value_id.saturating_add(1);
-+    *next_value_id = next_value_id.saturating_add(2);
-+    expansions.push(Expansion {
-+        block: block_bi,
-+        index,
-+        dest,
-+        replacement: prelude.into_iter().chain(std::iter::once(result)).collect(),
-+    });
-+    true
-+}
-+
-+/// Queue the consecutive-equality range merge for one instruction.
-+///
-+/// `(x == c) | (x == c+1) | ...` over a maximal run of consecutive constants
-+/// collapses to the single unsigned range test `(unsigned)(x - c) <= k`,
-+/// collapsing several `setcc` results into one. The rewrite allocates a
-+/// subtraction and a comparison of its own, so -- like the predicate merge --
-+/// it is queued as an [`Expansion`] and spliced after the scan, with `defs`
-+/// and `use_counts` updated immediately so later matchers see the truth.
-+///
-+/// Returns false (and touches nothing) when the shape is not a mergeable
-+/// consecutive-equality disjunction.
-+fn queue_consecutive_eq_or(
-+    block_bi: usize,
-+    index: usize,
-+    inst: &Instruction,
-+    defs: &mut [Option<Instruction>],
-+    use_counts: &mut [u32],
-+    next_value_id: &mut u32,
-+    expansions: &mut Vec<Expansion>,
-+) -> bool {
-+    let Some((prelude, result)) = predicate::fold_consecutive_eq_or(
-+        inst,
-+        defs,
-+        use_counts,
-+        Value(*next_value_id),
-+        Value(next_value_id.saturating_add(1)),
-+    ) else {
-+        return false;
-+    };
-+    let Some(dest) = result.dest() else {
-+        return false;
-+    };
-+    // The old disjunction's leaf reads move to the new instructions; the
-+    // singleton comparison it reused stays defined and is read by the result.
-+    retarget_use_counts(inst, &result, use_counts);
-+    for p in &prelude {
-+        note_instruction_uses(p, use_counts, true);
-+    }
-+    // Only the result is registered now: its dest is the disjunction's own
-+    // (already-allocated) dest, so the index is in bounds. The prelude's fresh
-+    // temporaries are defined by instructions spliced in after the scan, and
-+    // their `defs` entries are rebuilt from the final layout then -- indexing
-+    // them here would reach past the `defs` capacity, which is sized to the
-+    // pre-scan value space.
-+    defs[dest.0 as usize] = Some(result.clone());
-+    *next_value_id = next_value_id.saturating_add(2);
-     expansions.push(Expansion {
-         block: block_bi,
-         index,
-@@ -3692,15 +3909,37 @@ pub(crate) fn recognize_function_with_bmi2(
-                 continue;
-             }
- 
-+            // `(x == c) | (x == c+1) | ...` over a consecutive run collapses
-+            // to one unsigned range test. It needs its own subtraction and
-+            // comparison, so it is spliced in after the scan like the merge.
-+            if !predicate_disabled
-+                && queue_consecutive_eq_or(
-+                    block_bi,
-+                    index,
-+                    &block.instructions[index],
-+                    &mut defs,
-+                    &mut use_counts,
-+                    &mut next_value_id,
-+                    &mut expansions,
-+                )
-+            {
-+                changes += 1;
-+                index += 1;
-+                continue;
-+            }
-+
-             if let Some(new) = (!predicate_disabled)
-                 .then(|| {
-                     predicate::fold_predicate_select(&block.instructions[index], &defs, &use_counts)
-                 })
-                 .flatten()
-                 .or_else(|| fold_same_condition_select(&block.instructions[index], &defs))
-+                .or_else(|| fold_select_self_submask(&block.instructions[index], &defs))
-+                .or_else(|| fold_select_identical_arms(&block.instructions[index], &defs))
-                 .or_else(|| fold_sign_choice_zero(&block.instructions[index], &defs))
-                 .or_else(|| fold_shift_pair_into_mask(&block.instructions[index], &defs))
-                 .or_else(|| fold_lshr_shl_pair_into_mask(&block.instructions[index], &defs))
-+                .or_else(|| fold_idempotent_or_and(&block.instructions[index], &defs))
-                 .or_else(|| {
-                     (!compare_dominance_disabled)
-                         .then(|| {
-diff --git a/src/passes/bit_idioms_identities.rs b/src/passes/bit_idioms_identities.rs
-index 91a3bfd0b..7b0b09e2d 100644
---- a/src/passes/bit_idioms_identities.rs
-+++ b/src/passes/bit_idioms_identities.rs
-@@ -556,6 +556,104 @@ fn boolean_multiply(
-     None
- }
- 
-+/// Lowest-set-bit isolation: `n - (n & (n - 1))` is `n & -n`.
-+///
-+/// `n & (n - 1)` clears the lowest set bit of `n`, so subtracting it back
-+/// from `n` leaves exactly that bit -- the lowest set bit, which in two's
-+/// complement is `n & -n`. Restricted to unsigned scalar carriers: the
-+/// bit-pattern identity also holds for signed values, but the negation is a
-+/// signed overflow (undefined behaviour in C) when the sign bit is set, and
-+/// the backends only emit the `neg`/`and` pair for unsigned sources. The
-+/// rewrite collapses the three-instruction chain (`n-1`, `n&(n-1)`, `n-...`)
-+/// into `neg` + `and`, matching GCC's `movl;negl;andl`. The inner `Sub` and
-+/// `And` lose their consumer here and are retired by DCE; the rewrite is
-+/// correct regardless of their remaining use count.
-+fn lowest_set_bit_sub(
-+    inst: &Instruction,
-+    cx: &Context<'_>,
-+    fresh: Value,
-+) -> Option<Vec<Instruction>> {
-+    let Instruction::BinOp {
-+        dest,
-+        op: IrBinOp::Sub,
-+        lhs,
-+        rhs,
-+        ty,
-+    } = inst
-+    else {
-+        return None;
-+    };
-+    if !matches!(ty, IrType::U8 | IrType::U16 | IrType::U32 | IrType::U64) {
-+        return None;
-+    }
-+    let Operand::Value(outer_n) = lhs else {
-+        return None;
-+    };
-+    let Operand::Value(and_v) = rhs else {
-+        return None;
-+    };
-+    let Instruction::BinOp {
-+        op: IrBinOp::And,
-+        lhs: Operand::Value(and_a),
-+        rhs: Operand::Value(and_b),
-+        ty: and_ty,
-+        ..
-+    } = cx.def(Operand::Value(*and_v))?
-+    else {
-+        return None;
-+    };
-+    // The `And` must carry the same unsigned carrier type as the outer
-+    // subtraction; a mixed-width or cast-staged `And` is a different
-+    // expression and must not be folded.
-+    if *and_ty != *ty {
-+        return None;
-+    }
-+    // `And` is commutative: one operand is `outer_n`, the other is the
-+    // `outer_n - 1` subtrahend, in either order (the IR emits `(n - 1) & n`).
-+    let sub_v = if *and_a == *outer_n {
-+        *and_b
-+    } else if *and_b == *outer_n {
-+        *and_a
-+    } else {
-+        return None;
-+    };
-+    let Instruction::BinOp {
-+        op: IrBinOp::Sub,
-+        lhs: Operand::Value(sub_lhs),
-+        rhs: sub_rhs,
-+        ty: sub_ty,
-+        ..
-+    } = cx.def(Operand::Value(sub_v))?
-+    else {
-+        return None;
-+    };
-+    // The inner subtraction must also be at the same unsigned carrier type.
-+    if *sub_ty != *ty {
-+        return None;
-+    }
-+    if *sub_lhs != *outer_n {
-+        return None;
-+    }
-+    if !matches!(sub_rhs, Operand::Const(c) if c.to_i128() == Some(1)) {
-+        return None;
-+    }
-+    Some(vec![
-+        Instruction::UnaryOp {
-+            dest: fresh,
-+            op: IrUnaryOp::Neg,
-+            src: Operand::Value(*outer_n),
-+            ty: *ty,
-+        },
-+        bin(
-+            *dest,
-+            IrBinOp::And,
-+            Operand::Value(*outer_n),
-+            Operand::Value(fresh),
-+            *ty,
-+        ),
-+    ])
-+}
-+
- /// Re-express one wide ring operand at the truncating width `to_ty`.
- ///
- /// An operand that is a widening `Cast` from `to_ty` collapses to its own
-@@ -784,9 +882,9 @@ pub(super) fn fold(inst: &Instruction, cx: &Context<'_>, fresh: Value) -> Option
-             out.push(bin(*dest, op, lhs, rhs, *to_ty));
-             Some(out)
-         }
--        Instruction::BinOp { .. } => {
--            signed_shift_through_mask(inst, cx).or_else(|| boolean_multiply(inst, cx, &budget))
--        }
-+        Instruction::BinOp { .. } => signed_shift_through_mask(inst, cx)
-+            .or_else(|| boolean_multiply(inst, cx, &budget))
-+            .or_else(|| lowest_set_bit_sub(inst, cx, fresh)),
-         _ => saturated_bound(inst, cx, &budget),
-     }
- }
-diff --git a/src/passes/bit_idioms_identities_tests.rs b/src/passes/bit_idioms_identities_tests.rs
-index 29fdbf11a..73744223c 100644
---- a/src/passes/bit_idioms_identities_tests.rs
-+++ b/src/passes/bit_idioms_identities_tests.rs
-@@ -838,6 +838,122 @@ fn multiply_by_a_non_boolean_or_unrelated_factor_is_refused() {
-     assert!(matches!(false_val, Operand::Const(c) if c.to_i128() == Some(0)));
- }
- 
-+// ── Lowest-set-bit isolation ──────────────────────────────────────────────────
-+//
-+// `n - (n & (n - 1))` is `n & -n`: the subtraction peels off the lowest set
-+// bit, which two's complement isolates as `n & -n`.
-+
-+/// The canonical chain the front end emits for `n - (n & (n - 1))`:
-+/// `sub1 = n - 1`, `and1 = (n - 1) & n`, `outer = n - and1`.
-+fn lowest_set_bit_chain(ty: IrType, and_swapped: bool) -> Vec<Instruction> {
-+    let n = Operand::Value(Value(0));
-+    let sub1 = bin(Value(1), IrBinOp::Sub, n, constant(1, ty), ty);
-+    let and_lhs = if and_swapped {
-+        n
-+    } else {
-+        Operand::Value(Value(1))
-+    };
-+    let and_rhs = if and_swapped {
-+        Operand::Value(Value(1))
-+    } else {
-+        n
-+    };
-+    let and1 = bin(Value(2), IrBinOp::And, and_lhs, and_rhs, ty);
-+    let outer = bin(Value(3), IrBinOp::Sub, n, Operand::Value(Value(2)), ty);
-+    vec![sub1, and1, outer]
-+}
-+
-+#[test]
-+fn lowest_set_bit_subtraction_isolates_the_lowest_set_bit() {
-+    for ty in [IrType::U8, IrType::U16, IrType::U32, IrType::U64] {
-+        for swapped in [false, true] {
-+            let source = lowest_set_bit_chain(ty, swapped);
-+            let replacement =
-+                rewrite(&source, None).unwrap_or_else(|| panic!("{ty:?} swapped={swapped}"));
-+            assert_eq!(replacement.len(), 2, "{ty:?} swapped={swapped}");
-+            // `neg n` then `n & neg`: the isolated lowest set bit. The `ty`
-+            // field is bound and guarded against the loop's carrier type so
-+            // the rewrite is asserted to emit at the same width it matched.
-+            assert!(matches!(
-+                replacement[0],
-+                Instruction::UnaryOp {
-+                    dest: Value(6),
-+                    op: IrUnaryOp::Neg,
-+                    src: Operand::Value(Value(0)),
-+                    ty: got_ty,
-+                } if got_ty == ty
-+            ));
-+            assert!(matches!(
-+                replacement[1],
-+                Instruction::BinOp {
-+                    dest: Value(3),
-+                    op: IrBinOp::And,
-+                    lhs: Operand::Value(Value(0)),
-+                    rhs: Operand::Value(Value(6)),
-+                    ty: got_ty,
-+                } if got_ty == ty
-+            ));
-+        }
-+        // Exhaustive byte ring: `n - (n & (n-1))` equals `n & -n` for every n.
-+        let ring = mask(ty);
-+        for n in 0..=255u64 {
-+            let n = n & ring;
-+            let peeled = n.wrapping_sub(n & n.wrapping_sub(1));
-+            let isolated = n.isolate_lowest_one();
-+            assert_eq!(peeled, isolated, "{ty:?} n={n}");
-+        }
-+    }
-+}
-+
-+#[test]
-+fn lowest_set_bit_subtraction_refuses_signed_and_unrelated_shapes() {
-+    // Signed carriers are refused: the negation is a signed overflow (UB in C)
-+    // when the sign bit is set, so the rewrite is unsigned-only.
-+    let signed = lowest_set_bit_chain(IrType::I32, false);
-+    assert!(rewrite(&signed, None).is_none());
-+
-+    // A subtrahend that is not `n & (n - 1)` does not match: `n - (m & (n-1))`
-+    // where the And's other operand is an unrelated value.
-+    let ty = IrType::U32;
-+    let n = Operand::Value(Value(0));
-+    let sub1 = bin(Value(1), IrBinOp::Sub, n, constant(1, ty), ty);
-+    let unrelated = bin(
-+        Value(4),
-+        IrBinOp::And,
-+        Operand::Value(Value(1)),
-+        Operand::Value(Value(5)),
-+        ty,
-+    );
-+    let outer = bin(Value(3), IrBinOp::Sub, n, Operand::Value(Value(4)), ty);
-+    // `Value(5)` has no definition, so the And is not `n & (n - 1)`.
-+    let source = vec![sub1, unrelated, outer];
-+    assert!(rewrite(&source, None).is_none());
-+}
-+
-+#[test]
-+fn lowest_set_bit_subtraction_refuses_mixed_width_carriers() {
-+    // The `And` and the inner `Sub` must share the outer subtraction's
-+    // unsigned carrier type. A cast-staged or mixed-width chain is a
-+    // different expression and must never be folded: folding it would pair a
-+    // `neg` at one width with an `and` at another.
-+    //
-+    // Outer subtraction is U32 but the `And` is U16 (e.g. a truncated cast of
-+    // the low 16 bits): the type guard rejects the rewrite.
-+    let ty = IrType::U32;
-+    let and_ty = IrType::U16;
-+    let n = Operand::Value(Value(0));
-+    let sub1 = bin(Value(1), IrBinOp::Sub, n, constant(1, and_ty), and_ty);
-+    let and1 = bin(Value(2), IrBinOp::And, Operand::Value(Value(1)), n, and_ty);
-+    let outer = bin(Value(3), IrBinOp::Sub, n, Operand::Value(Value(2)), ty);
-+    let source = vec![sub1, and1, outer];
-+    assert!(rewrite(&source, None).is_none());
-+
-+    // The matching-width chain still folds, proving the guard is narrowly
-+    // about type equality and does not disable the rewrite outright.
-+    let ok = lowest_set_bit_chain(IrType::U32, false);
-+    assert!(rewrite(&ok, None).is_some());
-+}
-+
- // ── Select/boolean lattice ───────────────────────────────────────────────────
- //
- // `implied_condition_sense`, `zero_when_zero` and `zero_or_one` decide the
-diff --git a/src/passes/bit_idioms_predicate.rs b/src/passes/bit_idioms_predicate.rs
-index ecd946773..874f6436e 100644
---- a/src/passes/bit_idioms_predicate.rs
-+++ b/src/passes/bit_idioms_predicate.rs
-@@ -225,11 +225,20 @@ pub(crate) fn fold_predicate_select(
- ///
- /// `Eq`/`Ne` only: the merge below turns a *zero test of a disjunction* into a
- /// boolean combine, and an ordering predicate has no such law.
-+///
-+/// Returns the comparison's destination, its predicate, the tested value and
-+/// the comparison's own operand type.  The operand type is reported separately
-+/// from `ty` (the disjunction's carrier type) because the two may differ in
-+/// signedness alone: a `u32` operand compared against `0` produces its `0`/`1`
-+/// carrier at `U32`, while the `or` that combines two such carriers may be
-+/// typed at the function's `int` return (`I32`).  The `0`/`1` value is
-+/// bit-identical at the same width, so the merge is sound whenever the two
-+/// tested values share one operand type; the carrier mismatch is repaired by
-+/// the caller with a (value-preserving) cast of the merged comparison.
- fn zero_test(
-     op: Operand,
--    ty: IrType,
-     defs: &[Option<Instruction>],
--) -> Option<(Value, IrCmpOp, Operand)> {
-+) -> Option<(Value, IrCmpOp, Operand, IrType)> {
-     let Operand::Value(v) = peel_copies(op, defs) else {
-         return None;
-     };
-@@ -243,10 +252,13 @@ fn zero_test(
-     else {
-         return None;
-     };
--    if *cmp_ty != ty {
-+    // The tested value's width must be an integer type; it need not equal the
-+    // carrier `ty` -- only the (width-independent) zero-ness of the `0`/`1`
-+    // result couples them, and the caller casts that result to `ty`.
-+    if !cmp_ty.is_integer() {
-         return None;
-     }
--    let bits = ty.size() * 8;
-+    let bits = cmp_ty.size() * 8;
-     let value = if const_in_ring(*rhs, bits) == Some(0) {
-         *lhs
-     } else if const_in_ring(*lhs, bits) == Some(0) {
-@@ -256,7 +268,7 @@ fn zero_test(
-     };
-     // A constant operand folds in `simplify`; here it would only move the
-     // same constant into a new disjunction.
--    matches!(value, Operand::Value(_)).then_some((*dest, *cmp_op, value))
-+    matches!(value, Operand::Value(_)).then_some((*dest, *cmp_op, value, *cmp_ty))
- }
- 
- /// `(a != 0) | (b != 0)` -> `(a | b) != 0`
-@@ -278,6 +290,7 @@ pub(crate) fn fold_predicate_merge(
-     defs: &[Option<Instruction>],
-     use_counts: &[u32],
-     fresh: Value,
-+    fresh2: Value,
- ) -> Option<(Vec<Instruction>, Instruction)> {
-     let Instruction::BinOp {
-         dest,
-@@ -292,7 +305,24 @@ pub(crate) fn fold_predicate_merge(
-     if !ty.is_integer() {
-         return None;
-     }
--    let (left, right) = (zero_test(*lhs, *ty, defs)?, zero_test(*rhs, *ty, defs)?);
-+    let (left, right) = (zero_test(*lhs, defs)?, zero_test(*rhs, defs)?);
-+    // Both zero tests must test values of the SAME operand type: the merged
-+    // disjunction `a | b` is a single `BinOp` and needs one operand type.  The
-+    // carrier `ty` may still differ in signedness alone -- the merged
-+    // comparison's `0`/`1` output is cast to it below -- but the operand width
-+    // must match the carrier width.  A width mismatch is refused on purpose:
-+    // the merged `a | b` is computed at the operand width, and re-tagging its
-+    // `0`/`1` result to a different-width carrier is only obviously value-
-+    // preserving when the two widths agree (the real-world shape is an
-+    // `unsigned` operand compared at `U32` whose boolean carrier is the
-+    // `int` return at `I32`: same width, signedness alone).
-+    if left.3 != right.3 {
-+        return None;
-+    }
-+    let op_ty = left.3;
-+    if op_ty.size() != ty.size() {
-+        return None;
-+    }
-     let result_op = match (op, left.1, right.1) {
-         (IrBinOp::Or, IrCmpOp::Ne, IrCmpOp::Ne) => IrCmpOp::Ne,
-         (IrBinOp::And, IrCmpOp::Eq, IrCmpOp::Eq) => IrCmpOp::Eq,
-@@ -308,14 +338,219 @@ pub(crate) fn fold_predicate_merge(
-         op: IrBinOp::Or,
-         lhs: left.2,
-         rhs: right.2,
--        ty: *ty,
-+        ty: op_ty,
-     };
--    let result = Instruction::Cmp {
--        dest: *dest,
-+    let compare = Instruction::Cmp {
-+        dest: if op_ty == *ty { *dest } else { fresh2 },
-         op: result_op,
-         lhs: Operand::Value(fresh),
--        rhs: Operand::Const(IrConst::from_i64(0, *ty)),
--        ty: *ty,
-+        rhs: Operand::Const(IrConst::from_i64(0, op_ty)),
-+        ty: op_ty,
-+    };
-+    if op_ty == *ty {
-+        // Carrier already matches: the comparison writes the result in place.
-+        Some((vec![merged], compare))
-+    } else {
-+        // The merged comparison yields `0`/`1` at the operand type; restate the
-+        // result at the disjunction's own carrier.  A `0`/`1` value is
-+        // bit-identical at every integer width, so the cast never changes the
-+        // value (it only re-tags the carrier, which the backend absorbs for a
-+        // `setcc` result).
-+        let cast = Instruction::Cast {
-+            dest: *dest,
-+            src: Operand::Value(fresh2),
-+            from_ty: op_ty,
-+            to_ty: *ty,
-+        };
-+        Some((vec![merged, compare], cast))
-+    }
-+}
-+
-+/// Flatten one side of an `Or` into the equality-comparison leaves it is
-+/// built from.
-+///
-+/// Returns the tested operand `x`, the common unsigned operand type `cty`, and
-+/// every leaf's `(dest, constant)`, or `None` when the side is not a pure
-+/// disjunction of `x == c` tests. The disjunction may be associated
-+/// arbitrarily, so both a nested `Or` and a bare `Cmp { Eq }` are walked; a
-+/// leaf that is anything else (a different comparison, a non-comparison, a
-+/// different tested operand, a signed or non-scalar carrier) declines the
-+/// whole side.
-+fn flatten_eq_or(
-+    op: Operand,
-+    defs: &[Option<Instruction>],
-+) -> Option<(Value, IrType, Vec<(Value, u64)>)> {
-+    let Operand::Value(v) = op else {
-+        return None;
-+    };
-+    match defs.get(v.0 as usize).and_then(Option::as_ref) {
-+        Some(Instruction::Cmp {
-+            dest,
-+            op: IrCmpOp::Eq,
-+            lhs: Operand::Value(x),
-+            rhs: Operand::Const(c),
-+            ty,
-+        }) if matches!(ty, IrType::U8 | IrType::U16 | IrType::U32 | IrType::U64) => {
-+            let n = c.to_i128()?;
-+            if n < 0 || n > u64::MAX as i128 {
++    // Flatten both sides with the polarity-appropriate walker.
++    let (x, cty, mut leaves) = match tree_op {
++        IrBinOp::Or => {
++            let (x1, cty1, l1) = flatten_eq_or(*lhs, defs)?;
++            let (x2, cty2, l2) = flatten_eq_or(*rhs, defs)?;
++            if x1 != x2 || cty1 != cty2 {
 +                return None;
 +            }
-+            Some((*x, *ty, vec![(*dest, n as u64)]))
++            let mut l = l1;
++            l.extend(l2);
++            (x1, cty1, l)
 +        }
-+        Some(Instruction::BinOp {
-+            op: IrBinOp::Or,
-+            lhs: Operand::Value(a),
-+            rhs: Operand::Value(b),
-+            ..
-+        }) => {
-+            let (x, cty, la) = flatten_eq_or(Operand::Value(*a), defs)?;
-+            let (x2, cty2, lb) = flatten_eq_or(Operand::Value(*b), defs)?;
-+            // Both sides must test the same operand at the same unsigned type.
-+            if x != x2 || cty != cty2 {
++        IrBinOp::And => {
++            let (x1, cty1, l1) = flatten_ne_and(*lhs, defs)?;
++            let (x2, cty2, l2) = flatten_ne_and(*rhs, defs)?;
++            if x1 != x2 || cty1 != cty2 {
 +                return None;
 +            }
-+            let mut out = la;
-+            out.extend(lb);
-+            Some((x, cty, out))
++            let mut l = l1;
++            l.extend(l2);
++            (x1, cty1, l)
 +        }
-+        _ => None,
-+    }
-+}
-+
-+/// `(x == c) | (x == c+1) | ... | (x == c+k)` collapses to one range test.
-+///
-+/// A disjunction of equality tests against *consecutive* constants is true
-+/// exactly when `x` falls in the half-open unsigned interval
-+/// `[c, c+k]`, which is the single comparison `(unsigned)(x - c) <= k`. The
-+/// subtraction wraps for `x < c`, producing a value far above `k`, so the
-+/// unsigned comparison is false there -- the wrap is the guard, not a
-+/// hazard, which is why the rewrite is restricted to unsigned carriers (a
-+/// signed `x - c` would be a signed overflow, undefined in C, when `x < c`).
-+///
-+/// The disjunction's leaves are collected across any association, sorted, and
-+/// split into maximal consecutive runs. Each run of two or more becomes one
-+/// range comparison; a lone constant stays a single `Eq`. The per-run results
-+/// are re-disjoined at the original carrier. To stay within the two fresh
-+/// values the queue hands over, at most one run may be a range (the others,
-+/// at most one, are singletons whose existing comparison is reused in place);
-+/// any other shape declines.
-+///
-+/// `use_counts` is accepted for symmetry with [`fold_predicate_merge`] but is
-+/// not required: the rewrite is a pure substitution of the disjunction, so a
-+/// leaf that keeps other readers simply stays defined and is left alone.
-+pub(crate) fn fold_consecutive_eq_or(
-+    inst: &Instruction,
-+    defs: &[Option<Instruction>],
-+    _use_counts: &[u32],
-+    fresh: Value,
-+    fresh2: Value,
-+) -> Option<(Vec<Instruction>, Instruction)> {
-+    let Instruction::BinOp {
-+        dest,
-+        op: IrBinOp::Or,
-+        lhs,
-+        rhs,
-+        ty,
-+    } = inst
-+    else {
-+        return None;
++        _ => return None,
 +    };
-+    if !ty.is_integer() {
-+        return None;
-+    }
-+    // Flatten both sides; they must test the same operand at the same type.
-+    let (x, cty, mut leaves) = {
-+        let (x1, cty1, l1) = flatten_eq_or(*lhs, defs)?;
-+        let (x2, cty2, l2) = flatten_eq_or(*rhs, defs)?;
-+        if x1 != x2 || cty1 != cty2 {
-+            return None;
-+        }
-+        let mut l = l1;
-+        l.extend(l2);
-+        (x1, cty1, l)
-+    };
-+    // The range test is unsigned; the carrier must match the operand width so
-+    // the `0`/`1` results are bit-identical where they meet.
 +    if !matches!(cty, IrType::U8 | IrType::U16 | IrType::U32 | IrType::U64) {
 +        return None;
 +    }
@@ -1506,262 +498,68 @@ index ecd946773..874f6436e 100644
 +        return None;
 +    }
 +
-+    // Sort by constant, drop duplicates, partition into maximal runs.
-+    leaves.sort_by_key(|leaf| leaf.1);
-+    leaves.dedup_by_key(|leaf| leaf.1);
-+    let mut runs: Vec<Vec<(Value, u64)>> = Vec::new();
-+    for leaf in leaves {
-+        match runs.last_mut() {
-+            Some(run) if run.last().is_some_and(|&(_, prev)| leaf.1 == prev + 1) => {
-+                run.push(leaf);
-+            }
-+            _ => runs.push(vec![leaf]),
-+        }
-+    }
-+
-+    let range: &Vec<(Value, u64)> = runs.iter().find(|r| r.len() >= 2)?;
-+    let singletons: Vec<&Vec<(Value, u64)>> = runs.iter().filter(|r| r.len() == 1).collect();
-+    // At most one range run and at most one singleton (two fresh values).
-+    if runs.iter().filter(|r| r.len() >= 2).count() != 1 || singletons.len() > 1 {
++    // Sort and deduplicate. The mask fold needs all constants to be
++    // singletons (low == high); a range leaf would mean the constants are
++    // not a pure subset lattice.
++    leaves.sort_by_key(|leaf| (leaf.1, leaf.2));
++    leaves.dedup_by_key(|leaf| (leaf.1, leaf.2));
++    if leaves.len() < 2 {
 +        return None;
 +    }
++    // Collect the constants and verify they are all singletons.
++    let mut constants = Vec::with_capacity(leaves.len());
++    for &(_, low, high) in &leaves {
++        if low != high {
++            return None; // A range leaf is not a subset-lattice constant.
++        }
++        constants.push(low);
++    }
 +
-+    let cmin = range[0].1;
-+    let cmax = range.last().expect("non-empty run").1;
-+    let span = cmax - cmin; // >= 1
++    let mask = subset_lattice_mask(&constants)?;
++    let bits = cty.size() * 8;
++    let ring_mask: u64 = u64::MAX >> (64 - bits);
++    let not_mask = ring_mask ^ mask;
 +
-+    let sub = Instruction::BinOp {
++    let and_inst = Instruction::BinOp {
 +        dest: fresh,
-+        op: IrBinOp::Sub,
++        op: IrBinOp::And,
 +        lhs: Operand::Value(x),
-+        rhs: Operand::Const(IrConst::from_i64(cmin as i64, cty)),
++        rhs: Operand::Const(IrConst::from_i64(not_mask as i64, cty)),
 +        ty: cty,
 +    };
-+    let range_cmp_dest = if cty == *ty { *dest } else { fresh2 };
-+    let range_cmp = Instruction::Cmp {
-+        dest: range_cmp_dest,
-+        op: IrCmpOp::Ule,
++    let cmp_dest = if cty == *ty { *dest } else { fresh2 };
++    let cmp = Instruction::Cmp {
++        dest: cmp_dest,
++        op: cmp_op,
 +        lhs: Operand::Value(fresh),
-+        rhs: Operand::Const(IrConst::from_i64(span as i64, cty)),
++        rhs: Operand::Const(IrConst::from_i64(0, cty)),
 +        ty: cty,
-     };
--    Some((vec![merged], result))
-+
-+    match singletons.as_slice() {
-+        // One run, no singleton: the range comparison is the whole result.
-+        [] => {
-+            if cty == *ty {
-+                Some((vec![sub], range_cmp))
-+            } else {
-+                // Re-tag the `0`/`1` range result at the disjunction's carrier.
-+                let cast = Instruction::Cast {
-+                    dest: *dest,
-+                    src: Operand::Value(fresh2),
-+                    from_ty: cty,
-+                    to_ty: *ty,
-+                };
-+                Some((vec![sub, range_cmp], cast))
-+            }
-+        }
-+        // One range run and one singleton: reuse the singleton's comparison
-+        // and disjoin it with the range result at the original carrier.
-+        [sing] => {
-+            let sing_dest = sing[0].0;
-+            let or = Instruction::BinOp {
-+                dest: *dest,
-+                op: IrBinOp::Or,
-+                lhs: Operand::Value(fresh2),
-+                rhs: Operand::Value(sing_dest),
-+                ty: *ty,
-+            };
-+            Some((vec![sub, range_cmp], or))
-+        }
-+        // The guard above caps singletons at one; anything else declines.
-+        _ => None,
++    };
++    if cty == *ty {
++        Some((vec![and_inst], cmp))
++    } else {
++        // Re-tag the `0`/`1` result at the disjunction's carrier.
++        let cast = Instruction::Cast {
++            dest: *dest,
++            src: Operand::Value(fresh2),
++            from_ty: cty,
++            to_ty: *ty,
++        };
++        Some((vec![and_inst, cmp], cast))
 +    }
- }
++}
 diff --git a/src/passes/bit_idioms_predicate_tests.rs b/src/passes/bit_idioms_predicate_tests.rs
-index cd037fc50..cd1b8c1b8 100644
+index a15efdfae..6bb4d7f31 100644
 --- a/src/passes/bit_idioms_predicate_tests.rs
 +++ b/src/passes/bit_idioms_predicate_tests.rs
-@@ -134,6 +134,10 @@ fn evaluate(code: &[Instruction], inputs: &[u64], result: Value) -> u64 {
-                 let value = match op {
-                     IrBinOp::Or => a | b,
-                     IrBinOp::And => a & b,
-+                    // Wrapping subtraction at the operand width: the range fold
-+                    // emits `x - c` for an unsigned carrier, whose underflow is
-+                    // the wrap that makes the unsigned range test correct.
-+                    IrBinOp::Sub => a.wrapping_sub(b),
-                     _ => panic!("unsupported evaluator operation: {op:?}"),
-                 };
-                 (*dest, value & mask)
-@@ -153,6 +157,21 @@ fn evaluate(code: &[Instruction], inputs: &[u64], result: Value) -> u64 {
-                 };
-                 (*dest, get(chosen, w, &values))
-             }
-+            Instruction::Cast {
-+                dest,
-+                src,
-+                from_ty,
-+                to_ty,
-+            } => {
-+                // The merge cast re-tags a `0`/`1` carrier from `from_ty` to
-+                // `to_ty`; a `0`/`1` value is bit-identical at every integer
-+                // width, so the evaluator reads it at the source width and
-+                // masks to the destination width (identity for `0`/`1`).
-+                let w = from_ty.size() * 8;
-+                let tw = to_ty.size() * 8;
-+                let mask = if tw == 64 { u64::MAX } else { (1u64 << tw) - 1 };
-+                (*dest, get(*src, w, &values) & mask)
-+            }
-             _ => panic!("unsupported evaluator instruction: {inst:?}"),
-         };
-         values[dest.0 as usize] = value;
-@@ -316,7 +335,13 @@ fn fold_merge(
-     for (value, count) in uses {
-         counted[*value as usize] = *count;
-     }
--    super::predicate::fold_predicate_merge(code.last().unwrap(), &defs, &counted, Value(fresh))
-+    super::predicate::fold_predicate_merge(
-+        code.last().unwrap(),
-+        &defs,
-+        &counted,
-+        Value(fresh),
-+        Value(fresh + 1),
-+    )
+@@ -997,6 +997,48 @@ fn eq_or_fixture(op_ty: IrType, carrier: IrType, consts: &[u64]) -> (Vec<Instruc
+     (code, Value(result))
  }
  
- /// The two-comparison merge fixture: `(a op 0) <binop> (b op 0)`.
-@@ -370,6 +395,72 @@ fn disjunction_merge_agrees_with_the_selector_it_replaces() {
-     }
- }
- 
-+/// `(a != 0) | (b != 0)` where `a`,`b` are `u32` but the boolean carrier is the
-+/// function's `int` return (`I32`).  The two zero tests live at `U32` while the
-+/// disjunction is typed at `I32`; the merge must still fire, type the merged
-+/// `a | b` and its comparison at the operand type (`U32`), and re-tag the
-+/// `0`/`1` result to the `I32` carrier with a value-preserving cast.  This is
-+/// the real-world shape of an `unsigned`-argument, `int`-returning predicate
-+/// (e.g. `return (a != 0) | (b != 0);` with `unsigned` parameters).
-+#[test]
-+fn mixed_signedness_carrier_merge_casts_the_result() {
-+    let op_ty = IrType::U32;
-+    let carrier = IrType::I32;
-+    let zero_u = Operand::Const(IrConst::from_i64(0, op_ty));
-+    let code = vec![
-+        Instruction::ParamRef {
-+            dest: Value(0),
-+            param_idx: 0,
-+            ty: op_ty,
-+        },
-+        Instruction::ParamRef {
-+            dest: Value(1),
-+            param_idx: 1,
-+            ty: op_ty,
-+        },
-+        cmp(2, IrCmpOp::Ne, v(0), zero_u, op_ty),
-+        cmp(3, IrCmpOp::Ne, v(1), zero_u, op_ty),
-+        Instruction::BinOp {
-+            dest: Value(4),
-+            op: IrBinOp::Or,
-+            lhs: v(2),
-+            rhs: v(3),
-+            ty: carrier,
-+        },
-+    ];
-+    let (prelude, result) =
-+        fold_merge(&code, &[(2, 1), (3, 1)], 20).expect("merge must fire across signedness");
-+    // The merged Or and the comparison are at the operand type; the result is a
-+    // Cast from the operand type to the carrier.
-+    assert!(
-+        matches!(&prelude[0], Instruction::BinOp { ty, .. } if *ty == op_ty),
-+        "merged Or must be at the operand type"
-+    );
-+    assert!(
-+        matches!(&prelude[1], Instruction::Cmp { ty, .. } if *ty == op_ty),
-+        "merged comparison must be at the operand type"
-+    );
-+    assert!(
-+        matches!(&result, Instruction::Cast { from_ty, to_ty, .. }
-+            if *from_ty == op_ty && *to_ty == carrier),
-+        "result must cast the operand-type comparison to the carrier"
-+    );
-+    let mut folded = code[..2].to_vec();
-+    folded.extend(prelude);
-+    folded.push(result);
-+    let w = op_ty.size() * 8;
-+    for &x in &inputs(w) {
-+        for &y in &inputs(w) {
-+            let original = evaluate(&code, &[x, y], Value(4));
-+            let merged = evaluate(&folded, &[x, y], Value(4));
-+            assert_eq!(
-+                original, merged,
-+                "u32 operand / i32 carrier x={x:#x} y={y:#x}"
-+            );
-+        }
-+    }
-+}
-+
- #[test]
- fn the_two_mixed_and_conjunctive_forms_are_refused() {
-     // `(a != 0) & (b != 0)` is NOT `(a & b) != 0` (a = 1, b = 2 is the
-@@ -800,3 +891,181 @@ fn unknown_producers_fail_closed() {
-     ];
-     assert!(fold_last(&code, &[]).is_none());
- }
-+
-+// ── Consecutive-equality range merge ───────────────────────────────────────
-+//
-+// `(x == c) | (x == c+1) | ...` over a maximal run of consecutive constants
-+// is the single unsigned range test `(unsigned)(x - c) <= k`.
-+
-+/// Run the range fold against a definition table derived from `code`.
-+fn fold_consecutive(code: &[Instruction], fresh: u32) -> Option<(Vec<Instruction>, Instruction)> {
-+    let mut defs = vec![None; 32];
-+    let mut counted = vec![0u32; 32];
-+    for inst in code {
-+        if let Some(dest) = inst.dest() {
-+            defs[dest.0 as usize] = Some(inst.clone());
-+        }
-+        crate::backend::liveness::for_each_operand_in_instruction(inst, |op| {
-+            if let Operand::Value(value) = op {
-+                counted[value.0 as usize] += 1;
-+            }
-+        });
-+    }
-+    super::predicate::fold_consecutive_eq_or(
-+        code.last().unwrap(),
-+        &defs,
-+        &counted,
-+        Value(fresh),
-+        Value(fresh + 1),
-+    )
-+}
-+
-+/// The stream the fold leaves behind: the original parameters and comparisons
-+/// (a singleton comparison the result reuses stays defined), the prelude, and
-+/// the result. The original `Or` nodes are dropped -- the result replaces the
-+/// top one, and the inner ones are dead once their consumers are gone.
-+fn folded_stream(
-+    code: &[Instruction],
-+    prelude: &[Instruction],
-+    result: &Instruction,
-+) -> Vec<Instruction> {
-+    let mut out: Vec<Instruction> = code
-+        .iter()
-+        .filter(|i| matches!(i, Instruction::ParamRef { .. } | Instruction::Cmp { .. }))
-+        .cloned()
-+        .collect();
-+    out.extend(prelude.iter().cloned());
-+    out.push(result.clone());
-+    out
-+}
-+
-+/// Build the left-associated `(...((x==c0)|(x==c1))|...|(x==cn))` tree the
-+/// front end emits, with the comparisons at `op_ty` and the disjunctions at
-+/// `carrier`. Returns the instruction stream (the last instruction is the top
-+/// `Or`) and its result value.
-+fn eq_or_fixture(op_ty: IrType, carrier: IrType, consts: &[u64]) -> (Vec<Instruction>, Value) {
++/// The mirror of `eq_or_fixture`: builds the left-associated
++/// `(...((x!=c0)&(x!=c1))&...&(x!=cn))` tree with `Ne` comparisons at
++/// `op_ty` and `And` conjunctions at `carrier`.
++fn ne_and_fixture(op_ty: IrType, carrier: IrType, consts: &[u64]) -> (Vec<Instruction>, Value) {
 +    let mut code = vec![Instruction::ParamRef {
 +        dest: Value(0),
 +        param_idx: 0,
@@ -1774,7 +572,7 @@ index cd037fc50..cd1b8c1b8 100644
 +        next += 1;
 +        code.push(cmp(
 +            cmp_dest,
-+            IrCmpOp::Eq,
++            IrCmpOp::Ne,
 +            v(0),
 +            Operand::Const(IrConst::from_i64(c as i64, op_ty)),
 +            op_ty,
@@ -1782,16 +580,16 @@ index cd037fc50..cd1b8c1b8 100644
 +        let cur = Operand::Value(Value(cmp_dest));
 +        acc = match acc {
 +            Some((_, a)) => {
-+                let or_dest = next;
++                let and_dest = next;
 +                next += 1;
 +                code.push(Instruction::BinOp {
-+                    dest: Value(or_dest),
-+                    op: IrBinOp::Or,
++                    dest: Value(and_dest),
++                    op: IrBinOp::And,
 +                    lhs: a,
 +                    rhs: cur,
 +                    ty: carrier,
 +                });
-+                Some((or_dest, Operand::Value(Value(or_dest))))
++                Some((and_dest, Operand::Value(Value(and_dest))))
 +            }
 +            None => Some((cmp_dest, cur)),
 +        };
@@ -1800,336 +598,647 @@ index cd037fc50..cd1b8c1b8 100644
 +    (code, Value(result))
 +}
 +
-+#[test]
-+fn consecutive_eq_or_collapses_a_run_to_one_range_test() {
-+    // `(x==1)|(x==2)` (op_ty U32, carrier U32: same type, no cast) folds to
-+    // `(unsigned)(x-1) <= 1`, a single comparison.
-+    let (code, result) = eq_or_fixture(IrType::U32, IrType::U32, &[1, 2]);
-+    let (prelude, folded) =
-+        fold_consecutive(&code, 20).expect("a two-element consecutive run folds");
-+    // Prelude is the subtraction; the result is the range comparison in place.
-+    assert_eq!(prelude.len(), 1, "one subtraction in the prelude");
-+    assert!(matches!(
-+        folded,
-+        Instruction::Cmp {
-+            dest,
-+            op: IrCmpOp::Ule,
-+            lhs: _,
-+            rhs,
-+            ty,
-+        } if dest == result && ty == IrType::U32 && matches!(rhs, Operand::Const(_))
-+    ));
-+    // The range comparison reads the subtraction's fresh value.
-+    let sub_dest = prelude[0].dest().unwrap();
-+    assert!(matches!(folded, Instruction::Cmp { lhs, .. } if lhs == Operand::Value(sub_dest)));
-+    // Exhaustive over the 32-bit edge set: the fold equals the original.
-+    for &x in &inputs(32) {
-+        let original = evaluate(&code, &[x], result);
-+        let folded_code = folded_stream(&code, &prelude, &folded);
-+        assert_eq!(original, evaluate(&folded_code, &[x], result), "x={x:#x}");
-+    }
-+}
-+
-+#[test]
-+fn consecutive_eq_or_partitions_mixed_runs_and_reuses_singletons() {
-+    // The real-world `p_65720` shape: `(x==10)|(x==1)|(x==2)`. The constants
-+    // sort to {1,2,10}: {1,2} is a consecutive run (collapses to a range) and
-+    // {10} is a lone singleton (its comparison is reused). The result is the
-+    // disjunction of the range result and the reused comparison.
-+    let (code, result) = eq_or_fixture(IrType::U32, IrType::I32, &[10, 1, 2]);
-+    let (prelude, folded) = fold_consecutive(&code, 20).expect("a run plus a singleton folds");
-+    // Prelude: subtraction + range comparison (the singleton comparison is not
-+    // re-emitted, so it is absent from the prelude).
-+    assert_eq!(prelude.len(), 2, "subtraction + range comparison");
-+    assert!(matches!(
-+        folded,
-+        Instruction::BinOp {
-+            op: IrBinOp::Or,
-+            ..
-+        }
-+    ));
-+    // Exhaustive over the 32-bit edge set: the fold equals the original.
-+    for &x in &inputs(32) {
-+        let original = evaluate(&code, &[x], result);
-+        let folded_code = folded_stream(&code, &prelude, &folded);
-+        assert_eq!(original, evaluate(&folded_code, &[x], result), "x={x:#x}");
-+    }
-+}
-+
-+#[test]
-+fn consecutive_eq_or_declines_non_consecutive_and_signed() {
-+    // Two constants that are not consecutive cannot form a range.
-+    let (code, _) = eq_or_fixture(IrType::U32, IrType::U32, &[1, 3]);
-+    assert!(fold_consecutive(&code, 20).is_none());
-+
-+    // A single constant is not a disjunction at all (no `Or` to fold).
-+    let (code1, _) = eq_or_fixture(IrType::U32, IrType::U32, &[5]);
-+    assert!(fold_consecutive(&code1, 20).is_none());
-+
-+    // Signed operands are refused: `x - c` would be a signed overflow (UB in
-+    // C) for `x < c`, so the unsigned range test does not apply.
-+    let (signed, _) = eq_or_fixture(IrType::I32, IrType::I32, &[1, 2]);
-+    assert!(fold_consecutive(&signed, 20).is_none());
-+}
-+
-+#[test]
-+fn consecutive_eq_or_casts_when_carrier_differs_in_signedness() {
-+    // Op type U32, carrier I32 (same width, different signedness): the single
-+    // range result is re-tagged at the carrier with a value-preserving cast.
-+    let (code, result) = eq_or_fixture(IrType::U32, IrType::I32, &[4, 5]);
-+    let (prelude, folded) =
-+        fold_consecutive(&code, 20).expect("a consecutive run with a cast folds");
-+    assert_eq!(prelude.len(), 2, "subtraction + range comparison");
-+    assert!(matches!(folded, Instruction::Cast { dest, .. } if dest == result));
-+    for &x in &inputs(32) {
-+        let original = evaluate(&code, &[x], result);
-+        let folded_code = folded_stream(&code, &prelude, &folded);
-+        assert_eq!(original, evaluate(&folded_code, &[x], result), "x={x:#x}");
-+    }
-+}
-diff --git a/src/passes/bit_idioms_review_tests.rs b/src/passes/bit_idioms_review_tests.rs
-index 19529352f..dacb396ae 100644
---- a/src/passes/bit_idioms_review_tests.rs
-+++ b/src/passes/bit_idioms_review_tests.rs
-@@ -851,3 +851,241 @@ fn review_crc_cast_distribution_matches_bitvectors_for_xor_or_and_both_roles() {
-         }
+ #[test]
+ fn consecutive_eq_or_collapses_a_run_to_one_range_test() {
+     // `(x==1)|(x==2)` (op_ty U32, carrier U32: same type, no cast) folds to
+@@ -1296,6 +1338,604 @@ fn consecutive_eq_or_mixed_run_keeps_the_range_result_for_same_type_carriers() {
      }
  }
-+
-+/// `select(c, c, a)` collapses to `c` whenever `a` is a provable bitwise
-+/// subset of `c`. Covers every integer carrier, a leaf on either side of a
-+/// nested `Or` tree, and the constant-zero arm; each case is checked both at
-+/// the fold (returns `Copy(c)`) and end-to-end (the pass fires and every
-+/// input value is preserved against the un-folded function).
+ 
 +#[test]
-+fn review_select_self_submask_collapses_to_the_condition() {
-+    for ty in [IrType::I32, IrType::U32, IrType::I64, IrType::U64] {
-+        // `select(x|y, x|y, x)` -> `x|y`: x is a leaf of the Or tree.
-+        let mut g = Graph::new();
-+        let x = g.param(0, ty);
-+        let y = g.param(1, ty);
-+        let cond = g.bin(IrBinOp::Or, x, y, ty);
-+        let result = g.sel(cond, cond, x, ty);
-+        let select_inst = g.insts.last().unwrap().clone();
-+        let defs = definitions(&g.insts);
-+        assert!(
-+            matches!(
-+                fold_select_self_submask(&select_inst, &defs),
-+                Some(Instruction::Copy { src, .. }) if same_value(src, cond, &defs)
-+            ),
-+            "{ty:?}: select(c, c, a) with a an Or-leaf must fold to Copy(c)"
-+        );
-+        let mut f = g.function(result);
-+        let original = f.clone();
-+        assert!(recognize_function(&mut f, false, 64, 8, false, true, true) >= 1);
-+        for a in [0, 1, 2, 0xFF, 0x8000_0000, 0xFFFF_FFFF, u64::MAX] {
-+            for b in [0, 1, 0x55, 0xAA, u64::MAX] {
-+                assert_eq!(
-+                    evaluate(&f, &[a, b]),
-+                    evaluate(&original, &[a, b]),
-+                    "{ty:?} x={a:x} y={b:x}"
-+                );
-+            }
-+        }
-+    }
-+    // Nested Or tree `((x|y)|z)`: the leaf may be inside the inner Or or on
-+    // the outer right; the recursion must find it in both positions.
-+    for ty in [IrType::U32, IrType::U64] {
-+        for leaf_is_x in [true, false] {
-+            let mut g = Graph::new();
-+            let x = g.param(0, ty);
-+            let y = g.param(1, ty);
-+            let z = g.param(2, ty);
-+            let inner = g.bin(IrBinOp::Or, x, y, ty);
-+            let cond = g.bin(IrBinOp::Or, inner, z, ty);
-+            let a = if leaf_is_x { x } else { y };
-+            let result = g.sel(cond, cond, a, ty);
-+            let select_inst = g.insts.last().unwrap().clone();
-+            let defs = definitions(&g.insts);
-+            assert!(
-+                matches!(
-+                    fold_select_self_submask(&select_inst, &defs),
-+                    Some(Instruction::Copy { src, .. }) if same_value(src, cond, &defs)
-+                ),
-+                "{ty:?} nested leaf_is_x={leaf_is_x}"
-+            );
-+            let mut f = g.function(result);
-+            let original = f.clone();
-+            assert!(recognize_function(&mut f, false, 64, 8, false, true, true) >= 1);
-+            for a in [0, 1, 0xFF, u64::MAX] {
-+                for b in [0, 1, 0x55, u64::MAX] {
-+                    for c in [0, 1, 0xAA, u64::MAX] {
-+                        assert_eq!(evaluate(&f, &[a, b, c]), evaluate(&original, &[a, b, c]));
-+                    }
-+                }
-+            }
-+        }
-+    }
-+    // `select(c, c, 0)`: zero is a subset of every value, so it folds too.
-+    for ty in [IrType::I32, IrType::U32, IrType::I64, IrType::U64] {
-+        let mut g = Graph::new();
-+        let x = g.param(0, ty);
-+        let y = g.param(1, ty);
-+        let cond = g.bin(IrBinOp::Or, x, y, ty);
-+        let result = g.sel(cond, cond, c(0), ty);
-+        let select_inst = g.insts.last().unwrap().clone();
-+        let defs = definitions(&g.insts);
-+        assert!(
-+            matches!(
-+                fold_select_self_submask(&select_inst, &defs),
-+                Some(Instruction::Copy { src, .. }) if same_value(src, cond, &defs)
-+            ),
-+            "{ty:?}: select(c, c, 0) must fold to Copy(c)"
-+        );
-+        let mut f = g.function(result);
-+        assert!(recognize_function(&mut f, false, 64, 8, false, true, true) >= 1);
++fn consecutive_eq_or_rejects_singleton_with_signedness_mismatch() {
++    // A range run plus a singleton where the comparison type (U32) differs in
++    // signedness from the disjunction carrier (I32) must be declined. The
++    // `[sing]` arm has no cast fallback: mixing a U32 range comparison into an
++    // `Or` at I32 would produce a type-inconsistent instruction. The `[]` arm
++    // (range only) is fine because it inserts a cast; the `[sing]` arm is not.
++    let (code, result) = eq_or_fixture(IrType::U32, IrType::I32, &[10, 1, 2]);
++    let folded = fold_consecutive(&code, 20);
++    assert!(
++        folded.is_none(),
++        "range+singleton with signedness mismatch must not fold; got {:?}",
++        folded.map(|(_, inst)| inst)
++    );
++    // The original code is still valid and must evaluate correctly — the fold
++    // simply declines, leaving the disjunction intact.
++    for &x in &inputs(32) {
++        let v = evaluate(&code, &[x], result);
++        assert!(v == 0 || v == 1, "x={x:#x} must be 0 or 1, got {v}");
 +    }
 +}
 +
-+/// The subset proof must not fire when it cannot be made: a false arm that is
-+/// not a leaf of the Or, a true arm that is not the condition, a non-`Or`
-+/// condition, and a non-zero constant that is not provably a subset.
 +#[test]
-+fn review_select_self_submask_refuses_non_subset_and_mismatched_arms() {
-+    for ty in [IrType::I32, IrType::U32, IrType::I64, IrType::U64] {
-+        // (a) False arm is an independent value, not a leaf of the Or:
-+        //     `select(x|y, x|y, z)` — z is not a subset of x|y in general.
-+        let mut g = Graph::new();
-+        let x = g.param(0, ty);
-+        let y = g.param(1, ty);
-+        let z = g.param(2, ty);
-+        let cond = g.bin(IrBinOp::Or, x, y, ty);
-+        g.sel(cond, cond, z, ty);
-+        let select_inst = g.insts.last().unwrap().clone();
-+        let defs = definitions(&g.insts);
-+        assert!(
-+            fold_select_self_submask(&select_inst, &defs).is_none(),
-+            "{ty:?}: non-subset false arm must not fold"
-+        );
-+
-+        // (b) True arm does not match the condition: `select(x|y, x, x|y)`.
-+        let mut g = Graph::new();
-+        let x = g.param(0, ty);
-+        let y = g.param(1, ty);
-+        let cond = g.bin(IrBinOp::Or, x, y, ty);
-+        g.sel(cond, x, cond, ty);
-+        let select_inst = g.insts.last().unwrap().clone();
-+        let defs = definitions(&g.insts);
-+        assert!(
-+            fold_select_self_submask(&select_inst, &defs).is_none(),
-+            "{ty:?}: mismatched true arm must not fold"
-+        );
-+
-+        // (c) Condition is not an Or and the false arm is an independent
-+        //     param: `select(p, p, q)` — q is not provably a subset of p.
-+        let mut g = Graph::new();
-+        let p = g.param(0, ty);
-+        let q = g.param(1, ty);
-+        g.sel(p, p, q, ty);
-+        let select_inst = g.insts.last().unwrap().clone();
-+        let defs = definitions(&g.insts);
-+        assert!(
-+            fold_select_self_submask(&select_inst, &defs).is_none(),
-+            "{ty:?}: non-Or condition with non-subset arm must not fold"
-+        );
++fn predicate_merge_chains_through_ternary_disjunction() {
++    // `(a != 0) | (b != 0) | (c != 0)` should fold through successive binary
++    // merges: the inner `(a|b) != 0` is replaced by a Cmp, which the outer
++    // `Or` then sees as a zero test and merges with `c != 0`. This test
++    // verifies the chaining by performing both merges in sequence and
++    // checking the final result against the original over the full domain.
++    let ty = IrType::U32;
++    let zero = Operand::Const(IrConst::from_i64(0, ty));
++    let code = vec![
++        Instruction::ParamRef {
++            dest: Value(0),
++            param_idx: 0,
++            ty,
++        },
++        Instruction::ParamRef {
++            dest: Value(1),
++            param_idx: 1,
++            ty,
++        },
++        Instruction::ParamRef {
++            dest: Value(2),
++            param_idx: 2,
++            ty,
++        },
++        cmp(3, IrCmpOp::Ne, v(0), zero, ty),
++        cmp(4, IrCmpOp::Ne, v(1), zero, ty),
++        Instruction::BinOp {
++            dest: Value(5),
++            op: IrBinOp::Or,
++            lhs: v(3),
++            rhs: v(4),
++            ty,
++        },
++        cmp(6, IrCmpOp::Ne, v(2), zero, ty),
++        Instruction::BinOp {
++            dest: Value(7),
++            op: IrBinOp::Or,
++            lhs: v(5),
++            rhs: v(6),
++            ty,
++        },
++    ];
++    // Step 1: merge the inner Or (instruction 5) into a single comparison.
++    let inner_code = &code[..6];
++    let (prelude1, result1) =
++        fold_merge(inner_code, &[(3, 1), (4, 1)], 20).expect("inner binary merge must fire");
++    let result1_dest = result1.dest().expect("inner merge result has a dest");
++    // Step 2: build the post-inner-merge stream. The inner Or is replaced by
++    // the prelude + result. The outer Or (dest 7) now reads result1_dest and
++    // cmp(6).
++    let mut mid: Vec<Instruction> = vec![
++        Instruction::ParamRef {
++            dest: Value(0),
++            param_idx: 0,
++            ty,
++        },
++        Instruction::ParamRef {
++            dest: Value(1),
++            param_idx: 1,
++            ty,
++        },
++        Instruction::ParamRef {
++            dest: Value(2),
++            param_idx: 2,
++            ty,
++        },
++        cmp(6, IrCmpOp::Ne, v(2), zero, ty),
++    ];
++    mid.extend(prelude1.iter().cloned());
++    mid.push(result1.clone());
++    let outer_or = Instruction::BinOp {
++        dest: Value(7),
++        op: IrBinOp::Or,
++        lhs: v(result1_dest.0),
++        rhs: v(6),
++        ty,
++    };
++    mid.push(outer_or);
++    // Step 3: merge the outer Or. Both operands are zero tests (result1 is a
++    // Cmp, cmp(6) is a Cmp), both with use count 1.
++    let (prelude2, result2) = fold_merge(&mid, &[(result1_dest.0, 1), (6, 1)], 30)
++        .expect("outer merge must chain after the inner merge");
++    // Build the fully folded stream: params + cmp(6) + prelude1 + result1 +
++    // prelude2 + result2. The outer Or is dropped (replaced by result2).
++    let mut folded = vec![
++        Instruction::ParamRef {
++            dest: Value(0),
++            param_idx: 0,
++            ty,
++        },
++        Instruction::ParamRef {
++            dest: Value(1),
++            param_idx: 1,
++            ty,
++        },
++        Instruction::ParamRef {
++            dest: Value(2),
++            param_idx: 2,
++            ty,
++        },
++        cmp(6, IrCmpOp::Ne, v(2), zero, ty),
++    ];
++    folded.extend(prelude1.iter().cloned());
++    folded.push(result1.clone());
++    folded.extend(prelude2.iter().cloned());
++    folded.push(result2);
++    for &x in &inputs(32) {
++        for &y in &inputs(32) {
++            for &z in &inputs(32) {
++                let orig = evaluate(&code, &[x, y, z], Value(7));
++                let merged = evaluate(&folded, &[x, y, z], Value(7));
++                assert_eq!(orig, merged, "x={x:#x} y={y:#x} z={z:#x}");
++            }
++        }
 +    }
-+    // (d) A non-zero constant false arm that is not provably a subset:
-+    //     `select(x|y, x|y, 42)` must not fold.
-+    let mut g = Graph::new();
-+    let x = g.param(0, IrType::U32);
-+    let y = g.param(1, IrType::U32);
-+    let cond = g.bin(IrBinOp::Or, x, y, IrType::U32);
-+    g.sel(cond, cond, c(42), IrType::U32);
-+    let select_inst = g.insts.last().unwrap().clone();
-+    let defs = definitions(&g.insts);
++}
++
++#[test]
++fn predicate_merge_declines_mismatched_operand_types() {
++    // `(u32_a != 0) | (i32_b != 0)` — the two zero tests have different operand
++    // types, so the merged `a | b` cannot be typed. The fold must decline.
++    let code = vec![
++        Instruction::ParamRef {
++            dest: Value(0),
++            param_idx: 0,
++            ty: IrType::U32,
++        },
++        Instruction::ParamRef {
++            dest: Value(1),
++            param_idx: 1,
++            ty: IrType::I32,
++        },
++        cmp(
++            2,
++            IrCmpOp::Ne,
++            v(0),
++            Operand::Const(IrConst::from_i64(0, IrType::U32)),
++            IrType::U32,
++        ),
++        cmp(
++            3,
++            IrCmpOp::Ne,
++            v(1),
++            Operand::Const(IrConst::from_i64(0, IrType::I32)),
++            IrType::I32,
++        ),
++        Instruction::BinOp {
++            dest: Value(4),
++            op: IrBinOp::Or,
++            lhs: v(2),
++            rhs: v(3),
++            ty: IrType::I32,
++        },
++    ];
++    let result = fold_merge(&code, &[(2, 1), (3, 1)], 20);
++    assert!(result.is_none(), "mismatched operand types must decline");
++}
++
++#[test]
++fn predicate_merge_declines_non_zero_constant() {
++    // `(a != 5) | (b != 5)` — the comparisons are not against zero, so they
++    // are not zero tests and the merge cannot fire.
++    let ty = IrType::U32;
++    let code = vec![
++        Instruction::ParamRef {
++            dest: Value(0),
++            param_idx: 0,
++            ty,
++        },
++        Instruction::ParamRef {
++            dest: Value(1),
++            param_idx: 1,
++            ty,
++        },
++        cmp(
++            2,
++            IrCmpOp::Ne,
++            v(0),
++            Operand::Const(IrConst::from_i64(5, ty)),
++            ty,
++        ),
++        cmp(
++            3,
++            IrCmpOp::Ne,
++            v(1),
++            Operand::Const(IrConst::from_i64(5, ty)),
++            ty,
++        ),
++        Instruction::BinOp {
++            dest: Value(4),
++            op: IrBinOp::Or,
++            lhs: v(2),
++            rhs: v(3),
++            ty,
++        },
++    ];
++    let result = fold_merge(&code, &[(2, 1), (3, 1)], 20);
 +    assert!(
-+        fold_select_self_submask(&select_inst, &defs).is_none(),
-+        "non-zero non-subset constant must not fold"
++        result.is_none(),
++        "non-zero-constant comparisons must decline"
 +    );
 +}
 +
-+/// `select(c, a, a)` is `a` for any condition. Checked at the fold (a `Copy`
-+/// of the arm) and end-to-end, plus the different-arms refusal.
 +#[test]
-+fn review_select_identical_arms_collapses_to_the_arm() {
-+    for ty in [IrType::I32, IrType::U32, IrType::I64, IrType::U64] {
-+        let mut g = Graph::new();
-+        let cond = g.param(0, IrType::U32);
-+        let a = g.param(1, ty);
-+        let result = g.sel(cond, a, a, ty);
-+        let select_inst = g.insts.last().unwrap().clone();
-+        let defs = definitions(&g.insts);
-+        assert!(
-+            matches!(
-+                fold_select_identical_arms(&select_inst, &defs),
-+                Some(Instruction::Copy { src, .. }) if same_value(src, a, &defs)
-+            ),
-+            "{ty:?}: select(c, a, a) must fold to Copy(a)"
++fn consecutive_eq_or_merges_touching_ranges_into_one() {
++    // `(x==1)|(x==2)|(x==3)` — three consecutive constants form a single
++    // range [1,3], collapsing to `(x-1) <= 2`.
++    let (code, result) = eq_or_fixture(IrType::U32, IrType::U32, &[1, 2, 3]);
++    let (prelude, folded) = fold_consecutive(&code, 20)
++        .unwrap_or_else(|| panic!("three consecutive constants must fold to one range"));
++    assert_eq!(prelude.len(), 2, "subtraction + range comparison only");
++    assert!(matches!(
++        &folded,
++        Instruction::Cmp {
++            op: IrCmpOp::Ule,
++            ..
++        }
++    ));
++    let folded_code = folded_stream(&code, &prelude, &folded);
++    for &x in &inputs(32) {
++        assert_eq!(
++            evaluate(&code, &[x], result),
++            evaluate(&folded_code, &[x], result),
++            "x={x:#x}"
 +        );
-+        let mut f = g.function(result);
-+        let original = f.clone();
-+        assert!(recognize_function(&mut f, false, 64, 8, false, true, true) >= 1);
-+        for cv in [0, 1, u64::MAX] {
-+            for av in [0, 1, 0xFF, 0x1234, u64::MAX] {
-+                assert_eq!(
-+                    evaluate(&f, &[cv, av]),
-+                    evaluate(&original, &[cv, av]),
-+                    "{ty:?} c={cv} a={av:x}"
-+                );
-+            }
-+        }
 +    }
-+    // Arms differ: no fold.
-+    let mut g = Graph::new();
-+    let cond = g.param(0, IrType::U32);
-+    let a = g.param(1, IrType::U32);
-+    let b = g.param(2, IrType::U32);
-+    g.sel(cond, a, b, IrType::U32);
-+    let select_inst = g.insts.last().unwrap().clone();
-+    let defs = definitions(&g.insts);
-+    assert!(fold_select_identical_arms(&select_inst, &defs).is_none());
 +}
 +
-+/// `a | a` and `a & a` are `a` (lattice idempotence). Checked at the fold and
-+/// end-to-end for both ops across carriers, plus the different-operand and
-+/// non-Or/And refusals.
 +#[test]
-+fn review_idempotent_or_and_collapse_duplicated_operands() {
-+    for op in [IrBinOp::Or, IrBinOp::And] {
-+        for ty in [IrType::I32, IrType::U32, IrType::I64, IrType::U64] {
-+            let mut g = Graph::new();
-+            let a = g.param(0, ty);
-+            let result = g.bin(op, a, a, ty);
-+            let result_inst = g.insts.last().unwrap().clone();
-+            let defs = definitions(&g.insts);
-+            assert!(
-+                matches!(
-+                    fold_idempotent_or_and(&result_inst, &defs),
-+                    Some(Instruction::Copy { src, .. }) if same_value(src, a, &defs)
-+                ),
-+                "{op:?} {ty:?}: a op a must fold to Copy(a)"
-+            );
-+            let mut f = g.function(result);
-+            let original = f.clone();
-+            assert!(recognize_function(&mut f, false, 64, 8, false, true, true) >= 1);
-+            for av in [0, 1, 0xFF, 0x1234, u64::MAX] {
-+                assert_eq!(evaluate(&f, &[av]), evaluate(&original, &[av]));
-+            }
-+        }
++fn consecutive_eq_or_deduplicates_repeated_constants() {
++    // `(x==2)|(x==1)|(x==2)` — the repeated constant is deduplicated, then
++    // [1,2] merges into a range. The result must equal the original.
++    let (code, result) = eq_or_fixture(IrType::U32, IrType::U32, &[2, 1, 2]);
++    let (prelude, folded) = fold_consecutive(&code, 20)
++        .unwrap_or_else(|| panic!("duplicate constants must dedup and fold"));
++    let folded_code = folded_stream(&code, &prelude, &folded);
++    for &x in &inputs(32) {
++        assert_eq!(
++            evaluate(&code, &[x], result),
++            evaluate(&folded_code, &[x], result),
++            "x={x:#x}"
++        );
 +    }
-+    // Different operands and a non-idempotent op both decline.
-+    let mut g = Graph::new();
-+    let a = g.param(0, IrType::U32);
-+    let b = g.param(1, IrType::U32);
-+    g.bin(IrBinOp::Or, a, b, IrType::U32);
-+    let result_inst = g.insts.last().unwrap().clone();
-+    let defs = definitions(&g.insts);
-+    assert!(fold_idempotent_or_and(&result_inst, &defs).is_none());
-+
-+    let mut g = Graph::new();
-+    let a = g.param(0, IrType::U32);
-+    g.bin(IrBinOp::Xor, a, a, IrType::U32);
-+    let result_inst = g.insts.last().unwrap().clone();
-+    let defs = definitions(&g.insts);
-+    assert!(fold_idempotent_or_and(&result_inst, &defs).is_none());
 +}
++
++#[test]
++fn consecutive_eq_or_handles_u8_narrow_width() {
++    // U8 range [250, 255] — the wrap boundary of the narrowest unsigned type.
++    let (code, result) = eq_or_fixture(IrType::U8, IrType::U8, &[250, 251, 252, 253, 254, 255]);
++    let (prelude, folded) =
++        fold_consecutive(&code, 20).unwrap_or_else(|| panic!("U8 max-range must fold"));
++    let folded_code = folded_stream(&code, &prelude, &folded);
++    for x in 0..=255u64 {
++        assert_eq!(
++            evaluate(&code, &[x], result),
++            evaluate(&folded_code, &[x], result),
++            "U8 x={x}"
++        );
++    }
++}
++
++#[test]
++fn consecutive_eq_or_handles_u16_wrap_boundary() {
++    // U16 range [65530, 65535] — wraps at the 16-bit boundary.
++    let (code, result) = eq_or_fixture(
++        IrType::U16,
++        IrType::U16,
++        &[65530, 65531, 65532, 65533, 65534, 65535],
++    );
++    let (prelude, folded) =
++        fold_consecutive(&code, 20).unwrap_or_else(|| panic!("U16 max-range must fold"));
++    let folded_code = folded_stream(&code, &prelude, &folded);
++    for x in [0u64, 1, 65529, 65530, 65531, 65535, 65536] {
++        assert_eq!(
++            evaluate(&code, &[x], result),
++            evaluate(&folded_code, &[x], result),
++            "U16 x={x}"
++        );
++    }
++}
++
++#[test]
++fn consecutive_eq_or_accepts_u64_high_bit_constants() {
++    // U64 constants with the high bit set: 0x8000000000000000 and
++    // 0x8000000000000001 are consecutive in the unsigned ring.
++    let (code, result) = eq_or_fixture(
++        IrType::U64,
++        IrType::U64,
++        &[0x8000_0000_0000_0000, 0x8000_0000_0000_0001],
++    );
++    let (prelude, folded) = fold_consecutive(&code, 20)
++        .unwrap_or_else(|| panic!("U64 high-bit consecutive pair must fold"));
++    let folded_code = folded_stream(&code, &prelude, &folded);
++    for &x in &[
++        0u64,
++        1,
++        0x7FFF_FFFF_FFFF_FFFF,
++        0x8000_0000_0000_0000,
++        0x8000_0000_0000_0001,
++        0x8000_0000_0000_0002,
++        u64::MAX,
++    ] {
++        assert_eq!(
++            evaluate(&code, &[x], result),
++            evaluate(&folded_code, &[x], result),
++            "U64 x={x:#x}"
++        );
++    }
++}
++
++/// Test helper: call `fold_eq_or_mask` on the last instruction of `code`.
++fn fold_mask(code: &[Instruction], fresh: u32) -> Option<(Vec<Instruction>, Instruction)> {
++    let max_dest = code
++        .iter()
++        .filter_map(Instruction::dest)
++        .map(|value| value.0)
++        .max()
++        .unwrap_or(0);
++    let table_len = max_dest.max(fresh.saturating_add(1)) as usize + 1;
++    let mut defs = vec![None; table_len];
++    let mut counted = vec![0u32; table_len];
++    for inst in code {
++        if let Some(dest) = inst.dest() {
++            defs[dest.0 as usize] = Some(inst.clone());
++        }
++        crate::backend::liveness::for_each_operand_in_instruction(inst, |op| {
++            if let Operand::Value(value) = op {
++                counted[value.0 as usize] += 1;
++            }
++        });
++    }
++    super::predicate::fold_eq_or_mask(
++        code.last().unwrap(),
++        &defs,
++        &counted,
++        Value(fresh),
++        Value(fresh + 1),
++    )
++}
++
++#[test]
++fn eq_or_mask_folds_complete_subset_lattice() {
++    // `(x == 0) | (x == 4) | (x == 8) | (x == 12)` — the constants are all
++    // subsets of mask 12 (bits 2 and 3). The fold emits `(x & ~12) == 0`.
++    let (code, result) = eq_or_fixture(IrType::U32, IrType::U32, &[0, 4, 8, 12]);
++    let (prelude, folded) = fold_mask(&code, 20)
++        .unwrap_or_else(|| panic!("complete subset lattice must fold to a mask test"));
++    assert_eq!(prelude.len(), 2, "and + comparison only");
++    assert!(matches!(
++        &prelude[0],
++        Instruction::BinOp {
++            op: IrBinOp::And,
++            ..
++        }
++    ));
++    assert!(matches!(
++        &folded,
++        Instruction::Cmp {
++            op: IrCmpOp::Eq,
++            ..
++        }
++    ));
++    let folded_code = folded_stream(&code, &prelude, &folded);
++    for &x in &inputs(32) {
++        assert_eq!(
++            evaluate(&code, &[x], result),
++            evaluate(&folded_code, &[x], result),
++            "x={x:#x}"
++        );
++    }
++}
++
++#[test]
++fn eq_or_mask_folds_two_element_lattice() {
++    // `(x == 0) | (x == 1)` — mask 1, all subsets {0, 1}.
++    let (code, result) = eq_or_fixture(IrType::U32, IrType::U32, &[0, 1]);
++    let (prelude, folded) =
++        fold_mask(&code, 20).unwrap_or_else(|| panic!("two-element lattice must fold"));
++    let folded_code = folded_stream(&code, &prelude, &folded);
++    for &x in &inputs(32) {
++        assert_eq!(
++            evaluate(&code, &[x], result),
++            evaluate(&folded_code, &[x], result),
++            "x={x:#x}"
++        );
++    }
++}
++
++#[test]
++fn eq_or_mask_folds_three_bit_lattice() {
++    // `(x==0)|(x==1)|(x==2)|(x==4)|(x==3)|(x==5)|(x==6)|(x==7)` — all 8
++    // subsets of mask 7 (bits 0, 1, 2).
++    let consts = [0, 1, 2, 3, 4, 5, 6, 7];
++    let (code, result) = eq_or_fixture(IrType::U32, IrType::U32, &consts);
++    let (prelude, folded) =
++        fold_mask(&code, 20).unwrap_or_else(|| panic!("three-bit lattice must fold"));
++    let folded_code = folded_stream(&code, &prelude, &folded);
++    for &x in &inputs(32) {
++        assert_eq!(
++            evaluate(&code, &[x], result),
++            evaluate(&folded_code, &[x], result),
++            "x={x:#x}"
++        );
++    }
++}
++
++#[test]
++fn eq_or_mask_declines_incomplete_lattice() {
++    // `(x == 0) | (x == 4)` — only 2 of the 4 subsets of mask 4. The fold
++    // must decline because the lattice is incomplete.
++    let (code, _) = eq_or_fixture(IrType::U32, IrType::U32, &[0, 4]);
++    let result = fold_mask(&code, 20);
++    assert!(result.is_none(), "incomplete lattice must decline");
++}
++
++#[test]
++fn eq_or_mask_declines_non_subset_constants() {
++    // `(x == 1) | (x == 2)` — constant 1 and 2 are not subsets of a common
++    // mask that also produces a complete lattice. The fold must decline.
++    let (code, _) = eq_or_fixture(IrType::U32, IrType::U32, &[1, 2]);
++    let result = fold_mask(&code, 20);
++    assert!(result.is_none(), "non-subset constants must decline");
++}
++
++#[test]
++fn eq_or_mask_handles_u8_width() {
++    // U8: `(x==0)|(x==1)` — mask 1, all subsets.
++    let (code, result) = eq_or_fixture(IrType::U8, IrType::U8, &[0, 1]);
++    let (prelude, folded) =
++        fold_mask(&code, 20).unwrap_or_else(|| panic!("U8 two-element lattice must fold"));
++    let folded_code = folded_stream(&code, &prelude, &folded);
++    for x in 0..=255u64 {
++        assert_eq!(
++            evaluate(&code, &[x], result),
++            evaluate(&folded_code, &[x], result),
++            "U8 x={x}"
++        );
++    }
++}
++
++#[test]
++fn eq_or_mask_handles_u64_high_bits() {
++    // U64: `(x==0)|(x==0x8000_0000_0000_0000)` — mask with the high bit.
++    let (code, result) = eq_or_fixture(IrType::U64, IrType::U64, &[0, 0x8000_0000_0000_0000]);
++    let (prelude, folded) =
++        fold_mask(&code, 20).unwrap_or_else(|| panic!("U64 high-bit lattice must fold"));
++    let folded_code = folded_stream(&code, &prelude, &folded);
++    for &x in &[
++        0u64,
++        1,
++        0x7FFF_FFFF_FFFF_FFFF,
++        0x8000_0000_0000_0000,
++        0x8000_0000_0000_0001,
++        u64::MAX,
++    ] {
++        assert_eq!(
++            evaluate(&code, &[x], result),
++            evaluate(&folded_code, &[x], result),
++            "U64 x={x:#x}"
++        );
++    }
++}
++
++#[test]
++fn eq_or_mask_casts_when_carrier_differs_in_signedness() {
++    // U32 operands, I32 carrier: the mask test is at U32, the result is
++    // re-tagged at I32 with a value-preserving cast.
++    let (code, result) = eq_or_fixture(IrType::U32, IrType::I32, &[0, 4, 8, 12]);
++    let (prelude, folded) = fold_mask(&code, 20)
++        .unwrap_or_else(|| panic!("mask fold with signedness mismatch must fire"));
++    assert!(matches!(&folded, Instruction::Cast { dest, .. } if dest == &result));
++    let folded_code = folded_stream(&code, &prelude, &folded);
++    for &x in &inputs(32) {
++        assert_eq!(
++            evaluate(&code, &[x], result),
++            evaluate(&folded_code, &[x], result),
++            "x={x:#x}"
++        );
++    }
++}
++
++#[test]
++fn eq_and_ne_mask_folds_complete_subset_lattice() {
++    // `(x != 0) & (x != 4) & (x != 8) & (x != 12)` — De Morgan dual of the
++    // Eq/Or mask fold. The constants are all subsets of mask 12; the fold
++    // emits `(x & ~12) != 0`.
++    let (code, result) = ne_and_fixture(IrType::U32, IrType::U32, &[0, 4, 8, 12]);
++    let (prelude, folded) =
++        fold_mask(&code, 20).unwrap_or_else(|| panic!("And/Ne complete subset lattice must fold"));
++    assert_eq!(prelude.len(), 2, "and + comparison only");
++    assert!(matches!(
++        &prelude[0],
++        Instruction::BinOp {
++            op: IrBinOp::And,
++            ..
++        }
++    ));
++    assert!(matches!(
++        &folded,
++        Instruction::Cmp {
++            op: IrCmpOp::Ne,
++            ..
++        }
++    ));
++    // Build the folded stream: keep params + Ne comparisons, add prelude + result.
++    let mut folded_code: Vec<Instruction> = code
++        .iter()
++        .filter(|i| matches!(i, Instruction::ParamRef { .. } | Instruction::Cmp { .. }))
++        .cloned()
++        .collect();
++    folded_code.extend(prelude.iter().cloned());
++    folded_code.push(folded);
++    for &x in &inputs(32) {
++        assert_eq!(
++            evaluate(&code, &[x], result),
++            evaluate(&folded_code, &[x], result),
++            "x={x:#x}"
++        );
++    }
++}
++
++#[test]
++fn eq_and_ne_mask_declines_incomplete_lattice() {
++    // `(x != 0) & (x != 4)` — only 2 of the 4 subsets of mask 4. Must decline.
++    let (code, _) = ne_and_fixture(IrType::U32, IrType::U32, &[0, 4]);
++    let result = fold_mask(&code, 20);
++    assert!(result.is_none(), "incomplete And/Ne lattice must decline");
++}
++
++#[test]
++fn eq_and_ne_mask_handles_u8_width() {
++    // U8: `(x != 0) & (x != 1)` — mask 1, all subsets.
++    let (code, result) = ne_and_fixture(IrType::U8, IrType::U8, &[0, 1]);
++    let (prelude, folded) =
++        fold_mask(&code, 20).unwrap_or_else(|| panic!("U8 And/Ne two-element lattice must fold"));
++    let mut folded_code: Vec<Instruction> = code
++        .iter()
++        .filter(|i| matches!(i, Instruction::ParamRef { .. } | Instruction::Cmp { .. }))
++        .cloned()
++        .collect();
++    folded_code.extend(prelude.iter().cloned());
++    folded_code.push(folded);
++    for x in 0..=255u64 {
++        assert_eq!(
++            evaluate(&code, &[x], result),
++            evaluate(&folded_code, &[x], result),
++            "U8 x={x}"
++        );
++    }
++}
++
++#[test]
++fn eq_and_ne_mask_casts_when_carrier_differs_in_signedness() {
++    // U32 operands, I32 carrier: the mask test is at U32, the result is
++    // re-tagged at I32 with a value-preserving cast.
++    let (code, result) = ne_and_fixture(IrType::U32, IrType::I32, &[0, 4, 8, 12]);
++    let (prelude, folded) = fold_mask(&code, 20)
++        .unwrap_or_else(|| panic!("And/Ne mask fold with signedness mismatch must fire"));
++    assert!(matches!(&folded, Instruction::Cast { dest, .. } if dest == &result));
++    let mut folded_code: Vec<Instruction> = code
++        .iter()
++        .filter(|i| matches!(i, Instruction::ParamRef { .. } | Instruction::Cmp { .. }))
++        .cloned()
++        .collect();
++    folded_code.extend(prelude.iter().cloned());
++    folded_code.push(folded);
++    for &x in &inputs(32) {
++        assert_eq!(
++            evaluate(&code, &[x], result),
++            evaluate(&folded_code, &[x], result),
++            "x={x:#x}"
++        );
++    }
++}
++
+ #[test]
+ fn consecutive_eq_or_is_exhaustive_at_u8_and_u16_wrap_boundaries() {
+     for (ty, maximum) in [(IrType::U8, u8::MAX as u64), (IrType::U16, u16::MAX as u64)] {
+diff --git a/tests/corpus/test_toolchain_cache.py b/tests/corpus/test_toolchain_cache.py
+index 60af4970c..589eeb586 100644
+--- a/tests/corpus/test_toolchain_cache.py
++++ b/tests/corpus/test_toolchain_cache.py
+@@ -49,8 +49,8 @@ class ToolchainCache(unittest.TestCase):
+ 
+     def entry(self):
+         sha = 'a' * 64
+-        return {'version': '1.99.1', 'sha256': sha,
+-                'url': f'https://github.com/ms178/lccc/releases/download/harness-cache-4/rust-1.99.1-{sha}.tar.xz'}
++        return {'version': '1.100.1', 'sha256': sha,
++                'url': f'https://github.com/ms178/lccc/releases/download/harness-cache-4/rust-1.100.1-{sha}.tar.xz'}
+ 
+     def test_version_digest_and_origin_are_independent_requirements(self):
+         cache.validate(self.entry(), 'rust')
+@@ -102,9 +102,9 @@ class ToolchainCache(unittest.TestCase):
+             entry = self.entry()
+             entry['sha256'] = hashlib.sha256(archive.read_bytes()).hexdigest()
+             entry['url'] = (f'https://github.com/ms178/lccc/releases/download/harness-cache-4/'
+-                            f'rust-1.99.1-{entry["sha256"]}.tar.xz')
++                            f'rust-1.100.1-{entry["sha256"]}.tar.xz')
+             archive.rename(downloads / entry['url'].rsplit('/', 1)[1])
+-            target = root / 'rust-1.99.1'
++            target = root / 'rust-1.100.1'
+             def verify_staged(staging, name):
+                 self.assertFalse(target.exists())
+                 self.assertEqual(stat.S_IMODE(staging.stat().st_mode), 0o700)
+@@ -159,7 +159,7 @@ class OfflineCombinedInstaller(unittest.TestCase):
+                     identities = {'gcc-16.2.0/bin/gcc-16': 'gcc-16 (GCC) 16.2.0',
+                                   'clang-23.1.7/bin/clang-23': 'clang version 23.1.7 (fixture)',
+                                   'bin/mold': 'mold 3.0.0',
+-                                  'rust-1.99.1/bin/rustc': 'rustc 1.99.1 (fixture)',
++                                  'rust-1.100.1/bin/rustc': 'rustc 1.100.1 (fixture)',
+                                   # The pinned gdb oracle is part of the
+                                   # offline contract now; derive its version
+                                   # from the installer so this fixture cannot
