@@ -56,22 +56,44 @@
 # compiler-rt, which the clang package pulls in.
 #
 # Training needs one model.  In order of precedence the workload uses
-#   OLLAMA_PGO_MODEL=<local .gguf>   (imported with `ollama create`)
+#   OLLAMA_PGO_MODEL=<local .gguf>   (imported via a generated Modelfile)
 #   OLLAMA_PGO_MODEL=<installed tag> (resolved in the build user's store)
 #   the first model already in the store
 #   the tiny deterministic model from make_pgo_model.py
 # Only the last case is reproducible and downloads nothing.  The tiny model
 # exercises the full inference path but is far too small to represent real
-# branch behaviour; set OLLAMA_PGO_MODEL to a real GGUF for a production
+# branch behaviour; set OLLAMA_PGO_MODEL to a real model for a production
 # profile.  A build that produces no usable profile fails unless
 # OLLAMA_ALLOW_NO_PGO=1 is set, so pkgdesc never claims a PGO build that did
 # not happen.
 #
-# An installed tag is resolved against a real store -- $OLLAMA_MODELS, else
-# $HOME/.ollama/models, else /var/lib/ollama (the store the systemd unit
-# pins) -- because a model the build user already pulled lives there and
-# nowhere else.  Importing a .gguf uses a scratch store under
-# $srcdir/pgo_data/models so that a build never writes to the real one.
+# The store is discovered before the server starts, whether or not
+# OLLAMA_PGO_MODEL is set: $OLLAMA_MODELS, else $HOME/.ollama/models, else
+# /var/lib/ollama (the store the systemd unit pins).  Only an explicitly
+# healthy store counts -- the directory is probed for a readable manifests/
+# subdirectory, because /var/lib/ollama is 0700 ollama:ollama and merely
+# existing there is not enough.  If OLLAMA_PGO_MODEL names a tag and no
+# readable store exists the build stops, instead of quietly training on the
+# tiny model.
+#
+# Only two cases use a scratch store under $srcdir/pgo_data/models: importing
+# a .gguf and the tiny trainer model, so a build never writes to or garbage
+# collects the user's real store.  `ollama create -f` takes a *Modelfile*, not
+# a .gguf, so the import writes a one-line "FROM <abs path>" Modelfile first.
+#
+# Go PGO needs /debug/pprof, which ollama's source does not actually provide:
+# server/routes.go assumes net/http/pprof is linked in "for free", but nothing
+# imports it, so the endpoint 404s.  The instrumented build injects the blank
+# import through a Go overlay file, so the source tree stays clean and the
+# shipped binary never exposes pprof.
+#
+# The HIP backend is compiled by ROCm's bundled Clang, which is older than the
+# system compiler and therefore does not accept every -mllvm option a tuned
+# makepkg.conf may carry.  An unknown -mllvm argument is fatal before any code
+# is compiled, which surfaces as "C compiler is not able to compile a simple
+# test program".  -mllvm options are stripped for that phase (they are also
+# meaningless for GPU code) and the remainder is probed with -fsyntax-only so
+# a flag problem is reported as a flag problem.
 #
 # Performance knobs:
 #   OLLAMA_AMDGPU_TARGETS=gfx...   narrow the HIP target list
@@ -276,6 +298,7 @@ fi
 _ollama_go_build() {
   local _out="$1"
   local _pgo="${2:-}"
+  local _pprof="${3:-0}"
   mkdir -p "$(dirname "$_out")"
 
   # Pass the profile explicitly with -pgo= rather than relying on Go's implicit
@@ -287,6 +310,19 @@ _ollama_go_build() {
     _pgoval="$_pgo"
   fi
 
+  # net/http/pprof is not imported anywhere in the ollama tree: server/routes.go
+  # claims DefaultServeMux "gets net/http/pprof for free", but nothing links it
+  # in, so /debug/pprof returns 404 and a CPU profile can never be captured.
+  # A blank import is dropped in for the instrumented build and removed again
+  # immediately, so only the training driver ever carries pprof and the
+  # shipped binary does not expose it.
+  local _pprof_file="zz_pgo_pprof.go"
+  if [[ $_pprof == 1 ]]; then
+    printf 'package main\n\nimport _ "net/http/pprof"\n' \
+      > "$srcdir/ollama/$_pprof_file"
+  fi
+
+  local _rc=0
   ( cd "$srcdir/ollama" && \
     CGO_ENABLED=1 \
     GOPATH="$srcdir" \
@@ -294,7 +330,10 @@ _ollama_go_build() {
     go build "-pgo=$_pgoval" -ldflags="-s -w -linkmode=external \
       -X=github.com/ollama/ollama/version.Version=${pkgver} \
       -X=github.com/ollama/ollama/server.mode=release" \
-      -o "$_out" . )
+      -o "$_out" . ) || _rc=$?
+
+  rm -f "$srcdir/ollama/$_pprof_file"
+  return $_rc
 }
 
 # Run the training workload against the instrumented server.  The Go server
@@ -310,38 +349,55 @@ _pgo_workload() {
   _port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("",0)); print(s.getsockname()[1]); s.close()')
   _host="127.0.0.1:${_port}"
 
-  # Where the training model lives.  A model that the build user already
-  # pulled (OLLAMA_PGO_MODEL=name) can only be resolved by the real store, so
-  # that case points OLLAMA_MODELS at the configured store instead of at a
-  # scratch directory.  Importing a .gguf uses a scratch store under $_pgo so
-  # that the real store is never written to or garbage collected during a
-  # build.  bwrap is not used: the build already runs as the package builder
-  # and OLLAMA_MODELS is the only path the server mutates.
-  local _store=""
-  local _import=""
+  # ------------------------------------------------------------------
+  # Where the training model lives
+  # ------------------------------------------------------------------
+  # A model the user already pulled only exists in their real store, so the
+  # store is discovered BEFORE the server starts and never defaults to a
+  # scratch directory when a model is being looked up.  Defaulting to scratch
+  # was the bug that made a perfectly good installed model invisible.
+  #
+  # Only two cases use the scratch store under $_pgo: importing a .gguf (so a
+  # build never writes to or garbage collects the real store) and the tiny
+  # trainer model.
+  local _store="" _import="" _model=""
+
+  # A readable store is one with a manifests/ directory.  /var/lib/ollama is
+  # 0700 ollama:ollama, so it must be probed for readability rather than
+  # merely for existence, otherwise the server starts and finds nothing.
+  _pgo_find_store() {
+    local _c
+    for _c in "${OLLAMA_MODELS:-}" "$HOME/.ollama/models" /var/lib/ollama; do
+      [[ -n $_c ]] || continue
+      if [[ -d $_c/manifests && -r $_c/manifests && -x $_c/manifests ]]; then
+        printf '%s\n' "$_c"
+        return 0
+      fi
+    done
+    return 1
+  }
+
   if [[ -n ${OLLAMA_PGO_MODEL:-} && -f ${OLLAMA_PGO_MODEL} && ${OLLAMA_PGO_MODEL##*.} == gguf ]]; then
     _store="${_pgo}/models"
     _import="$OLLAMA_PGO_MODEL"
   elif [[ -n ${OLLAMA_PGO_MODEL:-} ]]; then
-    # A bare tag: resolve it against a store that actually holds models, in
-    # the same order the service would use.  The systemd unit pins
-    # OLLAMA_MODELS=/var/lib/ollama, so a model pulled through the service
-    # lives there and not in the build user's home; makepkg does not inherit
-    # the unit's environment, hence the explicit search.
-    if [[ -n ${OLLAMA_MODELS:-} ]]; then
-      _store="$OLLAMA_MODELS"
-    elif [[ -d $HOME/.ollama/models ]]; then
-      _store="$HOME/.ollama/models"
-    elif [[ -d /var/lib/ollama/manifests ]]; then
-      _store=/var/lib/ollama
-    else
-      warning "OLLAMA_PGO_MODEL is set but no model store was found"
-      warning "looked in \$OLLAMA_MODELS, \$HOME/.ollama/models and /var/lib/ollama"
-      warning "set OLLAMA_MODELS to the store that holds the model"
-      _store="${_pgo}/models"
+    # An explicit tag: it has to be found.  Falling back to the toy model here
+    # would silently throw away the model the user asked for.
+    if ! _store=$(_pgo_find_store); then
+      error "OLLAMA_PGO_MODEL=$OLLAMA_PGO_MODEL but no readable model store exists"
+      error "looked in \$OLLAMA_MODELS, \$HOME/.ollama/models and /var/lib/ollama"
+      error "/var/lib/ollama is 0700 ollama:ollama; set OLLAMA_MODELS to a store"
+      error "this user can read, or pass OLLAMA_PGO_MODEL=/path/to/model.gguf"
+      return 1
     fi
   else
-    _store="${_pgo}/models"
+    # Nothing configured: use the user's real store if there is one, so an
+    # already installed model is used instead of the toy trainer.
+    if _store=$(_pgo_find_store); then
+      msg2 "No OLLAMA_PGO_MODEL set; using the store at $_store"
+    else
+      _store="${_pgo}/models"
+    fi
   fi
   msg2 "PGO model store: $_store"
 
@@ -367,45 +423,60 @@ _pgo_workload() {
     return 1
   fi
 
-  # Collect a Go CPU profile while the workload runs.
+  # Collect a Go CPU profile while the workload runs.  The endpoint only
+  # exists because the instrumented build carries the net/http/pprof import;
+  # record the HTTP status so a 404 (import missing) is not mistaken for an
+  # empty but valid profile.
   local _pprof_pid=""
-  ( curl -sf -o "$_pgo/go.pprof" \
-      "http://${_host}/debug/pprof/profile?seconds=60" || true ) &
+  ( curl -sS -o "$_pgo/go.pprof" -w '%{http_code}' \
+      "http://${_host}/debug/pprof/profile?seconds=60" \
+      > "$_pgo/go.pprof.status" 2>&1 || true ) &
   _pprof_pid=$!
 
   # A model is required to train the profile: llama-server cannot run without
-  # one.  Accept a model name that is already in the build user's store, or a
-  # local .gguf file that is imported first.  Importing a file needs the CLI,
-  # not the HTTP API: /api/create takes a model reference in "from" and the
-  # CLI is what hashes and uploads the blob.
+  # one.
   #
-  # The store was already chosen above; a bare tag resolves against the real
-  # store, a .gguf import goes into the scratch store.
+  # Importing a .gguf needs a Modelfile: "ollama create -f" parses its argument
+  # as a Modelfile (cmd.getModelfileName -> parser.ParseFile), so passing a
+  # .gguf path there fails to parse and the model is never created.  A
+  # one-line Modelfile with an absolute FROM is what the CLI expects.
   local _model="${OLLAMA_PGO_MODEL:-}"
 
   if [[ -n $_import ]]; then
     msg2 "Importing PGO model from $_import"
-    if OLLAMA_HOST="$_host" OLLAMA_MODELS="$_store" \
-         "$_server" create pgo-train -f "$_import" > /dev/null 2>&1; then
-      _model=pgo-train
-    else
-      warning "could not import $_import"
-      _model=""
-    fi
-  elif [[ -n $_model ]]; then
-    # A bare name.  Check that it is actually installed before handing it to
-    # the workload, so a typo fails here with a clear message instead of as a
-    # generic "model not found" from the first generate call.
+    local _mf="$_pgo/Modelfile"
+    mkdir -p "$_store"
+    printf 'FROM %s\n' "$_import" > "$_mf"
+    local _create_log="$_pgo/create.log"
     if ! OLLAMA_HOST="$_host" OLLAMA_MODELS="$_store" \
-         "$_server" show "$_model" > /dev/null 2>&1; then
-      warning "model '$_model' is not available in $_store"
-      warning "either pull it as the build user, or point OLLAMA_MODELS at a"
-      warning "store this user can read.  /var/lib/ollama is 0700 ollama:ollama,"
-      warning "so a model the service pulled is not readable from a normal user's"
-      warning "makepkg run; rebuilding in a clean chroot as root does not help"
-      warning "either, because the chroot has no access to the host store."
-      _model=""
+         "$_server" create pgo-train -f "$_mf" > "$_create_log" 2>&1; then
+      error "could not import $_import"
+      sed -e 's/^/    /' "$_create_log" | tail -n 20 >&2
+      error "refusing to fall back to the tiny trainer after an explicit"
+      error "OLLAMA_PGO_MODEL request"
+      return 1
     fi
+    _model=pgo-train
+    msg2 "Imported training model: $_model"
+  elif [[ -n $_model ]]; then
+    # An explicitly requested model.  If it cannot be used, stop: falling back
+    # to the tiny trainer here would silently ignore the model the user asked
+    # for and ship a profile trained on a toy.
+    local _show_log="$_pgo/show.log"
+    if ! OLLAMA_HOST="$_host" OLLAMA_MODELS="$_store" \
+         "$_server" show "$_model" > "$_show_log" 2>&1; then
+      error "OLLAMA_PGO_MODEL='$_model' is not usable in $_store"
+      sed -e 's/^/    /' "$_show_log" | tail -n 10 >&2
+      error "the profile would otherwise be trained on the tiny trainer model"
+      error "fix one of:"
+      error "  * pull the model as the build user"
+      error "  * OLLAMA_MODELS=/path/to/a/store/this/user/can/read"
+      error "  * OLLAMA_PGO_MODEL=/path/to/model.gguf"
+      error "/var/lib/ollama is 0700 ollama:ollama, so a store the service"
+      error "populated is not readable from a normal makepkg run"
+      return 1
+    fi
+    msg2 "Training model resolved: $_model"
   fi
   if [[ -z $_model ]]; then
     _model=$(curl -sf "http://${_host}/api/tags" | jq -r '.models[0].name // empty')
@@ -420,12 +491,17 @@ _pgo_workload() {
     # The tiny model is always imported, so it needs the scratch store even
     # when $_store points at the build user's real one.
     _store="${_pgo}/models"
+    mkdir -p "$_store"
+    local _mf="$_pgo/Modelfile.tiny"
+    printf 'FROM %s\n' "$_tiny" > "$_mf"
+    local _create_log="$_pgo/create-tiny.log"
     if python3 "$srcdir/make_pgo_model.py" "$_tiny" && \
        OLLAMA_HOST="$_host" OLLAMA_MODELS="$_store" \
-         "$_server" create pgo-trainer -f "$_tiny" > /dev/null 2>&1; then
+         "$_server" create pgo-trainer -f "$_mf" > "$_create_log" 2>&1; then
       _model=pgo-trainer
     else
       warning "could not generate or import the tiny PGO trainer model"
+      sed -e 's/^/    /' "$_create_log" 2>/dev/null | tail -n 20 >&2
     fi
   fi
 
@@ -553,8 +629,8 @@ build() {
   # ------------------------------------------------------------------
   # Phase 1b: workload driver
   # ------------------------------------------------------------------
-  msg2 "Phase 1b: Instrumented Go server"
-  _ollama_go_build "$_build/go/ollama"
+  msg2 "Phase 1b: Instrumented Go server (pprof enabled for training)"
+  _ollama_go_build "$_build/go/ollama" "" 1
 
   # Stage the instrumented payload so that the Go server spawns the
   # instrumented llama-server instead of an installed one.  On Linux Ollama
@@ -598,11 +674,19 @@ build() {
   # Named explicitly instead of being dropped in as default.pgo, so that the
   # final build either uses this exact file or fails loudly.
   local _go_pgo=""
+  local _pprof_status
+  _pprof_status=$(tr -d '[:space:]' < "$_pgo/go.pprof.status" 2>/dev/null || true)
   if [[ -s "${_pgo}/go.pprof" ]] && \
+     [[ $_pprof_status == 200 ]] && \
      go tool pprof -raw "${_pgo}/go.pprof" >/dev/null 2>&1; then
     _go_pgo="${_pgo}/go.pprof"
     msg2 "Go PGO profile accepted ($(du -h "$_go_pgo" | cut -f1))"
   else
+    if [[ $_pprof_status != 200 ]]; then
+      warning "pprof endpoint returned '${_pprof_status:-no response}', expected 200"
+      warning "the instrumented server must be built with the net/http/pprof"
+      warning "blank import, otherwise /debug/pprof does not exist at all"
+    fi
     warning "No usable Go profile; building without Go PGO"
   fi
 
@@ -645,9 +729,41 @@ build() {
     error "no ROCm compiler found in $_rocm_llvm; install the rocm-llvm package"
     return 1
   fi
-  export CFLAGS="$_cflags"
-  export CXXFLAGS="$_cxxflags"
-  export LDFLAGS="$_ldflags"
+
+  # ROCm bundles its own Clang, which is older than the system one and does
+  # not know every -mllvm option a tuned makepkg.conf may carry.  Passing such
+  # an option through is fatal: clang rejects unknown -mllvm arguments before
+  # it even compiles the CMake compiler test, which is exactly how the
+  # "C compiler is not able to compile a simple test program" failure with
+  # "-mllvm -polly" happens.  -mllvm options are also meaningless for the HIP
+  # path, whose code is compiled for the GPU, so they are stripped here.
+  local _rocm_cflags _rocm_cxxflags _rocm_ldflags
+  _rocm_cflags=$(printf '%s\n' "$_cflags" | sed -E 's/-mllvm[[:space:]]+[^[:space:]]+//g')
+  _rocm_cxxflags=$(printf '%s\n' "$_cxxflags" | sed -E 's/-mllvm[[:space:]]+[^[:space:]]+//g')
+  _rocm_ldflags=$(printf '%s\n' "$_ldflags" | sed -E 's/-mllvm[[:space:]]+[^[:space:]]+//g')
+
+  # Prove the ROCm compiler accepts the remaining flags before CMake does, so
+  # a flag problem is reported as a flag problem instead of as a broken
+  # compiler.  -x hip needs the device libs, so a plain C file is enough here.
+  local _probe="$_build/rocm-flag-probe.c"
+  printf 'int main(void){return 0;}\n' > "$_probe"
+  if ! "$_rocm_llvm/clang" --version > /dev/null 2>&1; then
+    error "$_rocm_llvm/clang cannot run; check the rocm-llvm package"
+    return 1
+  fi
+  # shellcheck disable=SC2086
+  if ! "$_rocm_llvm/clang" $_rocm_cflags -fsyntax-only "$_probe" > /dev/null 2>&1; then
+    error "the ROCm compiler rejects the configured CFLAGS:"
+    # shellcheck disable=SC2086
+    "$_rocm_llvm/clang" $_rocm_cflags -fsyntax-only "$_probe" 2>&1 | head -n 10 >&2
+    error "set CFLAGS in makepkg.conf to something ROCm's Clang understands"
+    return 1
+  fi
+  msg2 "ROCm compiler accepts the filtered flags"
+
+  export CFLAGS="$_rocm_cflags"
+  export CXXFLAGS="$_rocm_cxxflags"
+  export LDFLAGS="$_rocm_ldflags"
   export ROCM_PATH=/opt/rocm
   _ollama_cmake "$_build/rocm" rocm_v7_2_user_arch \
     -DOLLAMA_RUNNER_DIR="$_rocm_runner_dir" \
