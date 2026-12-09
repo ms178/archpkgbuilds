@@ -89,9 +89,9 @@ rather than being claimed as completed locally.
 - `kwin` remains at 6.7.5: the active `ms178-1.patch` fails extensively against
   the exact 6.8.1 source, so its metadata was not advanced.
 - `samba` remains at 4.24.5: `ms178-1.patch` fails against the inspected 4.25.0
-  source.  `ollama` remains at 0.23.2 because upstream 0.40.9 removed the
-  CPU/HIP/Vulkan CMake install components on which the frozen split-package
-  functions rely.
+  source.  That `ollama` state was later superseded after this pass: the recipe
+  was rewritten for 0.40.21 and now drives `llama/server` directly instead of
+  relying on the removed 0.23.x CMake install components.
 - The Proton and Wine CachyOS recipes remain on their pinned source tags: newer
   source tags require revalidating their large local patch and payload stacks,
   which is not a metadata-only update.

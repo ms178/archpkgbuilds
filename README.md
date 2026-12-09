@@ -11,3 +11,31 @@ lock, and changed-package Arch preflight tooling.  See
 [`maintenance/README.md`](maintenance/README.md) before updating a recipe.
 The maintenance scope is `packages/**`; the toolchain directories are excluded
 until explicitly scheduled.
+
+## Toolchain hash cache
+
+`toolchain-experimental/lccc-clang/` restores Clang/LLD from the verified
+`ms178/lccc` hash cache.  The payload lives in the immutable `harness-cache-9`
+tag and `lccc_cache.py` implements the restore: the expected SHA-256, size and
+version are pinned in `cache-spec.json`, the tag's own `MANIFEST.sha256` and
+`CACHE.json` are cross-checked, and a payload whose version does not match the
+pin is refused instead of being relabelled.  Extraction rejects absolute
+names, `..` components and links that leave the archive root, on interpreters
+that predate `tarfile`'s safety filter as well.
+
+The same tool works on a payload that is stored in split `.partNN` blobs
+inside the tag:
+
+```bash
+python3 toolchain-experimental/lccc-clang/lccc_cache.py \
+    --spec toolchain-experimental/lccc-clang/cache-spec.json \
+    materialize --payload clang --transport tag --repo /path/to/lccc \
+    --dest /tmp/lccc-cache
+```
+
+The upstream Clang slice ships the drivers, the headers and the ASan/UBSan
+runtimes, but neither `llvm-profdata` nor the compiler-rt profile runtime, so
+it cannot run an IR PGO pipeline on its own.  The package links the profile
+runtime from Arch's `compiler-rt` package into the slice and depends on
+`llvm` for `llvm-profdata`; it refuses to build when the clang major
+versions diverge.
