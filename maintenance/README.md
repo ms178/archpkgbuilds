@@ -11,6 +11,12 @@ Automated maintenance tooling only discovers `packages/**/PKGBUILD`.
 `toolchain-stable/` and `toolchain-experimental/` are deliberately outside this
 maintenance scope until their toolchain work is explicitly scheduled.
 
+`toolchain-experimental/lccc-clang/` is scheduled as of this change: its
+PKGBUILD is checked with `--path`, and the restore tool and its spec are
+covered by `tests/test_pkgbuild_tools.py`.  The directory remains outside the
+automatic discovery and lock scope, so its toolchain bumps are still reviewed
+by hand rather than by the repository-wide guard.
+
 ## Immutable optimization lock
 
 `optimization-lock.json` is a SHA-256 manifest for the local PGO/BOLT surface:
