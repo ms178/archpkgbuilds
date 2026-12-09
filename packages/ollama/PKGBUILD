@@ -37,19 +37,27 @@
 #
 # PGO: the CPU backend is built twice, once with -fprofile-generate and once
 # with -fprofile-use, and the profile is trained with the workload in
-# workload.txt.  The Go server is additionally profiled with net/http/pprof
-# and rebuilt with the resulting default.pgo (Go PGO).  The GPU backends are
-# built without the CPU profile: they are compiled by the ROCm toolchain,
-# whose instrumentation format does not match the profile.
+# workload.txt.  The Vulkan tree is built with the profile as well, because
+# its preset also compiles and installs the CPU backend; only its Vulkan
+# module has no instrumentation data.  The HIP backend is the one part that
+# stays unprofiled: it is compiled by the ROCm toolchain, whose
+# instrumentation format does not match the profile.
+#
+# The Go server is profiled with net/http/pprof and rebuilt with
+# go build -pgo=<profile> (Go PGO).  The profile is passed explicitly rather
+# than through Go's implicit default.pgo lookup, so a missing profile fails
+# visibly instead of silently producing an unprofiled binary.
 #
 # The CPU build therefore has to run under clang: only LLVM emits .profraw and
 # only llvm-profdata can merge it, which is why CFLAGS from a GCC makepkg.conf
 # would silently produce an unprofiled binary.  The recipe exports the clang
 # toolchain for the CPU phases and refuses to start without llvm-profdata.
+# On Arch that is the llvm package; the profile runtime itself comes from
+# compiler-rt, which the clang package pulls in.
 #
 # Training needs one model.  In order of precedence the workload uses
 #   OLLAMA_PGO_MODEL=<local .gguf>   (imported with `ollama create`)
-#   OLLAMA_PGO_MODEL=<installed tag> (used from the build user's store)
+#   OLLAMA_PGO_MODEL=<installed tag> (resolved in the build user's store)
 #   the first model already in the store
 #   the tiny deterministic model from make_pgo_model.py
 # Only the last case is reproducible and downloads nothing.  The tiny model
@@ -58,6 +66,24 @@
 # profile.  A build that produces no usable profile fails unless
 # OLLAMA_ALLOW_NO_PGO=1 is set, so pkgdesc never claims a PGO build that did
 # not happen.
+#
+# An installed tag is resolved against a real store -- $OLLAMA_MODELS, else
+# $HOME/.ollama/models, else /var/lib/ollama (the store the systemd unit
+# pins) -- because a model the build user already pulled lives there and
+# nowhere else.  Importing a .gguf uses a scratch store under
+# $srcdir/pgo_data/models so that a build never writes to the real one.
+#
+# Performance knobs:
+#   OLLAMA_AMDGPU_TARGETS=gfx...   narrow the HIP target list
+#   OLLAMA_NATIVE=1                add -march=native to the CPU/Go build
+#                                  (package then only runs on this machine)
+# GGML_LTO is on for every tree.  GGML_NATIVE is not usable here: the presets
+# need GGML_BACKEND_DL for the split layout and ggml rejects GGML_NATIVE with
+# the DL backend.  The CPU backend still dispatches to a native-class variant
+# at runtime through GGML_CPU_ALL_VARIANTS.
+#
+# GFX9 (Vega 10 / Vega 56 / Vega 64) has no ROCm 7 support, so ollama-rocm
+# cannot serve those cards.  They are covered by ollama-vulkan.
 
 pkgbase=ollama
 pkgname=(ollama ollama-rocm ollama-vulkan)
@@ -88,7 +114,6 @@ makedepends=(
   spirv-headers
   shaderc
   jq
-  bc
   python
   curl
 )
@@ -96,7 +121,20 @@ depends=(gcc-libs)
 
 # ROCm targets compiled into the HIP backend.  Mirrors upstream's
 # rocm_v7_2_linux preset, which is also the set supported by ROCm 10.x.
-# gfx900/gfx906 are deliberately absent: ROCm 7+ does not support them.
+#
+# gfx900 (Vega 10 / Vega 56 / Vega 64) and gfx906 (Vega 20 / Radeon VII) are
+# deliberately absent: ROCm 7 removed both, so the rocblas package ships no
+# kernels for them and the HIP backend cannot serve those cards at all.
+# ollama's own device filter (discover/amd.go filterUnsupportedROCmDevices)
+# drops any ROCm device whose gfx target has no matching rocblas kernels, so a
+# Vega 64 is dropped before it can be scheduled.
+#
+# GFX9 cards are fully supported by the *Vulkan* backend: the Vulkan shaders
+# are compiled to SPIR-V at build time and JITed by RADV against the real ISA,
+# so no gfx target list is involved and gfx900/gfx906 work out of the box.
+# ollama-vulkan is therefore the acceleration path for a Vega 64; install
+# ollama-vulkan, keep OLLAMA_ENABLE_VULKAN=1 (the default) and do not set
+# HSA_OVERRIDE_GFX_VERSION, which only ever affects the ROCm path.
 _amd_gpu_targets=${OLLAMA_AMDGPU_TARGETS:-gfx908:xnack-;gfx90a:xnack+;gfx90a:xnack-;gfx942;gfx950;gfx1030;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201}
 
 # llama.cpp revision used by the ollama tree.  prepare() aborts when upstream
@@ -175,24 +213,85 @@ _ollama_cmake() {
     -DCMAKE_INSTALL_PREFIX=/usr \
     -DFETCHCONTENT_SOURCE_DIR_LLAMA_CPP="$srcdir/llama.cpp.compat" \
     -DOLLAMA_LLAMA_CPP_SKIP_COMPAT_PATCH=ON \
-    -DCMAKE_C_FLAGS="$CFLAGS" \
-    -DCMAKE_CXX_FLAGS="$CXXFLAGS" \
-    -DCMAKE_EXE_LINKER_FLAGS="$LDFLAGS" \
-    -DCMAKE_SHARED_LINKER_FLAGS="$LDFLAGS" \
-    -DCMAKE_MODULE_LINKER_FLAGS="$LDFLAGS" \
+    -DGGML_LTO=ON \
+    -DCMAKE_C_FLAGS="$_ollama_lto_ld $_ollama_native_flags $CFLAGS" \
+    -DCMAKE_CXX_FLAGS="$_ollama_lto_ld $_ollama_native_flags $CXXFLAGS" \
+    -DCMAKE_EXE_LINKER_FLAGS="$_ollama_lto_ld $LDFLAGS" \
+    -DCMAKE_SHARED_LINKER_FLAGS="$_ollama_lto_ld $LDFLAGS" \
+    -DCMAKE_MODULE_LINKER_FLAGS="$_ollama_lto_ld $LDFLAGS" \
     "$@"
+
+  # GGML_LTO only warns and silently falls back to an un-LTO build when its
+  # IPO probe fails (ggml/src/CMakeLists.txt: check_ipo_supported ->
+  # message(WARNING)).  That probe links a test binary, so it fails under GNU
+  # ld, where clang has no LLVM LTO plugin to drive -- which is why lld is
+  # forced above.  Verify the real result instead of trusting the flag: if
+  # -flto is absent from the generated build rules, LTO is not happening.
+  if ! grep -q -- "-flto" "$_dir/build.ninja" 2>/dev/null; then
+    error "GGML_LTO=ON but the generated build has no -flto; LTO did not engage"
+    return 1
+  fi
 }
+
+# lld is the LTO-capable linker for clang on Arch.  Without it GGML_LTO's IPO
+# probe fails and LTO is quietly skipped.  _ollama_lto_ld is kept empty at
+# source time on purpose: makepkg sources the PKGBUILD before it installs
+# makedepends, so probing for ld.lld here would be false on a clean system.
+# build() calls _ollama_lto_init once the dependencies are guaranteed present.
+_ollama_lto_ld=""
+_ollama_lto_init() {
+  if command -v ld.lld > /dev/null; then
+    _ollama_lto_ld="-fuse-ld=lld"
+  else
+    _ollama_lto_ld=""
+    warning "ld.lld is missing; LTO will not engage (the -flto check will fail)"
+  fi
+}
+
+# Native CPU tuning for the CPU backend.
+#
+# GGML_NATIVE cannot be used here: the upstream presets need GGML_BACKEND_DL
+# so that the GPU backends live next to the CPU payload in lib/ollama/<runner>,
+# and ggml-cpu/CMakeLists.txt makes GGML_NATIVE a hard error with the DL
+# backend.  The documented replacement is GGML_CPU_ALL_VARIANTS, which builds
+# every CPU variant and selects one at runtime from the feature score.
+#
+# Passing -march=native through CMAKE_C_FLAGS instead would make the whole
+# package (including the Go cgo link and every helper) target the build
+# machine, so the package would SIGILL on any other CPU.  What the user asked
+# for -- "use everything this CPU has" -- is what -march=native buys, and the
+# runtime dispatchable equivalent is the haswell/zen4 class variant already in
+# ALL_VARIANTS, which the loader picks automatically on such a machine.
+#
+# OLLAMA_NATIVE=1 opts into -march=native for a personal rebuild that is only
+# ever installed on the machine that built it; the default stays portable.
+_ollama_native_flags=""
+if [[ ${OLLAMA_NATIVE:-0} == 1 ]]; then
+  _ollama_native_flags="-march=native -mtune=native"
+  warning "OLLAMA_NATIVE=1: the CPU backend targets this machine only"
+fi
 
 # Build the Go server.  It is the workload driver, so it is built before the
 # profile is trained; the final binary is rebuilt with the Go PGO profile.
 _ollama_go_build() {
   local _out="$1"
+  local _pgo="${2:-}"
   mkdir -p "$(dirname "$_out")"
+
+  # Pass the profile explicitly with -pgo= rather than relying on Go's implicit
+  # "default.pgo next to main" lookup: an implicit miss is a silent no-op that
+  # still produces a working (but unprofiled) binary.  -pgo=off is used for
+  # the instrumented build so the training driver is a normal build.
+  local _pgoval="off"
+  if [[ -n $_pgo ]]; then
+    _pgoval="$_pgo"
+  fi
+
   ( cd "$srcdir/ollama" && \
     CGO_ENABLED=1 \
     GOPATH="$srcdir" \
     GOFLAGS="-buildmode=pie -mod=readonly -modcacherw -trimpath -buildvcs=false" \
-    go build -ldflags="-s -w -linkmode=external \
+    go build "-pgo=$_pgoval" -ldflags="-s -w -linkmode=external \
       -X=github.com/ollama/ollama/version.Version=${pkgver} \
       -X=github.com/ollama/ollama/server.mode=release" \
       -o "$_out" . )
@@ -211,8 +310,43 @@ _pgo_workload() {
   _port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("",0)); print(s.getsockname()[1]); s.close()')
   _host="127.0.0.1:${_port}"
 
+  # Where the training model lives.  A model that the build user already
+  # pulled (OLLAMA_PGO_MODEL=name) can only be resolved by the real store, so
+  # that case points OLLAMA_MODELS at the configured store instead of at a
+  # scratch directory.  Importing a .gguf uses a scratch store under $_pgo so
+  # that the real store is never written to or garbage collected during a
+  # build.  bwrap is not used: the build already runs as the package builder
+  # and OLLAMA_MODELS is the only path the server mutates.
+  local _store=""
+  local _import=""
+  if [[ -n ${OLLAMA_PGO_MODEL:-} && -f ${OLLAMA_PGO_MODEL} && ${OLLAMA_PGO_MODEL##*.} == gguf ]]; then
+    _store="${_pgo}/models"
+    _import="$OLLAMA_PGO_MODEL"
+  elif [[ -n ${OLLAMA_PGO_MODEL:-} ]]; then
+    # A bare tag: resolve it against a store that actually holds models, in
+    # the same order the service would use.  The systemd unit pins
+    # OLLAMA_MODELS=/var/lib/ollama, so a model pulled through the service
+    # lives there and not in the build user's home; makepkg does not inherit
+    # the unit's environment, hence the explicit search.
+    if [[ -n ${OLLAMA_MODELS:-} ]]; then
+      _store="$OLLAMA_MODELS"
+    elif [[ -d $HOME/.ollama/models ]]; then
+      _store="$HOME/.ollama/models"
+    elif [[ -d /var/lib/ollama/manifests ]]; then
+      _store=/var/lib/ollama
+    else
+      warning "OLLAMA_PGO_MODEL is set but no model store was found"
+      warning "looked in \$OLLAMA_MODELS, \$HOME/.ollama/models and /var/lib/ollama"
+      warning "set OLLAMA_MODELS to the store that holds the model"
+      _store="${_pgo}/models"
+    fi
+  else
+    _store="${_pgo}/models"
+  fi
+  msg2 "PGO model store: $_store"
+
   ( cd "$_workdir" && \
-    OLLAMA_HOST="$_host" OLLAMA_MODELS="$_pgo/models" \
+    OLLAMA_HOST="$_host" OLLAMA_MODELS="$_store" \
     "$_server" serve > "$_pgo/server.log" 2>&1 ) &
   local _pid=$!
 
@@ -244,18 +378,33 @@ _pgo_workload() {
   # local .gguf file that is imported first.  Importing a file needs the CLI,
   # not the HTTP API: /api/create takes a model reference in "from" and the
   # CLI is what hashes and uploads the blob.
-  local _model=""
-  if [[ -n ${OLLAMA_PGO_MODEL:-} ]]; then
-    if [[ -f $OLLAMA_PGO_MODEL && ${OLLAMA_PGO_MODEL##*.} == gguf ]]; then
-      msg2 "Importing PGO model from $OLLAMA_PGO_MODEL"
-      if OLLAMA_HOST="$_host" OLLAMA_MODELS="$_pgo/models" \
-           "$_server" create pgo-train -f "$OLLAMA_PGO_MODEL" > /dev/null 2>&1; then
-        _model=pgo-train
-      else
-        warning "could not import $OLLAMA_PGO_MODEL"
-      fi
+  #
+  # The store was already chosen above; a bare tag resolves against the real
+  # store, a .gguf import goes into the scratch store.
+  local _model="${OLLAMA_PGO_MODEL:-}"
+
+  if [[ -n $_import ]]; then
+    msg2 "Importing PGO model from $_import"
+    if OLLAMA_HOST="$_host" OLLAMA_MODELS="$_store" \
+         "$_server" create pgo-train -f "$_import" > /dev/null 2>&1; then
+      _model=pgo-train
     else
-      _model="$OLLAMA_PGO_MODEL"
+      warning "could not import $_import"
+      _model=""
+    fi
+  elif [[ -n $_model ]]; then
+    # A bare name.  Check that it is actually installed before handing it to
+    # the workload, so a typo fails here with a clear message instead of as a
+    # generic "model not found" from the first generate call.
+    if ! OLLAMA_HOST="$_host" OLLAMA_MODELS="$_store" \
+         "$_server" show "$_model" > /dev/null 2>&1; then
+      warning "model '$_model' is not available in $_store"
+      warning "either pull it as the build user, or point OLLAMA_MODELS at a"
+      warning "store this user can read.  /var/lib/ollama is 0700 ollama:ollama,"
+      warning "so a model the service pulled is not readable from a normal user's"
+      warning "makepkg run; rebuilding in a clean chroot as root does not help"
+      warning "either, because the chroot has no access to the host store."
+      _model=""
     fi
   fi
   if [[ -z $_model ]]; then
@@ -268,8 +417,11 @@ _pgo_workload() {
   if [[ -z $_model ]]; then
     msg2 "No model configured; generating the tiny PGO trainer model"
     local _tiny="$_pgo/pgo-trainer.gguf"
+    # The tiny model is always imported, so it needs the scratch store even
+    # when $_store points at the build user's real one.
+    _store="${_pgo}/models"
     if python3 "$srcdir/make_pgo_model.py" "$_tiny" && \
-       OLLAMA_HOST="$_host" OLLAMA_MODELS="$_pgo/models" \
+       OLLAMA_HOST="$_host" OLLAMA_MODELS="$_store" \
          "$_server" create pgo-trainer -f "$_tiny" > /dev/null 2>&1; then
       _model=pgo-trainer
     else
@@ -305,27 +457,29 @@ _pgo_workload() {
 
         if (( _eval_dur > 0 )); then
           local _tps _prompt_tps
-          _tps=$(echo "scale=2; $_eval_count / ($_eval_dur / 1000000000)" | bc)
+          # Integer arithmetic scaled by 100: bc is not a makedepend and the
+          # float division it did is not worth the extra dependency.
+          _tps=$(( _eval_count * 100000000000 / _eval_dur ))
           _total_tokens=$(( _total_tokens + _eval_count ))
-          _total_time=$(echo "$_total_time + $_eval_dur" | bc)
+          _total_time=$(( _total_time + _eval_dur ))
 
           local _prompt_info=""
           if (( _prompt_dur > 0 )); then
-            _prompt_tps=$(echo "scale=2; $_prompt_count / ($_prompt_dur / 1000000000)" | bc)
-            _prompt_info=" | prompt: ${_prompt_count}t @ ${_prompt_tps} t/s"
+            _prompt_tps=$(( _prompt_count * 100000000000 / _prompt_dur ))
+            _prompt_info=" | prompt: ${_prompt_count}t @ $(( _prompt_tps / 100 )).$(( _prompt_tps % 100 )) t/s"
           fi
 
           msg2 "-> ${_prompt_short}"
-          msg2 "   eval: ${_eval_count} tokens @ ${_tps} t/s${_prompt_info}"
+          msg2 "   eval: ${_eval_count} tokens @ $(( _tps / 100 )).$(( _tps % 100 )) t/s${_prompt_info}"
         fi
       fi
-    done < "$srcdir/ollama/workload.txt"
+    done < "$srcdir/workload.txt"
 
     msg2 "---------------------------------------------"
     if (( _total_time > 0 )); then
       local _avg_tps
-      _avg_tps=$(echo "scale=2; $_total_tokens / ($_total_time / 1000000000)" | bc)
-      msg2 "PGO workload complete: ${_total_tokens} total tokens @ ${_avg_tps} avg t/s"
+      _avg_tps=$(( _total_tokens * 100000000000 / _total_time ))
+      msg2 "PGO workload complete: ${_total_tokens} total tokens @ $(( _avg_tps / 100 )).$(( _avg_tps % 100 )) avg t/s"
     else
       msg2 "PGO workload complete"
     fi
@@ -358,6 +512,11 @@ build() {
   local _cflags="$CFLAGS"
   local _cxxflags="$CXXFLAGS"
   local _ldflags="$LDFLAGS"
+
+  # Resolve the LTO linker now that makedepends are installed, and make the
+  # LTO switch observable in the log instead of silently degrading.
+  _ollama_lto_init
+  msg2 "LTO linker flags: '${_ollama_lto_ld:-<none>}'"
 
   # The profile is only usable by the compiler that produced it, so the
   # instrumented and the optimized build have to use the same LLVM toolchain.
@@ -436,14 +595,14 @@ build() {
   fi
 
   # Go PGO: use the pprof profile only when it is a usable CPU profile.
-  local _go_pgo=0
+  # Named explicitly instead of being dropped in as default.pgo, so that the
+  # final build either uses this exact file or fails loudly.
+  local _go_pgo=""
   if [[ -s "${_pgo}/go.pprof" ]] && \
      go tool pprof -raw "${_pgo}/go.pprof" >/dev/null 2>&1; then
-    install -Dm644 "${_pgo}/go.pprof" "$srcdir/ollama/default.pgo"
-    _go_pgo=1
-    msg2 "Go PGO profile accepted"
+    _go_pgo="${_pgo}/go.pprof"
+    msg2 "Go PGO profile accepted ($(du -h "$_go_pgo" | cut -f1))"
   else
-    rm -f "$srcdir/ollama/default.pgo"
     warning "No usable Go profile; building without Go PGO"
   fi
 
@@ -502,11 +661,22 @@ build() {
   # ------------------------------------------------------------------
   # Phase 4c: Vulkan backend
   # ------------------------------------------------------------------
+  # The vulkan preset still builds the CPU backend (GGML_CPU defaults to ON)
+  # and installs it next to the Vulkan module, so this tree contains the same
+  # profiled C++ as the CPU tree.  It therefore takes the profile too; only
+  # the Vulkan module itself has no instrumentation data, and clang only
+  # warns for those functions instead of failing.
   msg2 "Phase 4c: Vulkan backend"
   unset ROCM_PATH
-  export CFLAGS="$_cflags"
-  export CXXFLAGS="$_cxxflags"
-  export LDFLAGS="$_ldflags"
+  if (( _pgo_ok )); then
+    export CFLAGS="$_cflags -fprofile-use=${_pgo}/merged.profdata"
+    export CXXFLAGS="$_cxxflags -fprofile-use=${_pgo}/merged.profdata"
+    export LDFLAGS="$_ldflags -fprofile-use=${_pgo}/merged.profdata"
+  else
+    export CFLAGS="$_cflags"
+    export CXXFLAGS="$_cxxflags"
+    export LDFLAGS="$_ldflags"
+  fi
   _ollama_cmake "$_build/vulkan" vulkan
   cmake --build "$_build/vulkan"
 
@@ -514,10 +684,12 @@ build() {
   # Phase 5: final Go binary
   # ------------------------------------------------------------------
   msg2 "Phase 5: Final Go binary"
-  _ollama_go_build "$_build/go-final/ollama"
+  _ollama_go_build "$_build/go-final/ollama" "$_go_pgo"
 
-  if (( _go_pgo )); then
+  if [[ -n $_go_pgo ]]; then
     msg2 "Go binary built with PGO profile"
+  else
+    warning "Go binary built without PGO"
   fi
 
   msg2 "Build complete"
