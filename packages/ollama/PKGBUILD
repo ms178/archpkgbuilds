@@ -28,10 +28,10 @@
 # comes from the official ROCm packages (rocm-core puts /opt/rocm/lib on the
 # dynamic loader path), so nothing is bundled twice.
 #
-# GPU targets: ROCm 7 and newer dropped gfx900/gfx906 support, so a card with
-# one of those architectures cannot use the HIP backend at all and has to use
-# the Vulkan backend instead.  The default target list therefore mirrors
-# upstream's rocm_v7_2_linux preset, which is also the set ROCm 10.x supports.
+# GPU targets: the list is upstream's rocm_v7_2_linux preset plus gfx900 and
+# gfx906.  AMD dropped those two from the official ROCm support matrix, but
+# arch's rocblas still ships their kernels, so Vega 10/20 cards do work over
+# HIP -- and a module built without them aborts at the first kernel launch.
 # Narrow it for a much faster build with
 #   makepkg OLLAMA_AMDGPU_TARGETS=gfx1100
 #
@@ -104,8 +104,10 @@
 # the DL backend.  The CPU backend still dispatches to a native-class variant
 # at runtime through GGML_CPU_ALL_VARIANTS.
 #
-# GFX9 (Vega 10 / Vega 56 / Vega 64) has no ROCm 7 support, so ollama-rocm
-# cannot serve those cards.  They are covered by ollama-vulkan.
+# GFX9 (Vega 10 / Vega 56 / Vega 64 / Vega 20) is served by ollama-rocm: arch's
+# rocblas ships gfx900 and gfx906 kernels and the HIP backend is compiled for
+# both.  ollama-vulkan remains the alternative for those cards and needs no
+# gfx target list at all.
 
 pkgbase=ollama
 pkgname=(ollama ollama-rocm ollama-vulkan)
@@ -142,22 +144,36 @@ makedepends=(
 depends=(gcc-libs)
 
 # ROCm targets compiled into the HIP backend.  Mirrors upstream's
-# rocm_v7_2_linux preset, which is also the set supported by ROCm 10.x.
+# rocm_v7_2_linux preset and additionally carries gfx900 and gfx906.
 #
-# gfx900 (Vega 10 / Vega 56 / Vega 64) and gfx906 (Vega 20 / Radeon VII) are
-# deliberately absent: ROCm 7 removed both, so the rocblas package ships no
-# kernels for them and the HIP backend cannot serve those cards at all.
-# ollama's own device filter (discover/amd.go filterUnsupportedROCmDevices)
-# drops any ROCm device whose gfx target has no matching rocblas kernels, so a
-# Vega 64 is dropped before it can be scheduled.
+# Why GFX9 is in this list: arch's rocblas *does* ship kernels for it.  The
+# package contains TensileLibrary_lazy_gfx900.dat and Kernels.so-000-gfx900.hsaco
+# (verified against the arch package file list), so rocblas can serve Vega 10
+# and Vega 20.  AMD dropped those targets from the official support matrix,
+# not from the arch build, and llama.cpp has first-class support for them
+# (ggml/src/ggml-cuda/vendors/hip.h defines GCN5 for __gfx900__/__gfx906__).
 #
-# GFX9 cards are fully supported by the *Vulkan* backend: the Vulkan shaders
-# are compiled to SPIR-V at build time and JITed by RADV against the real ISA,
-# so no gfx target list is involved and gfx900/gfx906 work out of the box.
-# ollama-vulkan is therefore the acceleration path for a Vega 64; install
-# ollama-vulkan, keep OLLAMA_ENABLE_VULKAN=1 (the default) and do not set
-# HSA_OVERRIDE_GFX_VERSION, which only ever affects the ROCm path.
-_amd_gpu_targets=${OLLAMA_AMDGPU_TARGETS:-gfx908:xnack-;gfx90a:xnack+;gfx90a:xnack-;gfx942;gfx950;gfx1030;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201}
+# Leaving them out of this list is what broke a Vega 64: the module was built
+# without gfx900, ollama still scheduled the card because the HIP-side device
+# filter only sees rocblas' *bundled* directory (see below), and the first
+# kernel launch aborted in hip::StatCO::getStatFunc.
+#
+# ollama's own filter (discover/amd.go filterUnsupportedROCmDevices) cannot
+# save this: it looks for rocblas kernels via rocblasGFXTargets(ollamaLibDirs),
+# and the only directories it is given are /usr/lib/ollama and the per-runner
+# subdirectory.  It never looks at /opt/rocm/lib, so on a system-installed
+# rocblas the scan finds nothing, returns early ("if len(supported) == 0") and
+# drops nothing.  A ROCm device is therefore scheduled whenever the runner
+# enumerates it -- the gfx target list below is the only thing that decides
+# whether that launch can work.
+#
+# The xnack qualifiers matter on gfx908/gfx90a only; gfx900 and gfx906 are
+# listed plain, which is what AMD's own rocblas CMakeLists uses and produces
+# xnack-agnostic code objects that run under either HSA_XNACK setting.
+#
+# Narrow it for a much faster build with
+#   makepkg OLLAMA_AMDGPU_TARGETS=gfx900
+_amd_gpu_targets=${OLLAMA_AMDGPU_TARGETS:-gfx900;gfx906;gfx908:xnack-;gfx90a:xnack+;gfx90a:xnack-;gfx942;gfx950;gfx1030;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201}
 
 # llama.cpp revision used by the ollama tree.  prepare() aborts when upstream
 # moves the pin so that the two never drift apart silently.
@@ -822,6 +838,53 @@ build() {
     -DCMAKE_PREFIX_PATH=/opt/rocm \
     -DGPU_TARGETS="$_amd_gpu_targets"
   cmake --build "$_build/rocm"
+
+  # Verify the HIP module really was compiled for the configured targets.
+  # GPU_TARGETS only reaches CMAKE_HIP_ARCHITECTURES when it is set before
+  # enable_language(HIP) (ggml/src/ggml-hip/CMakeLists.txt forwards it), and
+  # cmake silently keeps whatever the cache held from an earlier configure.
+  # A module built for the wrong gfx set does not fail at build time -- it
+  # fails on the user's machine at the first kernel launch:
+  #
+  #   hip_code_object.cpp:400: hip::StatCO::getStatFunc(...)
+  #   Assertion `err == hipSuccess' failed
+  #
+  # Read the targets back out of the generated build instead of trusting the
+  # flag, the same way the -flto check above proves that LTO engaged.
+  local _hip_archs _want _missing=() _hit _arch
+  _hip_archs=$(grep -oE '\-\-offload-arch[ =][^ ]*' "$_build/rocm/build.ninja" 2>/dev/null |
+                 sed -E 's/.*[ =]//' | sort -u)
+  if [[ -z $_hip_archs ]]; then
+    # No per-file offload-arch: cmake passes the whole list once instead.
+    _hip_archs=$(sed -n 's/^CMAKE_HIP_ARCHITECTURES:[A-Z]*=//p' "$_build/rocm/CMakeCache.txt" 2>/dev/null |
+                   tr ';' '\n' | sort -u)
+  fi
+  # _amd_gpu_targets is semicolon separated (that is the CMake list syntax), so
+  # it has to be split on ';' explicitly: a plain "for _want in $_amd_gpu_targets"
+  # with the default IFS iterates once over the whole string, which would make
+  # this check compare "gfx900;gfx906;..." against a single arch and pass or
+  # fail for the wrong reason.
+  for _want in ${_amd_gpu_targets//;/ }; do
+    _hit=0
+    for _arch in $_hip_archs; do
+      # gfx90a:xnack+ in the list may appear as gfx90a in the flags, and the
+      # other way round; compare on the gfx name only.
+      if [[ ${_arch%%:*} == "${_want%%:*}" ]]; then _hit=1; break; fi
+    done
+    (( _hit )) || _missing+=("${_want%%:*}")
+  done
+  if [[ -z $_hip_archs ]]; then
+    error "could not determine which gfx targets the ROCm build used"
+    error "no --offload-arch in build.ninja and no CMAKE_HIP_ARCHITECTURES"
+    return 1
+  fi
+  if (( ${#_missing[@]} )); then
+    error "libggml-hip.so was not built for: ${_missing[*]}"
+    error "those cards would abort at first kernel launch; configured:"
+    error "$(tr '\n' ' ' <<< "$_hip_archs")"
+    return 1
+  fi
+  msg2 "HIP module carries device code for all configured targets"
 
   # ------------------------------------------------------------------
   # Phase 4c: Vulkan backend
