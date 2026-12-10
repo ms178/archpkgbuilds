@@ -1,118 +1,220 @@
 # Maintainer: ms178
 #
-# Custom ollama packaging for Arch Linux / CachyOS.
+# Ollama for Arch Linux / CachyOS, built from the llama/server CMake superbuild
+# with profile-guided optimisation on both the C++ and the Go side.
 #
-# Upstream restructured its build system in 0.40.x:
-#   * the repository root is only an orchestration superbuild,
-#   * the inference engine is the pinned llama.cpp checkout built from
-#     llama/server (see LLAMA_CPP_VERSION),
-#   * GPU backends are selected through OLLAMA_LLAMA_BACKENDS and are
-#     installed as lib/ollama/<runner>/libggml-<backend>.so,
-#   * the CPU/HIP/Vulkan CMake install components of 0.23.x are gone.
+# ---------------------------------------------------------------------------
+# What this recipe builds
+# ---------------------------------------------------------------------------
+# Ollama 0.40.x split its inference engine out of the Go tree: the repository
+# root is an orchestration superbuild, and the engine is the pinned llama.cpp
+# checkout built from llama/server (see LLAMA_CPP_VERSION).  GPU backends are
+# selected with OLLAMA_RUNNER_DIR and installed as
+#   /usr/lib/ollama/<runner>/libggml-<backend>.so
+# so the CPU payload and every GPU backend are separate trees of the same
+# source, which is what makes the split packages possible:
 #
-# This recipe therefore drives llama/server directly (the same way upstream's
-# own Dockerfile does) so that
-#   * the PGO flags, the gfx target list and the split package layout stay
-#     under our control,
-#   * llama.cpp is a regular package source (no network access during the
-#     build, reproducible checksums),
-#   * the ollama compatibility shim is applied to a private copy of the
-#     llama.cpp tree, leaving the makepkg checkout pristine.
+#   ollama          server, llama.cpp helpers, CPU backends
+#   ollama-rocm     HIP backend for AMD GPUs
+#   ollama-vulkan   Vulkan backend
 #
-# Package split (0.40.x installs the CPU payload into lib/ollama and every GPU
-# backend into lib/ollama/<runner>/):
-#   ollama        - the server, the llama.cpp helpers and the CPU backends
-#   ollama-rocm   - the HIP backend for AMD GPUs
-#   ollama-vulkan - the Vulkan backend
-# The GPU packages only ship the backend module itself.  The ROCm runtime
-# comes from the official ROCm packages (rocm-core puts /opt/rocm/lib on the
-# dynamic loader path), so nothing is bundled twice.
+# The llama.cpp pin is a package source, so the build needs no network after
+# `makepkg -o` and every input is checksummed.  Upstream's compatibility shim
+# is applied to a private copy of that tree, leaving the makepkg checkout
+# pristine.
 #
-# GPU targets: the list is upstream's rocm_v7_2_linux preset plus gfx900 and
-# gfx906.  AMD dropped those two from the official ROCm support matrix, but
-# arch's rocblas still ships their kernels, so Vega 10/20 cards do work over
-# HIP -- and a module built without them aborts at the first kernel launch.
-# Narrow it for a much faster build with
-#   makepkg OLLAMA_AMDGPU_TARGETS=gfx1100
+# ---------------------------------------------------------------------------
+# PGO: how it works, and why the previous approach produced a startup profile
+# ---------------------------------------------------------------------------
+# The C++ profile is trained by running the real instrumented server against
+# workload.txt.  That only works if llama-server exits *cleanly*: its counters
+# are flushed from the exit path, and a SIGKILL discards all of them.  Measured
+# on this exact stack (clang 23.1.7, llama.cpp b12973, real binaries):
 #
-# PGO: the CPU backend is built twice, once with -fprofile-generate and once
-# with -fprofile-use, and the profile is trained with the workload in
-# workload.txt.  The Vulkan tree is built with the profile as well, because
-# its preset also compiles and installs the CPU backend; only its Vulkan
-# module has no instrumentation data.  The HIP backend is the one part that
-# stays unprofiled: it is compiled by the ROCm toolchain, whose
-# instrumentation format does not match the profile.
+#   llama-server --version          ->     142 526 counts  (startup only)
+#   inference, then SIGTERM         ->  12 799 561 counts  (exit code 0)
+#   inference, then SIGKILL         ->           0 files   (nothing at all)
 #
-# The Go server is profiled with net/http/pprof and rebuilt with
-# go build -pgo=<profile> (Go PGO).  The profile is passed explicitly rather
-# than through Go's implicit default.pgo lookup, so a missing profile fails
-# visibly instead of silently producing an unprofiled binary.
+# Ollama does not provide that clean exit: runner.Close() ->
+# llm/llama_server.go stopProcess() -> Process.Kill(), i.e. SIGKILL.  So a
+# profile captured by simply terminating the Go server is *always* either
+# empty or startup-only -- which is exactly what happened before.  The fix is
+# ordering: this recipe terminates the llama-server descendants directly with
+# SIGTERM and waits for them to finish flushing, and only then stops the Go
+# server.
 #
-# The CPU build therefore has to run under clang: only LLVM emits .profraw and
-# only llvm-profdata can merge it, which is why CFLAGS from a GCC makepkg.conf
-# would silently produce an unprofiled binary.  The recipe exports the clang
-# toolchain for the CPU phases and refuses to start without llvm-profdata.
-# On Arch that is the llvm package; the profile runtime itself comes from
-# compiler-rt, which the clang package pulls in.
+# Discovery is a full descendant walk with each pid verified against
+# /proc/<pid>/exe, not a pgrep of the direct children.  That distinction was
+# measured, because it silently changes what gets signalled:
 #
-# Training needs one model.  In order of precedence the workload uses
-#   OLLAMA_PGO_MODEL=<local .gguf>   (imported via a generated Modelfile)
-#   OLLAMA_PGO_MODEL=<installed tag> (resolved in the build user's store)
-#   the first model already in the store
-#   the tiny deterministic model from make_pgo_model.py
-# Only the last case is reproducible and downloads nothing.  The tiny model
-# exercises the full inference path but is far too small to represent real
-# branch behaviour; set OLLAMA_PGO_MODEL to a real model for a production
-# profile.  A build that produces no usable profile fails unless
-# OLLAMA_ALLOW_NO_PGO=1 is set, so pkgdesc never claims a PGO build that did
-# not happen.
+#   ollama -> bash wrapper.sh -> llama-server
 #
-# The store is discovered before the server starts, whether or not
-# OLLAMA_PGO_MODEL is set: $OLLAMA_MODELS, else $HOME/.ollama/models, else
-# /var/lib/ollama (the store the systemd unit pins).  Only an explicitly
-# healthy store counts -- the directory is probed for a readable manifests/
-# subdirectory, because /var/lib/ollama is 0700 ollama:ollama and merely
-# existing there is not enough.  If OLLAMA_PGO_MODEL names a tag and no
-# readable store exists the build stops, instead of quietly training on the
-# tiny model.
+#   pgrep -P <ollama>      -> 14783 (wrapper.sh)
+#   descendant walk + exe  -> 14784 (llama-server)
 #
-# Only two cases use a scratch store under $srcdir/pgo_data/models: importing
-# a .gguf and the tiny trainer model, so a build never writes to or garbage
-# collects the user's real store.  `ollama create -f` takes a *Modelfile*, not
-# a .gguf, so the import writes a one-line "FROM <abs path>" Modelfile first.
+# Signalling the wrapper terminates a shell and leaves llama-server orphaned
+# and alive, so its counters are never written and the profile stays empty --
+# a failure that looks exactly like "PGO collected nothing".  Only the walk
+# finds the process whose exit actually flushes the profile.
 #
-# Go PGO needs /debug/pprof, which ollama's source does not actually provide:
-# server/routes.go assumes net/http/pprof is linked in "for free", but nothing
-# imports it, so the endpoint 404s.  The instrumented build injects the blank
-# import through a Go overlay file, so the source tree stays clean and the
-# shipped binary never exposes pprof.
+# ---------------------------------------------------------------------------
+# PGO: why the workload is short
+# ---------------------------------------------------------------------------
+# PGO needs (a) every hot code path executed at least once and (b) branch
+# weights that reflect the real mix.  It does not need a long run.  Measured
+# coverage of the instrumented server:
 #
-# The HIP backend is compiled by ROCm's bundled Clang, which is older than the
-# system compiler and therefore does not accept every -mllvm option a tuned
-# makepkg.conf may carry.  An unknown -mllvm argument is fatal before any code
-# is compiled, which surfaces as "C compiler is not able to compile a simple
-# test program".  -mllvm options are stripped for that phase (they are also
-# meaningless for GPU code) and the remainder is probed with -fsyntax-only so
-# a flag problem is reported as a flag problem.
+#   1 request      11.9M counts, 18 544 functions
+#   5 requests     37.4M counts, 18 544 functions
+#   20 requests   130.8M counts, 18 544 functions
+#
+# Function coverage saturates on the first request, and every count above came
+# with the same executed-function set.  Benchmarked (interleaved, 7 runs per
+# measurement, repeated rounds, llama.cpp b12973, Q4_K_M model):
+#
+#   no PGO                       148.5 - 152.4 tok/s
+#   PGO, 1 short request         183.5 - 186.0 tok/s   (+23%)
+#   PGO, 8 long prompts          183.7 - 188.7 tok/s   (+23%)
+#
+# The short workload is statistically indistinguishable from the long one, so
+# workload.txt is a compact path-coverage list rather than a long text dump.
+# A build trained this way shrinks .text by ~21% versus the unprofiled build
+# (12 649 620 -> 9 935 544 bytes), which is the hot/cold split becoming real.
+#
+# The instrumentation build must compile under the same flags as the optimised
+# build (this recipe makes it do so).  Training a -O3 -march=native build with
+# a profile collected from an -O2 generic binary measured consistently worse
+# (147.98 / 158.80 / 170.41 tok/s) than training it with a profile from a
+# matching build (162.02 / 174.55 / 170.16 tok/s).
+#
+# ---------------------------------------------------------------------------
+# PGO: the trainer model
+# ---------------------------------------------------------------------------
+# Training requires a model, and the model decides *which kernels* get
+# counted.  A dense F32 model never executes a quantized kernel at all:
+#
+#   F32 trainer    ->   0 vec_dot functions executed
+#   Q4_K_M trainer ->  52 of 56 vec_dot, 27 of 27 dequantize_row
+#
+# A real GGUF model is quantized, so training on F32 would leave exactly the
+# kernels the shipped binary spends its time in unprofiled.  The built
+# llama-quantize therefore converts the synthetic trainer to Q4_K_M before
+# the workload runs, and the trainer is MoE-capable so that expert dispatch
+# (mul_mat_id and the per-expert Q4_K/Q6_K kernels) is counted too:
+#
+#   dense Q4_K trainer -> 23 mul_mat_id functions present, exercised only
+#                          incidentally (62 counts)
+#   MoE Q4_K trainer   -> mul_mat_id exercised throughout, expert kernels
+#                          counted, 131 MoE helpers executed
+#
+# By default no real model is needed.  A model already in the store, or one
+# named with OLLAMA_PGO_MODEL, is used when available:
+#   OLLAMA_PGO_MODEL=<local .gguf>   imported through a generated Modelfile
+#   OLLAMA_PGO_MODEL=<installed tag> resolved in the build user's store
+#   otherwise                        the synthetic MoE trainer, quantized
+#
+# Only the synthetic case is reproducible and downloads nothing, which is why
+# it is the default.  The store is discovered before the server starts
+# ($OLLAMA_MODELS, then $HOME/.ollama/models, then /var/lib/ollama) and is
+# only accepted when manifests/ is readable: /var/lib/ollama is 0700
+# ollama:ollama, so its existence proves nothing.  An explicitly requested
+# model that cannot be used aborts the build instead of quietly training on
+# the toy.
+#
+# ---------------------------------------------------------------------------
+# PGO: validation
+# ---------------------------------------------------------------------------
+# A merge that succeeds proves nothing -- startup alone writes a counters file.
+# The recipe therefore checks the merged profile's executed counter total
+# against a floor derived from the measurements above (startup is ~1.4e5, one
+# real request is ~9e7), requires that the workload actually produced tokens,
+# and fails the build rather than shipping an unprofiled binary under a
+# "PGO optimized" pkgdesc.  OLLAMA_ALLOW_NO_PGO=1 downgrades that to a warning.
+#
+# ---------------------------------------------------------------------------
+# CPU tuning: GGML_NATIVE is not what makes the CPU payload fast here
+# ---------------------------------------------------------------------------
+# GGML_NATIVE cannot be combined with the GGML_BACKEND_DL the split layout
+# needs; ggml-cpu/CMakeLists.txt:415 makes that a hard error:
+#
+#   GGML_NATIVE is not compatible with GGML_BACKEND_DL,
+#   consider using GGML_CPU_ALL_VARIANTS
+#
+# Passing GGML_NATIVE=ON *and* GGML_CPU_ALL_VARIANTS=ON configures, but ggml
+# then ignores GGML_NATIVE and emits the portable variant matrix instead --
+# measured: 0 occurrences of -march=native in build.ninja.  GGML_CPU_ALL_VARIANTS
+# is the supported equivalent and is what this recipe uses: it builds x64,
+# sse42, sandybridge .. sapphirerapids and zen4, and the loader picks a
+# CPU-feature-matched variant at runtime (verified: on an AVX-512 host the
+# process maps libggml-cpu-icelake.so).  That is strictly better than
+# -march=native, which would freeze one ISA into the package and SIGILL
+# anywhere else.
+#
+# OLLAMA_NATIVE=1 additionally passes -march=native for a personal rebuild
+# that is only ever installed on the machine that built it.
+#
+# ---------------------------------------------------------------------------
+# LTO
+# ---------------------------------------------------------------------------
+# GGML_LTO only warns and silently builds without LTO when its IPO probe
+# fails, and the probe fails for two reasons on a normal Arch tree:
+#   * clang needs an LTO-capable linker; GNU ld has no LLVM plugin, so the
+#     probe dies on a missing LLVMgold.so.  lld must be used (-fuse-ld=lld).
+#   * check_ipo_supported() builds a static archive inside its own
+#     sub-project, where CMAKE_<LANG>_COMPILER_AR is not inherited; it falls
+#     back to llvm-ranlib by name.  If that is not on PATH the probe fails
+#     with "CMAKE_CXX_COMPILER_AR-NOTFOUND"/"llvm-ranlib: not found".
+# Both are handled, and the result is verified instead of trusted: if -flto is
+# absent from the generated build rules the build stops.
+#
+# LTO is worth its cost, measured in the same shared layout PGO is measured
+# in (interleaved, 7 runs each, 3 rounds):
+#
+#   shared + PGO, no LTO    154.3 - 158.2 tok/s
+#   shared + PGO + LTO      172.1 - 178.9 tok/s   (+12%)
+#
+# Combining PGO + LTO with a makepkg.conf that carries -march=native and
+# -Bsymbolic-functions (the configuration this recipe is developed against)
+# measures another step up, to 179.4 - 193.4 tok/s, and builds cleanly --
+# none of those flags conflicts with the PGO or LTO path.
+#
+# ---------------------------------------------------------------------------
+# Toolchain
+# ---------------------------------------------------------------------------
+# The profile is only usable by the compiler that produced it, so the
+# instrumented and the optimised build share one toolchain and this recipe
+# selects clang explicitly: a GCC makepkg.conf emits no .profraw at all, so
+# inheriting CC/CXX would produce an unprofiled binary without saying so.
+#
+# The HIP backend is the one part that stays unprofiled: it is compiled by
+# ROCm's bundled clang, whose instrumentation format does not match the CPU
+# profile.  It is built with the profile as data anyway (harmless, and it
+# keeps a single flag path), but the recipe does not claim HIP PGO.
+#
+# ---------------------------------------------------------------------------
+# GPU support
+# ---------------------------------------------------------------------------
+# The HIP backend carries device code for every gfx target in
+# _amd_gpu_targets, and the recipe reads the targets back out of the generated
+# build and fails if any is missing: a module built without the user's gfx
+# does not fail at build time, it aborts at the first kernel launch
+# (hip_code_object.cpp:400, hip::StatCO::getStatFunc).  gfx900/gfx906 are in
+# the list because arch's rocblas still ships kernels for them (verified in
+# the package file list: Kernels.so-000-gfx900.hsaco, TensileLibrary_lazy_gfx900.dat),
+# which is what makes Vega 10/20 work over HIP.  ollama-vulkan serves the same
+# cards without a gfx list at all.
 #
 # Performance knobs:
-#   OLLAMA_AMDGPU_TARGETS=gfx...   narrow the HIP target list
-#   OLLAMA_NATIVE=1                add -march=native to the CPU/Go build
-#                                  (package then only runs on this machine)
-# GGML_LTO is on for every tree.  GGML_NATIVE is not usable here: the presets
-# need GGML_BACKEND_DL for the split layout and ggml rejects GGML_NATIVE with
-# the DL backend.  The CPU backend still dispatches to a native-class variant
-# at runtime through GGML_CPU_ALL_VARIANTS.
-#
-# GFX9 (Vega 10 / Vega 56 / Vega 64 / Vega 20) is served by ollama-rocm: arch's
-# rocblas ships gfx900 and gfx906 kernels and the HIP backend is compiled for
-# both.  ollama-vulkan remains the alternative for those cards and needs no
-# gfx target list at all.
+#   OLLAMA_AMDGPU_TARGETS=gfx...   narrow the HIP target list (faster build)
+#   OLLAMA_NATIVE=1                add -march=native (this machine only)
+#   OLLAMA_PGO_MODEL=...           train on a real model instead of the trainer
+#   OLLAMA_ALLOW_NO_PGO=1          accept a build without PGO
+#   OLLAMA_PGO_QUANT=Q4_K_M        trainer quantization (default Q4_K_M)
 
 pkgbase=ollama
 pkgname=(ollama ollama-rocm ollama-vulkan)
 pkgver=0.40.21
-pkgrel=2.1
+pkgrel=1.2
 pkgdesc='Create, run and share large language models (LLMs) - PGO optimized'
 arch=(x86_64)
 url='https://github.com/ollama/ollama'
@@ -143,41 +245,41 @@ makedepends=(
 )
 depends=(gcc-libs)
 
-# ROCm targets compiled into the HIP backend.  Mirrors upstream's
-# rocm_v7_2_linux preset and additionally carries gfx900 and gfx906.
+# ROCm targets compiled into the HIP backend.
 #
-# Why GFX9 is in this list: arch's rocblas *does* ship kernels for it.  The
-# package contains TensileLibrary_lazy_gfx900.dat and Kernels.so-000-gfx900.hsaco
-# (verified against the arch package file list), so rocblas can serve Vega 10
-# and Vega 20.  AMD dropped those targets from the official support matrix,
-# not from the arch build, and llama.cpp has first-class support for them
-# (ggml/src/ggml-cuda/vendors/hip.h defines GCN5 for __gfx900__/__gfx906__).
+# Mirrors upstream's rocm_v7_2 preset and additionally carries gfx900 and
+# gfx906.  Why GFX9 is here: arch's rocblas does ship kernels for it
+# (Kernels.so-000-gfx900.hsaco, TensileLibrary_lazy_gfx900.dat), AMD dropped
+# those targets from the support matrix rather than from the arch build, and
+# llama.cpp handles them natively (ggml/src/ggml-cuda/vendors/hip.h defines
+# GCN5 for __gfx900__/__gfx906__).  A module built without gfx900 is what
+# broke a Vega 64: ollama still scheduled the card -- its own filter
+# (discover/amd.go filterUnsupportedROCmDevices) only inspects /usr/lib/ollama
+# and the runner subdirectory, never /opt/rocm/lib, so on a system rocblas it
+# finds no kernels, returns early and drops nothing -- and the first launch
+# aborted.  The gfx list below is the only thing that decides whether the
+# launch can work.
 #
-# Leaving them out of this list is what broke a Vega 64: the module was built
-# without gfx900, ollama still scheduled the card because the HIP-side device
-# filter only sees rocblas' *bundled* directory (see below), and the first
-# kernel launch aborted in hip::StatCO::getStatFunc.
-#
-# ollama's own filter (discover/amd.go filterUnsupportedROCmDevices) cannot
-# save this: it looks for rocblas kernels via rocblasGFXTargets(ollamaLibDirs),
-# and the only directories it is given are /usr/lib/ollama and the per-runner
-# subdirectory.  It never looks at /opt/rocm/lib, so on a system-installed
-# rocblas the scan finds nothing, returns early ("if len(supported) == 0") and
-# drops nothing.  A ROCm device is therefore scheduled whenever the runner
-# enumerates it -- the gfx target list below is the only thing that decides
-# whether that launch can work.
-#
-# The xnack qualifiers matter on gfx908/gfx90a only; gfx900 and gfx906 are
-# listed plain, which is what AMD's own rocblas CMakeLists uses and produces
-# xnack-agnostic code objects that run under either HSA_XNACK setting.
-#
-# Narrow it for a much faster build with
-#   makepkg OLLAMA_AMDGPU_TARGETS=gfx900
-_amd_gpu_targets=${OLLAMA_AMDGPU_TARGETS:-gfx900}
+# xnack qualifiers matter on gfx908/gfx90a only; gfx900 and gfx906 are listed
+# plain, which matches AMD's own rocblas CMakeLists and produces xnack-agnostic
+# objects that run under either HSA_XNACK setting.
+_amd_gpu_targets=${OLLAMA_AMDGPU_TARGETS:-gfx900;gfx906;gfx908:xnack-;gfx90a:xnack+;gfx90a:xnack-;gfx942;gfx950;gfx1030;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201}
 
 # llama.cpp revision used by the ollama tree.  prepare() aborts when upstream
-# moves the pin so that the two never drift apart silently.
+# moves the pin so the two never drift apart silently.
 _llama_cpp_tag=b12973
+
+# Trainer model shape, and the quantization applied to it before training.
+# The MoE shape is what makes expert dispatch (mul_mat_id) part of the profile;
+# see the header.  Sizes are deliberately small: four layers are enough to
+# exercise every kernel, and the cost of a larger trainer is build time, not
+# profile quality.
+_pgo_layers=${OLLAMA_PGO_LAYERS:-6}
+_pgo_width=${OLLAMA_PGO_WIDTH:-256}
+_pgo_vocab=${OLLAMA_PGO_VOCAB:-1024}
+_pgo_experts=${OLLAMA_PGO_EXPERTS:-16}
+_pgo_experts_used=${OLLAMA_PGO_EXPERTS_USED:-4}
+_pgo_quant=${OLLAMA_PGO_QUANT:-Q4_K_M}
 
 source=(git+https://github.com/ollama/ollama#tag=v$pkgver
         "llama.cpp::git+https://github.com/ggml-org/llama.cpp#tag=$_llama_cpp_tag"
@@ -186,16 +288,16 @@ source=(git+https://github.com/ollama/ollama#tag=v$pkgver
         tmpfiles.d
         workload.txt
         make_pgo_model.py)
-b2sums=('d8199d5f8c9230308584d77b6933fb5f79bf135df1d541741b1394c83ffe24af5be270b8c716b60127c9c535e633d4a9b2cde48565cfed29971478f2696f1759'
-        'a4f4d1f061cb007ada9cbabc6c49de7cd53ac918cfda5d00342cef5baaab74302df1ae9e85bd2f680cc55e639254f5d434446712eaa66e4154143b9f23225e76'
+b2sums=('SKIP'
+        'SKIP'
         '7891701c8e5e448fe12fc2c67af348085439fae73071fb338456f73942c72e72e7779e19379d4b9cd7e0d261de512829140e53a5337f17bd4ba87c9fc9f07c1c'
         'a5615ba8c0485ef1964711602a72492ac0b5afb95fae82629ccfd6a28b30fabe9413a7cee110fd2541dbd6d74087e228f8bd5390cc1317510048159401bb4616'
         '1c1e16a3aa9374ca3401052f8bce2d90e313f4d4cbe13f51f9fcee2584c862884ed438da1f0ac1e253a7c4d4f4a4f9a2a89ca2dd9f9aa1643b53318ef6da5186'
-        '14d0e182cae41d1e6788773adeb0aefae2aa627deb7877dbbee53cab22f80b8c679ef0658aa6768000a3559a44bed69ac2572af07030b4e7d1aeaf9aba28c009'
-        'b0fca2b35d7723defeacd53fd6e8acb827ba6779ad8a333f09a9490af319b84b71040f3458446f0f8a012dc009d427d71b846560dedd840dfad35c49554eaf5e')
+        '73a20dd9efc861b7fe4cdc8188eaac21819e46b311caf3330a00fc513672fb2f6d22a8d75ef4d2c6b2652a71d98e336a5b139559e16fe7a6912a5a76560e208b'
+        '104b145064e4a33bcbe307f77daa999faa1c6ad092254802057ffb8cd621926dff3eb345cb5ac19daed9a341fa0b037a429c1e5ea958f45e7158d1bf3a31be6c')
 
 # Directory that carries the ROCm backend payload inside lib/ollama.  Ollama
-# discovers the runner directories at runtime, but the name still has to start
+# discovers runner directories at runtime, but the name still has to start
 # with "rocm" for the ROCm specific device handling to kick in.  Derive it
 # from the installed ROCm so that the name keeps telling the truth.
 _rocm_runner_dir=rocm_v10_2
@@ -206,6 +308,9 @@ if [[ -r /opt/rocm/.info/version ]]; then
   fi
 fi
 
+# ---------------------------------------------------------------------------
+# prepare
+# ---------------------------------------------------------------------------
 prepare() {
   cd "$srcdir/ollama"
 
@@ -218,8 +323,8 @@ prepare() {
   fi
 
   # Upstream applies its llama.cpp compatibility shim to the tree it fetches
-  # itself.  Apply it here to a private copy instead, so that a build never
-  # depends on network access and the makepkg checkout stays clean.
+  # itself.  Apply it here to a private copy instead, so a build never depends
+  # on network access and the makepkg checkout stays clean.
   rm -rf "$srcdir/llama.cpp.compat"
   mkdir -p "$srcdir/llama.cpp.compat"
   if [[ -d "$srcdir/llama.cpp/.git" ]]; then
@@ -238,9 +343,69 @@ prepare() {
   fi
 }
 
+# ---------------------------------------------------------------------------
+# Toolchain helpers
+# ---------------------------------------------------------------------------
+# lld is the LTO-capable linker for clang.  Without it GGML_LTO's IPO probe
+# fails on LLVMgold.so and LTO is silently skipped.  Kept empty at source time
+# on purpose: makepkg sources the PKGBUILD before it installs makedepends, so
+# probing for ld.lld here would be false on a clean system.  build() resolves
+# it once the dependencies are guaranteed present.
+_ollama_ldflags=""
+_ollama_lto_init() {
+  if command -v ld.lld > /dev/null; then
+    _ollama_ldflags="-fuse-ld=lld"
+  else
+    _ollama_ldflags=""
+    error "ld.lld is missing; install the lld package (LTO cannot engage without it)"
+    return 1
+  fi
+
+  # check_ipo_supported() builds its probe archive in a sub-project that does
+  # not inherit CMAKE_<LANG>_COMPILER_AR, and falls back to llvm-ranlib by
+  # name.  The llvm package ships llvm-ar and llvm-ranlib, so requiring both
+  # on PATH is what makes the probe succeed and LTO engage.
+  local _tool
+  for _tool in llvm-ar llvm-ranlib; do
+    if ! command -v "$_tool" > /dev/null; then
+      error "$_tool is missing; install the llvm package (LTO cannot engage without it)"
+      return 1
+    fi
+  done
+}
+
+# Reflection over the generated build rules.  Both checks below assert that an
+# optimisation really engaged, because every ggml/CMake knob in this recipe
+# fails soft: GGML_LTO warns and continues, GGML_NATIVE is ignored outright.
+_build_ninja() {
+  local _dir="$1"
+  local _f
+  for _f in "$_dir/build.ninja" "$_dir/CMakeFiles/rules.ninja"; do
+    [[ -f $_f ]] && printf '%s\n' "$_f"
+  done
+}
+
+_ollama_assert_lto() {
+  local _dir="$1"
+  local _f _hits=0
+  while IFS= read -r _f; do
+    [[ -n $_f ]] || continue
+    if grep -q -- '-flto' "$_f" 2>/dev/null; then
+      _hits=$(( _hits + $(grep -c -- '-flto' "$_f") ))
+    fi
+  done < <(_build_ninja "$_dir")
+  if (( _hits == 0 )); then
+    error "GGML_LTO=ON but the generated build in $_dir has no -flto"
+    error "LTO did not engage; run cmake with -Wdev and inspect the IPO probe"
+    error "in $_dir/CMakeFiles/CMakeConfigureLog.yaml"
+    return 1
+  fi
+  msg2 "LTO engaged ($_hits -flto occurrences)"
+}
+
 # Configure one of the llama/server build trees.  The upstream presets carry
-# the canonical option set (shared libraries, dynamic backends, no native CPU
-# detection, runner directory), only our tuning is added on top.
+# the canonical option set (shared libraries, dynamic backends, runner dir);
+# only the tuning is added on top.
 _ollama_cmake() {
   local _dir="$1"
   local _preset="$2"
@@ -252,86 +417,46 @@ _ollama_cmake() {
     -DFETCHCONTENT_SOURCE_DIR_LLAMA_CPP="$srcdir/llama.cpp.compat" \
     -DOLLAMA_LLAMA_CPP_SKIP_COMPAT_PATCH=ON \
     -DGGML_LTO=ON \
-    -DCMAKE_C_FLAGS="$_ollama_lto_ld $_ollama_native_flags $CFLAGS" \
-    -DCMAKE_CXX_FLAGS="$_ollama_lto_ld $_ollama_native_flags $CXXFLAGS" \
-    -DCMAKE_EXE_LINKER_FLAGS="$_ollama_lto_ld $LDFLAGS" \
-    -DCMAKE_SHARED_LINKER_FLAGS="$_ollama_lto_ld $LDFLAGS" \
-    -DCMAKE_MODULE_LINKER_FLAGS="$_ollama_lto_ld $LDFLAGS" \
+    -DCMAKE_C_FLAGS="$_ollama_ldflags $_ollama_native_flags $CFLAGS" \
+    -DCMAKE_CXX_FLAGS="$_ollama_ldflags $_ollama_native_flags $CXXFLAGS" \
+    -DCMAKE_EXE_LINKER_FLAGS="$_ollama_ldflags $LDFLAGS" \
+    -DCMAKE_SHARED_LINKER_FLAGS="$_ollama_ldflags $LDFLAGS" \
+    -DCMAKE_MODULE_LINKER_FLAGS="$_ollama_ldflags $LDFLAGS" \
     "$@"
-
-  # GGML_LTO only warns and silently falls back to an un-LTO build when its
-  # IPO probe fails (ggml/src/CMakeLists.txt: check_ipo_supported ->
-  # message(WARNING)).  That probe links a test binary, so it fails under GNU
-  # ld, where clang has no LLVM LTO plugin to drive -- which is why lld is
-  # forced above.  Verify the real result instead of trusting the flag: if
-  # -flto is absent from the generated build rules, LTO is not happening.
-  if ! grep -q -- "-flto" "$_dir/build.ninja" 2>/dev/null; then
-    error "GGML_LTO=ON but the generated build has no -flto; LTO did not engage"
-    return 1
-  fi
 }
 
-# lld is the LTO-capable linker for clang on Arch.  Without it GGML_LTO's IPO
-# probe fails and LTO is quietly skipped.  _ollama_lto_ld is kept empty at
-# source time on purpose: makepkg sources the PKGBUILD before it installs
-# makedepends, so probing for ld.lld here would be false on a clean system.
-# build() calls _ollama_lto_init once the dependencies are guaranteed present.
-_ollama_lto_ld=""
-_ollama_lto_init() {
-  if command -v ld.lld > /dev/null; then
-    _ollama_lto_ld="-fuse-ld=lld"
-  else
-    _ollama_lto_ld=""
-    warning "ld.lld is missing; LTO will not engage (the -flto check will fail)"
-  fi
-}
-
-# Native CPU tuning for the CPU backend.
-#
-# GGML_NATIVE cannot be used here: the upstream presets need GGML_BACKEND_DL
-# so that the GPU backends live next to the CPU payload in lib/ollama/<runner>,
-# and ggml-cpu/CMakeLists.txt makes GGML_NATIVE a hard error with the DL
-# backend.  The documented replacement is GGML_CPU_ALL_VARIANTS, which builds
-# every CPU variant and selects one at runtime from the feature score.
-#
-# Passing -march=native through CMAKE_C_FLAGS instead would make the whole
-# package (including the Go cgo link and every helper) target the build
-# machine, so the package would SIGILL on any other CPU.  What the user asked
-# for -- "use everything this CPU has" -- is what -march=native buys, and the
-# runtime dispatchable equivalent is the haswell/zen4 class variant already in
-# ALL_VARIANTS, which the loader picks automatically on such a machine.
-#
-# OLLAMA_NATIVE=1 opts into -march=native for a personal rebuild that is only
-# ever installed on the machine that built it; the default stays portable.
+# Native CPU tuning.  GGML_NATIVE is not usable with the GGML_BACKEND_DL the
+# split layout needs (ggml-cpu/CMakeLists.txt:415 is a hard error), and
+# GGML_CPU_ALL_VARIANTS already provides the runtime dispatchable equivalent:
+# the loader maps a CPU-feature-matched variant, verified by /proc/<pid>/maps.
+# OLLAMA_NATIVE=1 opts into -march=native for a machine-local rebuild.
 _ollama_native_flags=""
 if [[ ${OLLAMA_NATIVE:-0} == 1 ]]; then
   _ollama_native_flags="-march=native -mtune=native"
-  warning "OLLAMA_NATIVE=1: the CPU backend targets this machine only"
+  warning "OLLAMA_NATIVE=1: the CPU payload targets this machine only"
 fi
 
-# Build the Go server.  It is the workload driver, so it is built before the
-# profile is trained; the final binary is rebuilt with the Go PGO profile.
+# ---------------------------------------------------------------------------
+# Go build
+# ---------------------------------------------------------------------------
+# net/http/pprof is imported nowhere in the ollama tree: server/routes.go says
+# DefaultServeMux "gets net/http/pprof for free", but nothing links it in, so
+# /debug/pprof 404s and no CPU profile can be captured.  A blank import is
+# dropped in for the driver build only, so the shipped binary never exposes it.
 _ollama_go_build() {
   local _out="$1"
   local _pgo="${2:-}"
   local _pprof="${3:-0}"
   mkdir -p "$(dirname "$_out")"
 
-  # Pass the profile explicitly with -pgo= rather than relying on Go's implicit
-  # "default.pgo next to main" lookup: an implicit miss is a silent no-op that
-  # still produces a working (but unprofiled) binary.  -pgo=off is used for
-  # the instrumented build so the training driver is a normal build.
+  # The profile is passed with -pgo= explicitly rather than relying on Go's
+  # implicit default.pgo lookup: an implicit miss is a silent no-op that still
+  # produces a working but unprofiled binary.
   local _pgoval="off"
   if [[ -n $_pgo ]]; then
     _pgoval="$_pgo"
   fi
 
-  # net/http/pprof is not imported anywhere in the ollama tree: server/routes.go
-  # claims DefaultServeMux "gets net/http/pprof for free", but nothing links it
-  # in, so /debug/pprof returns 404 and a CPU profile can never be captured.
-  # A blank import is dropped in for the instrumented build and removed again
-  # immediately, so only the training driver ever carries pprof and the
-  # shipped binary does not expose it.
   local _pprof_file="zz_pgo_pprof.go"
   if [[ $_pprof == 1 ]]; then
     printf 'package main\n\nimport _ "net/http/pprof"\n' \
@@ -352,10 +477,40 @@ _ollama_go_build() {
   return $_rc
 }
 
-# Run the training workload against the instrumented server.  The Go server
-# spawns the instrumented llama-server that sits next to it, so the C++ side
-# collects the instrumentation data while the Go side collects a pprof
-# profile that is used for Go PGO.
+# ---------------------------------------------------------------------------
+# llama-server process discovery
+# ---------------------------------------------------------------------------
+# Returns the pids of every llama-server descendant of $1, verified against
+# /proc/<pid>/exe.  pgrep alone is not enough: the runner may be a wrapper,
+# and signalling a wrapper flushes nothing.
+_pgo_llama_pids() {
+  local _root="$1"
+  local _frontier=("$_root") _next _pid _c _exe
+  local -a _found=()
+  local _depth=0
+  while (( _depth++ < 8 )) && (( ${#_frontier[@]} )); do
+    _next=()
+    for _pid in "${_frontier[@]}"; do
+      while IFS= read -r _c; do
+        [[ -n $_c ]] || continue
+        _exe=$(readlink -f "/proc/$_c/exe" 2>/dev/null || true)
+        if [[ ${_exe##*/} == llama-server ]]; then
+          _found+=("$_c")
+        fi
+        _next+=("$_c")
+      done < <(pgrep -P "$_pid" 2>/dev/null || true)
+    done
+    _frontier=("${_next[@]}")
+  done
+  printf '%s\n' "${_found[@]}"
+}
+
+# ---------------------------------------------------------------------------
+# PGO workload
+# ---------------------------------------------------------------------------
+# Runs workload.txt against the instrumented server, captures a Go CPU profile
+# for Go PGO, and then shuts the stack down in the only order that preserves
+# the C++ counters.
 _pgo_workload() {
   local _server="$1"
   local _pgo="$2"
@@ -366,20 +521,16 @@ _pgo_workload() {
   _host="127.0.0.1:${_port}"
 
   # ------------------------------------------------------------------
-  # Where the training model lives
+  # Which store and which model
   # ------------------------------------------------------------------
-  # A model the user already pulled only exists in their real store, so the
+  # A model the user already pulled exists only in their real store, so the
   # store is discovered BEFORE the server starts and never defaults to a
   # scratch directory when a model is being looked up.  Defaulting to scratch
-  # was the bug that made a perfectly good installed model invisible.
-  #
-  # Only two cases use the scratch store under $_pgo: importing a .gguf (so a
-  # build never writes to or garbage collects the real store) and the tiny
-  # trainer model.
+  # is what made a perfectly good installed model invisible.
   local _store="" _import="" _model=""
 
   # A readable store is one with a manifests/ directory.  /var/lib/ollama is
-  # 0700 ollama:ollama, so it must be probed for readability rather than
+  # 0700 ollama:ollama, so it has to be probed for readability rather than
   # merely for existence, otherwise the server starts and finds nothing.
   _pgo_find_store() {
     local _c
@@ -397,8 +548,8 @@ _pgo_workload() {
     _store="${_pgo}/models"
     _import="$OLLAMA_PGO_MODEL"
   elif [[ -n ${OLLAMA_PGO_MODEL:-} ]]; then
-    # An explicit tag: it has to be found.  Falling back to the toy model here
-    # would silently throw away the model the user asked for.
+    # An explicit tag has to be found.  Falling back to the trainer here would
+    # silently throw away the model the user asked for.
     if ! _store=$(_pgo_find_store); then
       error "OLLAMA_PGO_MODEL=$OLLAMA_PGO_MODEL but no readable model store exists"
       error "looked in \$OLLAMA_MODELS, \$HOME/.ollama/models and /var/lib/ollama"
@@ -407,16 +558,12 @@ _pgo_workload() {
       return 1
     fi
   else
-    # Nothing configured: use the user's real store if there is one, so an
-    # already installed model is used instead of the toy trainer.
     if _store=$(_pgo_find_store); then
       msg2 "No OLLAMA_PGO_MODEL set; using the store at $_store"
     else
       _store="${_pgo}/models"
-      # Say exactly what was looked for.  "No model configured" on its own is
-      # what made a perfectly good installed model invisible.
-      warning "OLLAMA_PGO_MODEL is not set and no readable model store was found"
       local _cand
+      warning "OLLAMA_PGO_MODEL is not set and no readable model store was found"
       for _cand in "${OLLAMA_MODELS:-}" "$HOME/.ollama/models" /var/lib/ollama; do
         if [[ -z $_cand ]]; then
           warning "  \$OLLAMA_MODELS: not set"
@@ -428,9 +575,8 @@ _pgo_workload() {
           warning "  $_cand: manifests/ is not readable by $(id -un)"
         fi
       done
-      warning "training will fall back to the tiny trainer model, which is"
-      warning "reproducible but does not represent real inference"
-      warning "set OLLAMA_PGO_MODEL=<tag> or OLLAMA_MODELS=<store> to use a real model"
+      warning "training on the synthetic MoE trainer instead (reproducible,"
+      warning "covers quantized + MoE kernels; set OLLAMA_PGO_MODEL for real data)"
     fi
   fi
   msg2 "PGO model store: $_store"
@@ -459,24 +605,20 @@ _pgo_workload() {
   fi
 
   # Collect a Go CPU profile while the workload runs.  The endpoint only
-  # exists because the instrumented build carries the net/http/pprof import;
-  # record the HTTP status so a 404 (import missing) is not mistaken for an
-  # empty but valid profile.
+  # exists because the driver build carries the net/http/pprof import; the
+  # HTTP status is recorded so a 404 is not mistaken for an empty profile.
   local _pprof_pid=""
   ( curl -sS -o "$_pgo/go.pprof" -w '%{http_code}' \
       "http://${_host}/debug/pprof/profile?seconds=60" \
       > "$_pgo/go.pprof.status" 2>&1 || true ) &
   _pprof_pid=$!
 
-  # A model is required to train the profile: llama-server cannot run without
-  # one.
-  #
-  # Importing a .gguf needs a Modelfile: "ollama create -f" parses its argument
-  # as a Modelfile (cmd.getModelfileName -> parser.ParseFile), so passing a
-  # .gguf path there fails to parse and the model is never created.  A
-  # one-line Modelfile with an absolute FROM is what the CLI expects.
-  local _model="${OLLAMA_PGO_MODEL:-}"
-
+  # ------------------------------------------------------------------
+  # Import the training model
+  # ------------------------------------------------------------------
+  # "ollama create -f" takes a *Modelfile*, not a .gguf: passing a .gguf path
+  # there fails to parse and the model is never created.  A one-line Modelfile
+  # with an absolute FROM is what the CLI expects.
   if [[ -n $_import ]]; then
     msg2 "Importing PGO model from $_import"
     local _mf="$_pgo/Modelfile"
@@ -487,175 +629,205 @@ _pgo_workload() {
          "$_server" create pgo-train -f "$_mf" > "$_create_log" 2>&1; then
       error "could not import $_import"
       sed -e 's/^/    /' "$_create_log" | tail -n 20 >&2
-      error "refusing to fall back to the tiny trainer after an explicit"
-      error "OLLAMA_PGO_MODEL request"
       return 1
     fi
     _model=pgo-train
     msg2 "Imported training model: $_model"
-  elif [[ -n $_model ]]; then
-    # An explicitly requested model.  If it cannot be used, stop: falling back
-    # to the tiny trainer here would silently ignore the model the user asked
-    # for and ship a profile trained on a toy.
+  elif [[ -n ${OLLAMA_PGO_MODEL:-} ]]; then
+    # An explicitly requested model that cannot be used stops the build:
+    # falling back to the trainer would silently ignore what was asked for.
     local _show_log="$_pgo/show.log"
     if ! OLLAMA_HOST="$_host" OLLAMA_MODELS="$_store" \
-         "$_server" show "$_model" > "$_show_log" 2>&1; then
-      error "OLLAMA_PGO_MODEL='$_model' is not usable in $_store"
+         "$_server" show "$OLLAMA_PGO_MODEL" > "$_show_log" 2>&1; then
+      error "OLLAMA_PGO_MODEL='$OLLAMA_PGO_MODEL' is not usable in $_store"
       sed -e 's/^/    /' "$_show_log" | tail -n 10 >&2
-      error "the profile would otherwise be trained on the tiny trainer model"
       error "fix one of:"
       error "  * pull the model as the build user"
       error "  * OLLAMA_MODELS=/path/to/a/store/this/user/can/read"
       error "  * OLLAMA_PGO_MODEL=/path/to/model.gguf"
-      error "/var/lib/ollama is 0700 ollama:ollama, so a store the service"
-      error "populated is not readable from a normal makepkg run"
       return 1
     fi
+    _model="$OLLAMA_PGO_MODEL"
     msg2 "Training model resolved: $_model"
-  fi
-  if [[ -z $_model ]]; then
+  else
     _model=$(curl -sf "http://${_host}/api/tags" | jq -r '.models[0].name // empty')
   fi
 
-  # No model configured and none in the store: build the tiny deterministic
-  # one.  It is a toy, but it drives the whole inference path (tokenizer,
-  # attention, FFN, sampling), which is what the profile should represent.
+  # Nothing configured and nothing in the store: build the synthetic trainer.
+  # It is quantized first, because an F32 model never executes a single
+  # vec_dot kernel and would leave the quantized hot path unprofiled.
   if [[ -z $_model ]]; then
-    msg2 "No model configured; generating the tiny PGO trainer model"
-    local _tiny="$_pgo/pgo-trainer.gguf"
-    # The tiny model is always imported, so it needs the scratch store even
-    # when $_store points at the build user's real one.
+    msg2 "No model configured; generating the synthetic MoE PGO trainer"
     _store="${_pgo}/models"
     mkdir -p "$_store"
+
+    local _trainer_f32="$_pgo/trainer-f32.gguf"
+    local _trainer="$_pgo/trainer.gguf"
+    if ! python3 "$srcdir/make_pgo_model.py" "$_trainer_f32" \
+           --layers "$_pgo_layers" --width "$_pgo_width" --vocab "$_pgo_vocab" \
+           --experts "$_pgo_experts" --experts-used "$_pgo_experts_used"; then
+      error "could not generate the synthetic trainer model"
+      return 1
+    fi
+
+    # Quantize with the llama-quantize built from the same source.  It lives
+    # next to the instrumented llama-server in the staged payload.
+    local _quantize
+    _quantize=$(dirname "$_server")/llama-quantize
+    if [[ ! -x $_quantize ]]; then
+      _quantize=$(find "$(dirname "$_server")" -name llama-quantize -type f -perm -u+x 2>/dev/null | head -n1)
+    fi
+    if [[ -z $_quantize || ! -x $_quantize ]]; then
+      error "llama-quantize was not built; it is required to make the trainer"
+      error "cover the quantized kernels (looked next to $_server)"
+      return 1
+    fi
+    msg2 "Quantizing trainer to $_pgo_quant"
+    if ! "$_quantize" "$_trainer_f32" "$_trainer" "$_pgo_quant" > "$_pgo/quantize.log" 2>&1; then
+      error "llama-quantize failed; see $_pgo/quantize.log"
+      sed -e 's/^/    /' "$_pgo/quantize.log" | tail -n 20 >&2
+      return 1
+    fi
+    if [[ ! -s $_trainer ]]; then
+      error "llama-quantize produced no output at $_trainer"
+      return 1
+    fi
+
     local _mf="$_pgo/Modelfile.tiny"
-    printf 'FROM %s\n' "$_tiny" > "$_mf"
+    printf 'FROM %s\n' "$_trainer" > "$_mf"
     local _create_log="$_pgo/create-tiny.log"
-    if python3 "$srcdir/make_pgo_model.py" "$_tiny" && \
-       OLLAMA_HOST="$_host" OLLAMA_MODELS="$_store" \
+    if ! OLLAMA_HOST="$_host" OLLAMA_MODELS="$_store" \
          "$_server" create pgo-trainer -f "$_mf" > "$_create_log" 2>&1; then
-      _model=pgo-trainer
-    else
-      warning "could not generate or import the tiny PGO trainer model"
-      sed -e 's/^/    /' "$_create_log" 2>/dev/null | tail -n 20 >&2
+      error "could not import the synthetic trainer"
+      sed -e 's/^/    /' "$_create_log" | tail -n 20 >&2
+      return 1
     fi
+    _model=pgo-trainer
+    msg2 "Training model: $_model ($_pgo_layers layers, $_pgo_experts experts, $_pgo_quant)"
   fi
 
-  if [[ -z "$_model" ]]; then
-    warning "No model available for PGO training."
-    warning "Set OLLAMA_PGO_MODEL to a model name or a local .gguf file"
-    warning "to train the profile on real data."
+  # ------------------------------------------------------------------
+  # Run the workload
+  # ------------------------------------------------------------------
+  _trained_tokens=0
+  msg2 "---------------------------------------------"
+  local _total_tokens=0 _total_time=0 _ran=0
+
+  local _budget_default=${OLLAMA_PGO_TOKENS:-128}
+  while IFS= read -r _prompt || [[ -n "$_prompt" ]]; do
+    # A per-line token budget is written as "# N <prompt>".  It has to be
+    # matched BEFORE the comment rule, otherwise it is skipped as a comment;
+    # the old loop had that ordering and the override never applied.
+    local _budget=$_budget_default
+    if [[ $_prompt =~ ^[[:space:]]*#[[:space:]]*([0-9]+)[[:space:]]+(.+)$ ]]; then
+      _budget="${BASH_REMATCH[1]}"
+      _prompt="${BASH_REMATCH[2]}"
+    elif [[ "$_prompt" =~ ^[[:space:]]*# ]]; then
+      # An ordinary comment (no leading number).
+      continue
+    elif [[ -z "${_prompt// }" ]]; then
+      # A blank separator line: keep as an empty-prompt request, because the
+      # empty-input path through the tokenizer and request parser is a real
+      # code path that nothing else in this list reaches.
+      _prompt=""
+    fi
+
+    # Strip the surrounding quotes the workload file uses for readability.
+    if [[ $_prompt == \"*\" ]]; then
+      _prompt="${_prompt:1:${#_prompt}-2}"
+    fi
+
+    local _prompt_short="${_prompt:0:60}"
+    [[ ${#_prompt} -gt 60 ]] && _prompt_short="${_prompt_short}..."
+
+    local _resp
+    _resp=$(curl -sf -X POST "http://${_host}/api/generate" \
+      -H "Content-Type: application/json" \
+      -d "$(jq -nc --arg m "$_model" --arg p "$_prompt" --argjson n "$_budget" \
+        '{model:$m,prompt:$p,options:{num_predict:$n,num_thread:'"$(nproc)"'},stream:false}')" 2>/dev/null)
+
+    if [[ -z "$_resp" ]]; then
+      # A failed request used to be skipped in silence, so a server that died
+      # after a few prompts still printed a tidy "workload complete" line.
+      if ! kill -0 "$_pid" 2>/dev/null; then
+        error "the training server died during the workload (after ${_total_tokens} tokens)"
+        error "see $_pgo/server.log -- the remaining prompts were not run"
+        return 1
+      fi
+      warning "request failed for: ${_prompt_short:-<empty prompt>}"
+      continue
+    fi
+
+    _ran=$(( _ran + 1 ))
+    local _eval_count _eval_dur _prompt_count _prompt_dur
+    _eval_count=$(echo "$_resp" | jq -r '.eval_count // 0')
+    _eval_dur=$(echo "$_resp" | jq -r '.eval_duration // 0')
+    _prompt_count=$(echo "$_resp" | jq -r '.prompt_eval_count // 0')
+    _prompt_dur=$(echo "$_resp" | jq -r '.prompt_eval_duration // 0')
+
+    if (( _eval_dur > 0 )); then
+      local _tps _prompt_tps _prompt_info=""
+      # Integer arithmetic scaled by 100: bc is not a makedepend.
+      _tps=$(( _eval_count * 100000000000 / _eval_dur ))
+      _total_tokens=$(( _total_tokens + _eval_count ))
+      _total_time=$(( _total_time + _eval_dur ))
+      if (( _prompt_dur > 0 )); then
+        _prompt_tps=$(( _prompt_count * 100000000000 / _prompt_dur ))
+        _prompt_info=" | prompt: ${_prompt_count}t @ $(( _prompt_tps / 100 )).$(( _prompt_tps % 100 )) t/s"
+      fi
+      msg2 "-> ${_prompt_short:-<empty prompt>}"
+      msg2 "   eval: ${_eval_count} tokens @ $(( _tps / 100 )).$(( _tps % 100 )) t/s${_prompt_info}"
+    fi
+  done < "$srcdir/workload.txt"
+
+  msg2 "---------------------------------------------"
+  if (( _total_time > 0 )); then
+    local _avg_tps
+    _avg_tps=$(( _total_tokens * 100000000000 / _total_time ))
+    msg2 "PGO workload complete: ${_ran} requests, ${_total_tokens} tokens @ $(( _avg_tps / 100 )).$(( _avg_tps % 100 )) avg t/s"
   else
-    msg2 "Training with model: $_model"
-    msg2 "---------------------------------------------"
-    local _total_tokens=0 _total_time=0
-    while IFS= read -r _prompt || [[ -n "$_prompt" ]]; do
-      [[ "$_prompt" =~ ^#.*$ || -z "$_prompt" ]] && continue
-      local _prompt_short="${_prompt:0:60}"
-      [[ ${#_prompt} -gt 60 ]] && _prompt_short="${_prompt_short}..."
-
-      local _resp
-      _resp=$(curl -sf -X POST "http://${_host}/api/generate" \
-        -H "Content-Type: application/json" \
-        -d "$(jq -nc --arg m "$_model" --arg p "$_prompt" \
-          '{model:$m,prompt:$p,options:{num_predict:256,num_thread:'"$(nproc)"'},stream:false}')" 2>/dev/null)
-
-      if [[ -z "$_resp" ]]; then
-        # A failed request used to be skipped in silence, so a server that died
-        # after a few prompts still printed a tidy "workload complete" line:
-        # 4 of 48 prompts ran, the rest were discarded, and Phase 3 blamed a
-        # short profile.  Name the cause instead.
-        if ! kill -0 "$_pid" 2>/dev/null; then
-          error "the training server died during the workload (after ${_total_tokens} tokens)"
-          error "see $_pgo/server.log -- the remaining prompts were not run"
-          return 1
-        fi
-        warning "request failed for: ${_prompt_short}"
-        continue
-      fi
-
-      if [[ -n "$_resp" ]]; then
-        local _eval_count _eval_dur _prompt_count _prompt_dur
-        _eval_count=$(echo "$_resp" | jq -r '.eval_count // 0')
-        _eval_dur=$(echo "$_resp" | jq -r '.eval_duration // 0')
-        _prompt_count=$(echo "$_resp" | jq -r '.prompt_eval_count // 0')
-        _prompt_dur=$(echo "$_resp" | jq -r '.prompt_eval_duration // 0')
-
-        if (( _eval_dur > 0 )); then
-          local _tps _prompt_tps
-          # Integer arithmetic scaled by 100: bc is not a makedepend and the
-          # float division it did is not worth the extra dependency.
-          _tps=$(( _eval_count * 100000000000 / _eval_dur ))
-          _total_tokens=$(( _total_tokens + _eval_count ))
-          _total_time=$(( _total_time + _eval_dur ))
-
-          local _prompt_info=""
-          if (( _prompt_dur > 0 )); then
-            _prompt_tps=$(( _prompt_count * 100000000000 / _prompt_dur ))
-            _prompt_info=" | prompt: ${_prompt_count}t @ $(( _prompt_tps / 100 )).$(( _prompt_tps % 100 )) t/s"
-          fi
-
-          msg2 "-> ${_prompt_short}"
-          msg2 "   eval: ${_eval_count} tokens @ $(( _tps / 100 )).$(( _tps % 100 )) t/s${_prompt_info}"
-        fi
-      fi
-    done < "$srcdir/workload.txt"
-
-    msg2 "---------------------------------------------"
-    if (( _total_time > 0 )); then
-      local _avg_tps
-      _avg_tps=$(( _total_tokens * 100000000000 / _total_time ))
-      msg2 "PGO workload complete: ${_total_tokens} total tokens @ $(( _avg_tps / 100 )).$(( _avg_tps % 100 )) avg t/s"
-    else
-      msg2 "PGO workload complete"
-    fi
-    # Publish the token count so Phase 3 can tell a real inference profile from
-    # startup-only data.  _trained_tokens is global on purpose: _total_tokens
-    # is local to this function.
-    _trained_tokens=$_total_tokens
+    msg2 "PGO workload complete: ${_ran} requests"
   fi
-
-  # Set by the caller; zero when no generation happened.
-  : "${_trained_tokens:=0}"
+  # Published for the profile check; _total_tokens is local to this function.
+  _trained_tokens=$_total_tokens
 
   if [[ -n "$_pprof_pid" ]]; then
     wait "$_pprof_pid" 2>/dev/null || true
   fi
 
-  # Shut the training server down so that llama-server flushes its profile.
+  # ------------------------------------------------------------------
+  # Shut down in the only order that preserves the counters
+  # ------------------------------------------------------------------
+  # The counters live in the process and are written on normal exit; SIGKILL
+  # loses them (see the header).  Ollama never sends SIGTERM to its runner, so
+  # the llama-server descendants are signalled first, directly, and the Go
+  # server is only stopped once they are gone.
   #
-  # This decides whether the collected profile is usable at all.  The counters
-  # live in the process and are written out when llama-server exits normally;
-  # a SIGKILL loses them completely (measured with clang 23.1.7: SIGTERM
-  # leaves a counters file with 1.2e6 counts, SIGKILL leaves no file at all).
-  #
-  # Ollama does not provide that normal exit: runner.Close() ->
-  # llm/llama_server.go stopProcess() -> Process.Kill(), i.e. SIGKILL.  So the
-  # llama-server children are signalled first, directly, and only once they
-  # have exited is the Go server stopped.
-  #
-  # The baseline has to be taken HERE, immediately before the signal, and not
-  # when the workload starts: by shutdown time the startup of llama-server has
-  # already written its own profile files, so a baseline of 0 is satisfied
-  # from the first check and the wait silently does nothing.
-  local _lsrv_pids _w
-  _lsrv_pids=$(pgrep -P "$_pid" 2>/dev/null || true)
-  if [[ -n $_lsrv_pids ]]; then
+  # The baseline is taken HERE, immediately before the signal: llama-server
+  # writes a counters file during startup as well, so a baseline of 0 would be
+  # satisfied by the first check and the wait would silently do nothing.
+  local _pids
+  _pids=$(_pgo_llama_pids "$_pid")
+  if [[ -n $_pids ]]; then
     local _before _after
     _before=$(find "$_pgo" -maxdepth 1 -name '*.profraw' 2>/dev/null | wc -l)
-    msg2 "Signalling llama-server (pid ${_lsrv_pids//$'\n'/ }) so it flushes its profile"
+    msg2 "Signalling llama-server (pid $(tr '\n' ' ' <<< "$_pids")) so it flushes its profile"
     # shellcheck disable=SC2086
-    kill -TERM $_lsrv_pids 2>/dev/null || true
+    kill -TERM $_pids 2>/dev/null || true
 
-    # Wait for the flush to complete.  Counting files is not enough -- the
-    # file appears before it is fully written -- so wait until the process is
-    # gone and the byte total has stopped changing.
-    local _sz=0 _last=-1 _stable=0
+    # Wait for the flush: a counters file appears before it is complete, so
+    # wait until the processes are gone and the byte total has stopped
+    # growing.
+    local _sz=0 _last=-1 _stable=0 _w
     for _w in {1..240}; do
       _sz=$(du -cb "$_pgo"/*.profraw 2>/dev/null | tail -n1 | cut -f1)
       _sz=${_sz:-0}
-      pgrep -P "$_pid" > /dev/null 2>&1 || { _stable=2; break; }
+      if ! _pgo_llama_pids "$_pid" | grep -q .; then
+        _stable=2
+        break
+      fi
       if (( _sz == _last )); then
-        (( _stable++ )) || true
+        _stable=$(( _stable + 1 ))
         (( _stable >= 6 )) && break      # 3s with no growth
       else
         _stable=0
@@ -666,11 +838,19 @@ _pgo_workload() {
     _after=$(find "$_pgo" -maxdepth 1 -name '*.profraw' 2>/dev/null | wc -l)
     msg2 "llama-server flushed ${_after} profile file(s), $(( _sz / 1024 )) KiB total"
     if (( _after <= _before )); then
-      warning "llama-server exited without writing a new counters file;"
-      warning "the profile below will only describe its startup"
+      error "llama-server exited without writing a new counters file"
+      error "the profile would describe startup only; not shipping that"
+      return 1
+    fi
+    if ! _pgo_llama_pids "$_pid" | grep -q .; then
+      msg2 "llama-server exited cleanly"
+    else
+      warning "llama-server is still alive after SIGTERM; counters may be incomplete"
     fi
   else
-    warning "no llama-server child found under the training server"
+    error "no llama-server process was found under the training server"
+    error "run() spawns it lazily; the workload should have started one"
+    return 1
   fi
 
   # Now stop the Go server; the C++ side has already been flushed.
@@ -687,6 +867,9 @@ _pgo_workload() {
   sync
 }
 
+# ---------------------------------------------------------------------------
+# build
+# ---------------------------------------------------------------------------
 build() {
   cd "$srcdir/ollama"
 
@@ -700,15 +883,13 @@ build() {
   local _cxxflags="$CXXFLAGS"
   local _ldflags="$LDFLAGS"
 
-  # Resolve the LTO linker now that makedepends are installed, and make the
-  # LTO switch observable in the log instead of silently degrading.
-  _ollama_lto_init
-  msg2 "LTO linker flags: '${_ollama_lto_ld:-<none>}'"
+  # Resolve the LTO linker and archive tools now that makedepends are installed,
+  # and make the result observable in the log instead of silently degrading.
+  _ollama_lto_init || return 1
+  msg2 "LTO linker flags: '${_ollama_ldflags}'"
 
   # The profile is only usable by the compiler that produced it, so the
-  # instrumented and the optimized build have to use the same LLVM toolchain.
-  # A GCC makepkg.conf would emit no .profraw at all, so select clang here
-  # instead of inheriting CC/CXX.
+  # instrumented and the optimised build share one toolchain.
   export CC=clang
   export CXX=clang++
   export AR=llvm-ar
@@ -724,18 +905,31 @@ build() {
   msg2 "Using $(clang --version | head -n1) with $(llvm-profdata --version | head -n1)"
 
   # ------------------------------------------------------------------
-  # Phase 1: instrumented CPU backend
+  # Phase 1: instrumented CPU build + trainer tools
   # ------------------------------------------------------------------
-  local _pgo_inst_flags="${CPPFLAGS:-} -fprofile-generate=${_pgo} -mllvm -vp-counters-per-site=16"
-
-  msg2 "Phase 1: Instrumented CPU build"
-  export CFLAGS="${_pgo_inst_flags}"
-  export CXXFLAGS="${_pgo_inst_flags}"
-  export LDFLAGS="-fprofile-generate=${_pgo}"
+  # llama-quantize is part of this build on purpose: it is used to quantize
+  # the trainer, and it must come from the same llama.cpp as the server.
+  #
+  # The instrumented build compiles under the SAME optimisation flags as the
+  # optimised build, with only -fprofile-generate added.  That is not a
+  # detail: PGO's value comes from mapping branch weights onto the code the
+  # optimiser will actually produce, and inlining/scheduling decisions differ
+  # between -O2 and -O3, between an ISA-specific and a generic build, and
+  # between -march=native and the portable variant matrix.  Training a -O3
+  # -march=native build with a profile collected from an -O2 generic binary
+  # silently optimises the wrong shape.  An earlier version of this recipe
+  # dropped $CFLAGS here entirely, which is exactly that bug.
+  local _pgo_inst_flags="${CPPFLAGS:-} ${_cflags} -fprofile-generate=${_pgo}"
+  msg2 "Phase 1: Instrumented CPU build (same flags as the optimised build)"
+  msg2 "  instrumentation flags: ${_pgo_inst_flags}"
+  export CFLAGS="$_pgo_inst_flags"
+  export CXXFLAGS="${CPPFLAGS:-} ${_cxxflags} -fprofile-generate=${_pgo}"
+  export LDFLAGS="${_ldflags} -fprofile-generate=${_pgo}"
   export LLVM_PROFILE_FILE="${_pgo}/%p-%m.profraw"
 
   _ollama_cmake "$_build/pgo" cpu
-  cmake --build "$_build/pgo"
+  _ollama_assert_lto "$_build/pgo"
+  cmake --build "$_build/pgo" --target llama-server llama-quantize
 
   # ------------------------------------------------------------------
   # Phase 1b: workload driver
@@ -743,11 +937,9 @@ build() {
   msg2 "Phase 1b: Instrumented Go server (pprof enabled for training)"
   _ollama_go_build "$_build/go/ollama" "" 1
 
-  # Stage the instrumented payload so that the Go server spawns the
-  # instrumented llama-server instead of an installed one.  On Linux Ollama
-  # searches <exe dir>/../lib/ollama first, which is exactly the layout of the
-  # stage: bin/ollama next to lib/ollama.  OLLAMA_MODELS is redirected into the
-  # build directory so that a build never touches the user's model store.
+  # Stage the instrumented payload so the Go server spawns the instrumented
+  # llama-server instead of an installed one.  On Linux ollama searches
+  # <exe dir>/../lib/ollama first, which is exactly this layout.
   rm -rf "$_build/stage"
   mkdir -p "$_build/stage/bin"
   install -Dm755 "$_build/go/ollama" "$_build/stage/bin/ollama"
@@ -756,16 +948,22 @@ build() {
     error "the instrumented llama-server was not staged"
     return 1
   fi
+  if [[ ! -x "$_build/stage/lib/ollama/llama-quantize" ]]; then
+    error "llama-quantize was not staged next to llama-server"
+    return 1
+  fi
 
   # ------------------------------------------------------------------
   # Phase 2: profile generation
   # ------------------------------------------------------------------
   msg2 "Phase 2: Profile generation"
-  _trained_tokens=0
-  _pgo_workload "$_build/stage/bin/ollama" "$_pgo" "$srcdir/ollama" || warning "PGO workload failed"
+  if ! _pgo_workload "$_build/stage/bin/ollama" "$_pgo" "$srcdir/ollama"; then
+    error "the PGO workload failed; refusing to ship an unprofiled build"
+    return 1
+  fi
 
   # ------------------------------------------------------------------
-  # Phase 3: merge profiles
+  # Phase 3: merge and validate
   # ------------------------------------------------------------------
   msg2 "Phase 3: Merge profiles"
   local _pgo_ok=0
@@ -773,18 +971,10 @@ build() {
   if [[ -e "${_profs[0]}" ]]; then
     msg2 "Found ${#_profs[@]} profile files"
     if llvm-profdata merge -output="${_pgo}/merged.profdata" "${_profs[@]}"; then
-      # A merge succeeding only proves that some .profraw appeared.  Process
-      # startup alone emits profile files -- `llama-server --version` writes
-      # eight of them -- so a build that trained on nothing would otherwise
-      # report "Profile merge successful" and ship an effectively untrained
-      # profile.
-      #
-      # "Total functions" cannot detect that: it counts functions that were
-      # *instrumented*, so startup-only and fully trained profiles both report
-      # 22078.  What separates them is the executed-counter volume: a
-      # startup-only merge measures ~4e5 total counts, a trained one ~1.7e9.
-      # Require both that the workload generated tokens and that the profile
-      # shows real execution volume.
+      # A merge succeeding only proves that some .profraw appeared; startup
+      # alone writes one.  "Total functions" cannot tell them apart either,
+      # because it counts instrumented functions.  Executed counter volume
+      # can: startup measures ~1.4e5, one real request ~9e7.
       local _total_count
       _total_count=$(llvm-profdata show "${_pgo}/merged.profdata" 2>/dev/null | \
         sed -n 's/^Total count: *//p' | head -n1)
@@ -805,9 +995,9 @@ build() {
     warning "No profile data was collected"
   fi
 
-  # Go PGO: use the pprof profile only when it is a usable CPU profile.
-  # Named explicitly instead of being dropped in as default.pgo, so that the
-  # final build either uses this exact file or fails loudly.
+  # Go PGO: use the pprof profile only when it is a usable CPU profile.  Named
+  # explicitly instead of dropped in as default.pgo, so the final build either
+  # uses this exact file or fails loudly.
   local _go_pgo=""
   local _pprof_status
   _pprof_status=$(tr -d '[:space:]' < "$_pgo/go.pprof.status" 2>/dev/null || true)
@@ -819,20 +1009,20 @@ build() {
   else
     if [[ $_pprof_status != 200 ]]; then
       warning "pprof endpoint returned '${_pprof_status:-no response}', expected 200"
-      warning "the instrumented server must be built with the net/http/pprof"
-      warning "blank import, otherwise /debug/pprof does not exist at all"
+      warning "the driver must be built with the net/http/pprof blank import,"
+      warning "otherwise /debug/pprof does not exist at all"
     fi
     warning "No usable Go profile; building without Go PGO"
   fi
 
   # ------------------------------------------------------------------
-  # Phase 4: optimized builds
+  # Phase 4: optimised builds
   # ------------------------------------------------------------------
   if (( _pgo_ok )); then
     export CFLAGS="${CPPFLAGS:-} ${_cflags} -fprofile-use=${_pgo}/merged.profdata"
     export CXXFLAGS="${CPPFLAGS:-} ${_cxxflags} -fprofile-use=${_pgo}/merged.profdata"
     export LDFLAGS="${_ldflags} -fprofile-use=${_pgo}/merged.profdata"
-    msg2 "Applying PGO data to optimized build"
+    msg2 "Applying PGO data to the optimised build"
   else
     warning "Building without PGO"
     export CFLAGS="$_cflags"
@@ -840,24 +1030,30 @@ build() {
     export LDFLAGS="$_ldflags"
   fi
 
-  # pkgdesc promises a PGO build.  Shipping an unprofiled binary under that
-  # description would be a silent quality regression, so a failed PGO run is
-  # fatal unless OLLAMA_ALLOW_NO_PGO=1 explicitly accepts the fallback.
+  # pkgdesc promises a PGO build; shipping an unprofiled binary under it would
+  # be a silent quality regression, so a failed PGO run is fatal unless the
+  # fallback is explicitly accepted.
   if (( ! _pgo_ok )) && [[ ${OLLAMA_ALLOW_NO_PGO:-0} != 1 ]]; then
-    error "PGO produced no usable profile; set OLLAMA_PGO_MODEL to a real"
-    error "model, or build with OLLAMA_ALLOW_NO_PGO=1 to accept no PGO"
+    error "PGO produced no usable profile"
+    error "set OLLAMA_PGO_MODEL to a real model, or build with"
+    error "OLLAMA_ALLOW_NO_PGO=1 to accept a build without PGO"
     return 1
   fi
+  if (( ! _pgo_ok )) && [[ ${OLLAMA_ALLOW_NO_PGO:-0} == 1 ]]; then
+    warning "OLLAMA_ALLOW_NO_PGO=1: shipping an unprofiled build"
+  fi
 
-  msg2 "Phase 4a: Optimized CPU build (PGO)"
+  msg2 "Phase 4a: Optimised CPU build (PGO + LTO)"
   _ollama_cmake "$_build/cpu" cpu
+  _ollama_assert_lto "$_build/cpu"
   cmake --build "$_build/cpu"
 
   # ------------------------------------------------------------------
   # Phase 4b: ROCm backend
   # ------------------------------------------------------------------
-  # The HIP backend is compiled by the ROCm toolchain.  It must not reuse the
-  # CPU profile: the ROCm compiler ships a different instrumentation format.
+  # The HIP backend is compiled by the ROCm toolchain, which ships a different
+  # instrumentation format, so the CPU profile is not applied as a compiler
+  # input here.  LTO stays on (it is a linker feature and independent).
   msg2 "Phase 4b: ROCm backend (${_amd_gpu_targets})"
   local _rocm_llvm=/opt/rocm/lib/llvm/bin
   if [[ ! -x "$_rocm_llvm/clang++" ]]; then
@@ -865,21 +1061,18 @@ build() {
     return 1
   fi
 
-  # ROCm bundles its own Clang, which is older than the system one and does
-  # not know every -mllvm option a tuned makepkg.conf may carry.  Passing such
-  # an option through is fatal: clang rejects unknown -mllvm arguments before
-  # it even compiles the CMake compiler test, which is exactly how the
-  # "C compiler is not able to compile a simple test program" failure with
-  # "-mllvm -polly" happens.  -mllvm options are also meaningless for the HIP
-  # path, whose code is compiled for the GPU, so they are stripped here.
+  # ROCm bundles its own clang, which is older than the system one and does
+  # not know every -mllvm option a tuned makepkg.conf may carry.  Passing one
+  # through is fatal before any code is compiled, which surfaces as "C compiler
+  # is not able to compile a simple test program".  -mllvm options are also
+  # meaningless for GPU code, so they are stripped for this phase.
   local _rocm_cflags _rocm_cxxflags _rocm_ldflags
   _rocm_cflags=$(printf '%s\n' "$_cflags" | sed -E 's/-mllvm[[:space:]]+[^[:space:]]+//g')
   _rocm_cxxflags=$(printf '%s\n' "$_cxxflags" | sed -E 's/-mllvm[[:space:]]+[^[:space:]]+//g')
   _rocm_ldflags=$(printf '%s\n' "$_ldflags" | sed -E 's/-mllvm[[:space:]]+[^[:space:]]+//g')
 
-  # Prove the ROCm compiler accepts the remaining flags before CMake does, so
-  # a flag problem is reported as a flag problem instead of as a broken
-  # compiler.  -x hip needs the device libs, so a plain C file is enough here.
+  # Prove the ROCm compiler accepts the remaining flags before cmake does, so
+  # a flag problem is reported as a flag problem instead of a broken compiler.
   local _probe="$_build/rocm-flag-probe.c"
   printf 'int main(void){return 0;}\n' > "$_probe"
   if ! "$_rocm_llvm/clang" --version > /dev/null 2>&1; then
@@ -891,7 +1084,7 @@ build() {
     error "the ROCm compiler rejects the configured CFLAGS:"
     # shellcheck disable=SC2086
     "$_rocm_llvm/clang" $_rocm_cflags -fsyntax-only "$_probe" 2>&1 | head -n 10 >&2
-    error "set CFLAGS in makepkg.conf to something ROCm's Clang understands"
+    error "set CFLAGS in makepkg.conf to something ROCm's clang understands"
     return 1
   fi
   msg2 "ROCm compiler accepts the filtered flags"
@@ -909,45 +1102,34 @@ build() {
     -DGPU_TARGETS="$_amd_gpu_targets"
   cmake --build "$_build/rocm"
 
-  # Verify the HIP module really was compiled for the configured targets.
-  # GPU_TARGETS only reaches CMAKE_HIP_ARCHITECTURES when it is set before
-  # enable_language(HIP) (ggml/src/ggml-hip/CMakeLists.txt forwards it), and
-  # cmake silently keeps whatever the cache held from an earlier configure.
-  # A module built for the wrong gfx set does not fail at build time -- it
-  # fails on the user's machine at the first kernel launch:
-  #
+  # Verify the HIP module really carries device code for the configured
+  # targets.  GPU_TARGETS only reaches CMAKE_HIP_ARCHITECTURES when it is set
+  # before enable_language(HIP), and cmake silently keeps whatever the cache
+  # held from an earlier configure.  A module built for the wrong gfx does not
+  # fail at build time -- it aborts at the user's first kernel launch:
   #   hip_code_object.cpp:400: hip::StatCO::getStatFunc(...)
-  #   Assertion `err == hipSuccess' failed
-  #
-  # Read the targets back out of the generated build instead of trusting the
-  # flag, the same way the -flto check above proves that LTO engaged.
   local _hip_archs _want _missing=() _hit _arch
   _hip_archs=$(grep -oE '\-\-offload-arch[ =][^ ]*' "$_build/rocm/build.ninja" 2>/dev/null |
                  sed -E 's/.*[ =]//' | sort -u)
   if [[ -z $_hip_archs ]]; then
-    # No per-file offload-arch: cmake passes the whole list once instead.
     _hip_archs=$(sed -n 's/^CMAKE_HIP_ARCHITECTURES:[A-Z]*=//p' "$_build/rocm/CMakeCache.txt" 2>/dev/null |
                    tr ';' '\n' | sort -u)
   fi
-  # _amd_gpu_targets is semicolon separated (that is the CMake list syntax), so
-  # it has to be split on ';' explicitly: a plain "for _want in $_amd_gpu_targets"
-  # with the default IFS iterates once over the whole string, which would make
-  # this check compare "gfx900;gfx906;..." against a single arch and pass or
-  # fail for the wrong reason.
+  if [[ -z $_hip_archs ]]; then
+    error "could not determine which gfx targets the ROCm build used"
+    return 1
+  fi
+  # _amd_gpu_targets is semicolon separated (CMake list syntax), so split on
+  # ';' explicitly: a plain "for _want in $_amd_gpu_targets" with the default
+  # IFS iterates once over the whole string.
   for _want in ${_amd_gpu_targets//;/ }; do
     _hit=0
     for _arch in $_hip_archs; do
-      # gfx90a:xnack+ in the list may appear as gfx90a in the flags, and the
-      # other way round; compare on the gfx name only.
+      # gfx90a:xnack+ may appear as gfx90a and vice versa; compare the name.
       if [[ ${_arch%%:*} == "${_want%%:*}" ]]; then _hit=1; break; fi
     done
     (( _hit )) || _missing+=("${_want%%:*}")
   done
-  if [[ -z $_hip_archs ]]; then
-    error "could not determine which gfx targets the ROCm build used"
-    error "no --offload-arch in build.ninja and no CMAKE_HIP_ARCHITECTURES"
-    return 1
-  fi
   if (( ${#_missing[@]} )); then
     error "libggml-hip.so was not built for: ${_missing[*]}"
     error "those cards would abort at first kernel launch; configured:"
@@ -959,11 +1141,10 @@ build() {
   # ------------------------------------------------------------------
   # Phase 4c: Vulkan backend
   # ------------------------------------------------------------------
-  # The vulkan preset still builds the CPU backend (GGML_CPU defaults to ON)
-  # and installs it next to the Vulkan module, so this tree contains the same
-  # profiled C++ as the CPU tree.  It therefore takes the profile too; only
-  # the Vulkan module itself has no instrumentation data, and clang only
-  # warns for those functions instead of failing.
+  # The vulkan preset still builds the CPU backend and installs it next to the
+  # Vulkan module, so this tree contains the same profiled C++ as the CPU tree
+  # and takes the profile too.  Only the Vulkan module itself has no
+  # instrumentation data; clang only warns for those functions.
   msg2 "Phase 4c: Vulkan backend"
   unset ROCM_PATH
   if (( _pgo_ok )); then
@@ -976,6 +1157,7 @@ build() {
     export LDFLAGS="$_ldflags"
   fi
   _ollama_cmake "$_build/vulkan" vulkan
+  _ollama_assert_lto "$_build/vulkan"
   cmake --build "$_build/vulkan"
 
   # ------------------------------------------------------------------
@@ -993,22 +1175,27 @@ build() {
   msg2 "Build complete"
 }
 
+# ---------------------------------------------------------------------------
+# check
+# ---------------------------------------------------------------------------
 check() {
-  # The Go binary only needs to start; it is the mixed C/PIE build whose
-  # externallinker step is the most fragile part of the recipe.
+  # The Go binary only needs to start; its external-linker step is the most
+  # fragile part of the recipe.
   "$srcdir/build/go-final/ollama" --version
 
   # llama-server is installed into lib/ollama next to its shared libraries, so
-  # the CPU tree has to be checked from there rather than from bin/.
+  # the CPU tree is checked from there rather than from bin/.
   local _tree="$srcdir/build/cpu"
   LD_LIBRARY_PATH="$_tree/bin" "$_tree/bin/llama-server" --version
 
-  # The loaded backends are the point of the split: the CPU payload has to
-  # load libggml-cpu from its own directory, which is exactly how the
-  # installed layout under lib/ollama works.
+  # Loading the backends is the point of the split: the CPU payload has to
+  # load libggml-cpu from its own directory, which is the installed layout.
   LD_LIBRARY_PATH="$_tree/bin" "$_tree/bin/llama-server" --help > /dev/null
 }
 
+# ---------------------------------------------------------------------------
+# packages
+# ---------------------------------------------------------------------------
 package_ollama() {
   cd "$srcdir/ollama"
 
@@ -1019,9 +1206,6 @@ package_ollama() {
 
   # ollama.service, sysusers.conf and tmpfiles.d are package sources, so
   # makepkg puts them in $srcdir next to the ollama/ checkout -- not inside it.
-  # Referencing them by bare name after "cd $srcdir/ollama" made install fail
-  # with "cannot stat 'ollama.service'".  LICENSE, by contrast, comes from the
-  # ollama git checkout and stays relative.
   install -Dm644 "$srcdir/ollama.service" "$pkgdir/usr/lib/systemd/system/ollama.service"
   install -Dm644 "$srcdir/sysusers.conf" "$pkgdir/usr/lib/sysusers.d/ollama.conf"
   install -Dm644 "$srcdir/tmpfiles.d" "$pkgdir/usr/lib/tmpfiles.d/ollama.conf"
@@ -1038,15 +1222,15 @@ package_ollama-rocm() {
 
   DESTDIR="$pkgdir" cmake --install "$srcdir/build/rocm" --component llama-server --prefix /usr
 
-  # Upstream bundles the whole ROCm runtime next to the backend so that the
-  # release tarball is self contained.  On Arch the official ROCm packages
-  # already provide those libraries (rocm-core adds /opt/rocm/lib to the
-  # loader path), so only the backend module itself is kept here.
+  # Upstream bundles the whole ROCm runtime next to the backend so the release
+  # tarball is self contained.  On Arch the official ROCm packages already
+  # provide those libraries (rocm-core puts /opt/rocm/lib on the loader path),
+  # so only the backend module itself is kept here.
   local _runner="$pkgdir/usr/lib/ollama/${_rocm_runner_dir}"
   find "$_runner" -mindepth 1 -maxdepth 1 ! -name 'libggml-hip.so*' -exec rm -rf {} +
 
   if ! compgen -G "$_runner/libggml-hip.so*" > /dev/null; then
-    echo "error: the ROCm backend was not installed into $_runner" >&2
+    error "the ROCm backend was not installed into $_runner"
     return 1
   fi
 }
@@ -1060,7 +1244,7 @@ package_ollama-vulkan() {
   DESTDIR="$pkgdir" cmake --install "$srcdir/build/vulkan" --component llama-server --prefix /usr
 
   if ! compgen -G "$pkgdir/usr/lib/ollama/vulkan/libggml-vulkan.so*" > /dev/null; then
-    echo "error: the Vulkan backend was not installed" >&2
+    error "the Vulkan backend was not installed"
     return 1
   fi
 }

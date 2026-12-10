@@ -3,12 +3,29 @@
 
 The Ollama PGO workload needs one model to make llama-server do real work.
 Downloading a multi-gigabyte model during a package build is not acceptable,
-so this script synthesises the smallest GGUF that llama.cpp still runs: a
-2-layer, 64-wide, 1024-token-context Llama model with a tiny Llama-style
-SentencePiece vocabulary.  It is far below any useful model quality, but it
-exercises the whole inference path (tokenizer, graph build, attention, FFN,
-sampling, detokenizer) in a fraction of a second, which is exactly what
-profile-guided optimisation needs.
+so this script synthesises the smallest GGUF that llama.cpp still runs.
+
+Two properties matter far more than model quality, because they decide which
+code the profile actually describes:
+
+* **It must be quantized before training.**  A dense F32 model never executes
+  a single quantization kernel: measured against llama.cpp b12973, an F32
+  trainer executed 0 ``vec_dot`` functions, while the same model quantized to
+  Q4_K_M executed 52 of 56.  A real GGUF model is quantized, so training on
+  F32 leaves the hottest kernels -- the ones PGO exists to optimise -- cold.
+  The PKGBUILD therefore runs llama-quantize on this file before the workload;
+  this script only produces the F32 input for that step.
+
+* **It must be a mixture-of-experts model when the target is one.**  Ollama's
+  real models are increasingly MoE (e.g. gemma4 26B.A4B, 128 experts, 8 used),
+  whose FFN dispatch goes through ``mul_mat_id`` and the per-expert kernels
+  rather than the dense matmul.  A dense trainer leaves that path almost
+  untouched.  ``--experts`` switches every layer to MoE using the exact tensor
+  layout llama.cpp wants (see below), which is what makes expert dispatch part
+  of the profile.
+
+The default shape is deliberately small -- four layers are enough to exercise
+every kernel, and extra size costs build time without improving coverage.
 
 Only the Python standard library is used, so the build environment does not
 need numpy to produce the file.  The GGUF layout follows gguf-py: a header, a
@@ -16,6 +33,20 @@ metadata KV block, and tensor info + data blocks, all little endian.
 
 Usage:
     python3 make_pgo_model.py OUTPUT.gguf [--layers N] [--width N] [--vocab N]
+                                         [--experts N] [--experts-used N]
+
+MoE tensor layout, as loaded by llama.cpp src/models/llama.cpp:
+
+    blk.N.ffn_gate_inp.weight   [n_embd, n_expert]
+    blk.N.ffn_down_exps.weight  [n_ff,   n_embd,   n_expert]
+    blk.N.ffn_up_exps.weight    [n_embd, n_ff,     n_expert]
+
+and -- this is the part that is easy to get wrong -- the expert tensors
+*replace* the dense ffn_gate/ffn_down/ffn_up tensors rather than being added
+to them.  Emitting both makes the loader expect tensors the file does not have
+("done_getting_tensors: wrong number of tensors").  ffn_gate_exps is optional
+upstream; this generator emits only the three required tensors so that the
+file also stays small.
 """
 
 from __future__ import annotations
@@ -147,7 +178,14 @@ def element_count(shape: tuple[int, ...]) -> int:
     return math.prod(shape)
 
 
-def build(path: Path, layers: int, width: int, vocab: int) -> int:
+def build(
+    path: Path,
+    layers: int,
+    width: int,
+    vocab: int,
+    experts: int = 0,
+    experts_used: int = 0,
+) -> int:
     heads = max(1, width // 16)
     ffn = width * 2
     context = 2048
@@ -165,10 +203,23 @@ def build(path: Path, layers: int, width: int, vocab: int) -> int:
             (prefix + "attn_v.weight", (width, width)),
             (prefix + "attn_output.weight", (width, width)),
             (prefix + "ffn_norm.weight", (width,)),
-            (prefix + "ffn_gate.weight", (width, ffn)),
-            (prefix + "ffn_down.weight", (ffn, width)),
-            (prefix + "ffn_up.weight", (width, ffn)),
         ]
+        if experts:
+            # MoE layer.  The expert tensors REPLACE the dense FFN, matching
+            # llama.cpp's own tensor creation when n_expert > 0; emitting both
+            # sets makes the loader reject the file.  The down projection is
+            # [n_ff, n_embd, n_expert], not the other way round.
+            tensors += [
+                (prefix + "ffn_gate_inp.weight", (width, experts)),
+                (prefix + "ffn_down_exps.weight", (ffn, width, experts)),
+                (prefix + "ffn_up_exps.weight", (width, ffn, experts)),
+            ]
+        else:
+            tensors += [
+                (prefix + "ffn_gate.weight", (width, ffn)),
+                (prefix + "ffn_down.weight", (ffn, width)),
+                (prefix + "ffn_up.weight", (width, ffn)),
+            ]
     tensors.append(("output_norm.weight", (width,)))
     tensors.append(("output.weight", (width, vocab)))
 
@@ -193,8 +244,13 @@ def build(path: Path, layers: int, width: int, vocab: int) -> int:
 
     kv = Writer()
     kv.kv_string("general.architecture", "llama")
-    kv.kv_string("general.name", "lccc-pgo-trainer")
-    kv.kv_string("general.description", "Tiny model built for Ollama PGO training")
+    kv.kv_string("general.name", "ollama-pgo-trainer")
+    kv.kv_string(
+        "general.description",
+        "Tiny {} model built for Ollama PGO training".format(
+            "MoE" if experts else "dense"
+        ),
+    )
     kv.kv_string("general.author", "archpkgbuilds")
     kv.kv_u32("general.file_type", GGML_FTYPE_MOSTLY_F16)
     kv.kv_u32("general.quantization_version", 2)
@@ -203,6 +259,12 @@ def build(path: Path, layers: int, width: int, vocab: int) -> int:
     kv.kv_u32("llama.embedding_length", width)
     kv.kv_u32("llama.block_count", layers)
     kv.kv_u32("llama.feed_forward_length", ffn)
+    if experts:
+        # llama.expert_count alone is not enough: llama.cpp reads
+        # llama.expert_used_count for the top-k routing, and a value of zero
+        # makes the model unusable.
+        kv.kv_u32("llama.expert_count", experts)
+        kv.kv_u32("llama.expert_used_count", experts_used or max(1, experts // 8))
     kv.kv_u32("llama.attention.head_count", heads)
     kv.kv_u32("llama.attention.head_count_kv", heads)
     kv.kv_f32("llama.attention.layer_norm_rms_epsilon", 1e-5)
@@ -244,9 +306,38 @@ def main() -> int:
     parser.add_argument("--layers", type=int, default=2)
     parser.add_argument("--width", type=int, default=64)
     parser.add_argument("--vocab", type=int, default=512)
+    parser.add_argument(
+        "--experts",
+        type=int,
+        default=0,
+        help="experts per layer; 0 builds a dense model (default: 0)",
+    )
+    parser.add_argument(
+        "--experts-used",
+        type=int,
+        default=0,
+        help="experts activated per token; defaults to experts/8",
+    )
     args = parser.parse_args()
-    size = build(args.output, args.layers, args.width, args.vocab)
-    print(f"[make_pgo_model] wrote {args.output} ({size} bytes, {args.layers} layers, width {args.width}, vocab {args.vocab})")
+    if args.experts and not args.experts_used:
+        args.experts_used = max(1, args.experts // 8)
+    if args.experts_used and not args.experts:
+        parser.error("--experts-used requires --experts")
+    if args.experts_used > args.experts:
+        parser.error("--experts-used cannot exceed --experts")
+    size = build(
+        args.output,
+        args.layers,
+        args.width,
+        args.vocab,
+        args.experts,
+        args.experts_used,
+    )
+    shape = "dense" if not args.experts else f"MoE {args.experts}x{args.experts_used}"
+    print(
+        f"[make_pgo_model] wrote {args.output} ({size} bytes, {args.layers} layers, "
+        f"width {args.width}, vocab {args.vocab}, {shape})"
+    )
     return 0
 
 
