@@ -361,6 +361,11 @@ _pgo_workload() {
   local _pgo="$2"
   local _workdir="$3"
 
+  # How many profile files already exist before the server starts, so the
+  # shutdown path can wait for the *new* ones instead of guessing a delay.
+  local _profraw_before
+  _profraw_before=$(find "$_pgo" -maxdepth 1 -name '*.profraw' 2>/dev/null | wc -l)
+
   local _port _host
   _port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("",0)); print(s.getsockname()[1]); s.close()')
   _host="127.0.0.1:${_port}"
@@ -437,7 +442,8 @@ _pgo_workload() {
 
   ( cd "$_workdir" && \
     OLLAMA_HOST="$_host" OLLAMA_MODELS="$_store" \
-    "$_server" serve > "$_pgo/server.log" 2>&1 ) &
+    OLLAMA_KEEP_ALIVE=-1 \
+    exec "$_server" serve > "$_pgo/server.log" 2>&1 ) &
   local _pid=$!
 
   local _ready=0 _i
@@ -606,15 +612,61 @@ _pgo_workload() {
     wait "$_pprof_pid" 2>/dev/null || true
   fi
 
+  # Shut the training server down so that llama-server flushes its profile.
+  #
+  # This is the part that decides whether the collected profile is usable at
+  # all.  The profile counters live in the process and are written out when
+  # llama-server exits normally; a SIGKILL loses them completely (measured
+  # with clang 23.1.7: SIGTERM leaves a 360 byte counters file with 1.2e6
+  # counts, SIGKILL leaves no file at all).
+  #
+  # Ollama does not provide that normal exit: the scheduler stops the runner
+  # with runner.Close() -> llm/llama_server.go stopProcess() -> Process.Kill(),
+  # i.e. SIGKILL, and never sends SIGTERM.  Terminating only the Go server
+  # therefore throws the entire trained profile away, which is exactly what
+  # happened: 12202 generated tokens and a merged profile with 229751 counts.
+  #
+  # So the llama-server children are signalled first, directly, and only once
+  # they have flushed is the Go server stopped.  "exec" above makes $! the Go
+  # server itself rather than a wrapper subshell, so the process tree below it
+  # is the real one.
+  local _lsrv_pids _w
+  _lsrv_pids=$(pgrep -P "$_pid" 2>/dev/null || true)
+  if [[ -n $_lsrv_pids ]]; then
+    msg2 "Signalling llama-server (pid ${_lsrv_pids//$'\n'/ }) so it flushes its profile"
+    # shellcheck disable=SC2086
+    kill -TERM $_lsrv_pids 2>/dev/null || true
+    # Wait for the counters files to actually appear; the flush happens on the
+    # way out and is not instantaneous for a large instrumented binary.
+    local _now=0
+    for _w in {1..120}; do
+      _now=$(find "$_pgo" -maxdepth 1 -name '*.profraw' 2>/dev/null | wc -l)
+      (( _now > _profraw_before )) && break
+      sleep 0.5
+    done
+  fi
+
+  # Now stop the Go server.  It has nothing left to flush of its own for the
+  # C++ side, but the pprof collector and the scheduler still need to wind down.
   if kill -0 $_pid 2>/dev/null; then
     kill -TERM $_pid 2>/dev/null || true
-    local _t=20
+    local _t=120
     while (( _t-- > 0 )) && kill -0 $_pid 2>/dev/null; do sleep 0.5; done
-    kill -9 $_pid 2>/dev/null || true
+    if kill -0 $_pid 2>/dev/null; then
+      warning "the training server ignored SIGTERM for 60s; killing it"
+      kill -9 $_pid 2>/dev/null || true
+    fi
   fi
   wait $_pid 2>/dev/null || true
+
+  # Give any remaining counters file time to land before Phase 3 globs.
+  local _now=${_now:-0}
+  for _w in {1..40}; do
+    _now=$(find "$_pgo" -maxdepth 1 -name '*.profraw' 2>/dev/null | wc -l)
+    (( _now > _profraw_before )) && break
+    sleep 0.5
+  done
   sync
-  sleep 2
 }
 
 build() {
