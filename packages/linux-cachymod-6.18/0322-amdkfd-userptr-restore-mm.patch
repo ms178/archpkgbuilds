@@ -1,0 +1,124 @@
+From c25fb4bfe731496ac6a6e861767bd5440581cf65 Mon Sep 17 00:00:00 2001
+From: Rebase Bot <rebase@localhost>
+Date: Thu, 10 Dec 2026 23:53:20 +0000
+Subject: [PATCH] drm/amdkfd: restore userptr evictions through the process mm
+
+amdgpu_amdkfd_restore_userptr_worker() found the mm with
+get_pid_task(process_info->pid) followed by get_task_mm(). pid is the
+group leader. When the leader thread exits while other threads of the
+process keep running, its ->mm is NULL. The worker then returns early,
+the evicted BOs are never revalidated, and the user queues stay
+suspended.
+
+Keep the mm of the creating process in process_info (mmgrab, released
+in amdgpu_amdkfd_gpuvm_destroy_cb) and take an mm_users reference with
+mmget_not_zero() in the worker. That fails only when the address space
+is gone, which is the case the worker already returned for. The
+debug-vm userptr fault signal finds the kfd_process by the same mm.
+
+The eviction fence already holds its mm by pointer (mmgrab in
+amdgpu_amdkfd_fence_create), so this follows an existing pattern.
+---
+ drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.h    |  7 ++++++
+ .../gpu/drm/amd/amdgpu/amdgpu_amdkfd_gpuvm.c  | 24 ++++++++++---------
+ 2 files changed, 20 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.h
+index 7aa5b22ed..cc546df5a 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.h
+@@ -157,6 +157,13 @@ struct amdkfd_process_info {
+ 	uint32_t evicted_bos;
+ 	struct delayed_work restore_userptr_work;
+ 	struct pid *pid;
++	/*
++	 * mm of the process that created this info, with an mm_count
++	 * reference. Used to find the process from the restore worker.
++	 * Do not derive it from pid: the group leader may exit while the
++	 * process keeps running, and then its mm is NULL.
++	 */
++	struct mm_struct *mm;
+ 	bool block_mmu_notifications;
+ };
+ 
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd_gpuvm.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd_gpuvm.c
+index 31ca00f73..90921cd6f 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd_gpuvm.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd_gpuvm.c
+@@ -1487,6 +1487,8 @@ static int init_kfd_vm(struct amdgpu_vm *vm, void **process_info,
+ 		}
+ 
+ 		info->pid = get_task_pid(current->group_leader, PIDTYPE_PID);
++		info->mm = current->mm;
++		mmgrab(info->mm);
+ 		INIT_DELAYED_WORK(&info->restore_userptr_work,
+ 				  amdgpu_amdkfd_restore_userptr_worker);
+ 
+@@ -1541,6 +1543,7 @@ static int init_kfd_vm(struct amdgpu_vm *vm, void **process_info,
+ 		dma_fence_put(&info->eviction_fence->base);
+ 		*process_info = NULL;
+ 		put_pid(info->pid);
++		mmdrop(info->mm);
+ create_evict_fence_fail:
+ 		mutex_destroy(&info->lock);
+ 		mutex_destroy(&info->notifier_lock);
+@@ -1668,6 +1671,7 @@ void amdgpu_amdkfd_gpuvm_destroy_cb(struct amdgpu_device *adev,
+ 		dma_fence_put(&process_info->eviction_fence->base);
+ 		cancel_delayed_work_sync(&process_info->restore_userptr_work);
+ 		put_pid(process_info->pid);
++		mmdrop(process_info->mm);
+ 		mutex_destroy(&process_info->lock);
+ 		mutex_destroy(&process_info->notifier_lock);
+ 		kfree(process_info);
+@@ -2705,7 +2709,7 @@ static int update_invalid_user_pages(struct amdkfd_process_info *process_info,
+ 								pid_nr(process_info->pid), mem->va);
+ 
+ 				// Send GPU VM fault to user space
+-				p = kfd_lookup_process_by_pid(process_info->pid);
++				p = kfd_lookup_process_by_mm(process_info->mm);
+ 				if (p) {
+ 					kfd_signal_vm_fault_event_with_userptr(p, mem->va);
+ 					kfd_unref_process(p);
+@@ -2890,7 +2894,6 @@ static void amdgpu_amdkfd_restore_userptr_worker(struct work_struct *work)
+ 	struct amdkfd_process_info *process_info =
+ 		container_of(dwork, struct amdkfd_process_info,
+ 			     restore_userptr_work);
+-	struct task_struct *usertask;
+ 	struct mm_struct *mm;
+ 	uint32_t evicted_bos;
+ 	int ret;
+@@ -2901,15 +2904,15 @@ static void amdgpu_amdkfd_restore_userptr_worker(struct work_struct *work)
+ 	if (!evicted_bos)
+ 		return;
+ 
+-	/* Reference task and mm in case of concurrent process termination */
+-	usertask = get_pid_task(process_info->pid, PIDTYPE_PID);
+-	if (!usertask)
+-		return;
+-	mm = get_task_mm(usertask);
+-	if (!mm) {
+-		put_task_struct(usertask);
++	/*
++	 * Pin the address space. mmget_not_zero() fails only after the process
++	 * has exited. The group leader is not used for this: it can exit while
++	 * the process keeps running, and then its mm is NULL and the eviction
++	 * would never be restored.
++	 */
++	mm = process_info->mm;
++	if (!mmget_not_zero(mm))
+ 		return;
+-	}
+ 
+ 	mutex_lock(&process_info->lock);
+ 
+@@ -2967,7 +2970,6 @@ static void amdgpu_amdkfd_restore_userptr_worker(struct work_struct *work)
+ 		kfd_smi_event_queue_restore_rescheduled(mm);
+ 	}
+ 	mmput(mm);
+-	put_task_struct(usertask);
+ }
+ 
+ static void replace_eviction_fence(struct dma_fence __rcu **ef,
+-- 
+2.47.3
+

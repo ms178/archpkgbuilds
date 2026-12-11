@@ -1,0 +1,119 @@
+From bc7abd6ed9baee112063a23667dcd91ea6394236 Mon Sep 17 00:00:00 2001
+From: Rebase Bot <rebase@localhost>
+Date: Thu, 10 Dec 2026 23:54:14 +0000
+Subject: [PATCH] drm/amdgpu: pin the userptr owner mm at registration
+
+amdgpu_ttm_tt_get_usermm() returned gtt->usertask->mm, where usertask
+is current->group_leader taken at set_userptr() time. The predicate
+"this BO is a userptr" was therefore answered by "the group leader's
+->mm is non-NULL". When the leader thread exits while the process
+lives on, ->mm is NULL and the check silently changes meaning for
+every userptr BO of that process:
+
+- amdgpu_gem_object_open() and amdgpu_bo_list / amdgpu_cs skip the
+  "userptr is owned by another mm" check, so a userptr BO shared with
+  a fork child through the DRM fd can be used from the wrong mm;
+- amdgpu_dma_buf_export(), amdgpu_bo_pin(), GEM mmap and OP_SET_PLACEMENT
+  stop refusing userptr BOs;
+- amdgpu_vm sends userptr BOs down the non-userptr invalidation path;
+- the KFD map and dmamap paths treat userptr BOs as regular BOs.
+
+Record the owner once, at registration: gtt->usermm = current->mm with
+mmgrab(), released with mmdrop() when the ttm_tt is destroyed. The mm is
+the one amdgpu_hmm_register() registers the notifier with. The mm_count
+reference keeps the pointer valid for comparisons without pinning the
+address space (mm_users is not touched). A kernel thread has no mm and
+is refused with -EINVAL.
+
+For a process whose group leader is alive, the returned pointer is the
+same as before, so the behaviour is unchanged in that case.
+---
+ drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.c | 38 ++++++++++++++++---------
+ 1 file changed, 24 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.c
+index b7bb4ed86..a8a3a4ed8 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.c
+@@ -762,7 +762,13 @@ struct amdgpu_ttm_tt {
+ 	struct drm_gem_object	*gobj;
+ 	u64			offset;
+ 	uint64_t		userptr;
+-	struct task_struct	*usertask;
++	/*
++	 * mm that owns the userptr, with an mm_count reference. Set from
++	 * current->mm at registration, the same mm amdgpu_hmm_register() uses.
++	 * Do not derive it from the group leader: its ->mm is NULL once that
++	 * thread exits, while the process and its mm are still alive.
++	 */
++	struct mm_struct	*usermm;
+ 	uint32_t		userflags;
+ 	bool			bound;
+ 	int32_t			pool_id;
+@@ -1183,8 +1189,8 @@ static void amdgpu_ttm_backend_destroy(struct ttm_device *bdev,
+ {
+ 	struct amdgpu_ttm_tt *gtt = ttm_to_amdgpu_ttm_tt(ttm);
+ 
+-	if (gtt->usertask)
+-		put_task_struct(gtt->usertask);
++	if (gtt->usermm)
++		mmdrop(gtt->usermm);
+ 
+ 	ttm_tt_fini(&gtt->ttm);
+ 	kfree(gtt);
+@@ -1337,15 +1343,19 @@ int amdgpu_ttm_tt_get_userptr(const struct ttm_buffer_object *tbo,
+  * @addr:  The address in the current tasks VM space to use
+  * @flags: Requirements of userptr object.
+  *
+- * Called by amdgpu_gem_userptr_ioctl() and kfd_ioctl_alloc_memory_of_gpu() to
+- * bind userptr pages to current task and by kfd_ioctl_acquire_vm() to
+- * initialize GPU VM for a KFD process.
++ * Called by amdgpu_gem_userptr_ioctl() and by the KFD alloc path
++ * (init_user_pages()) to bind userptr pages to the current process. Must
++ * run in process context, from an ioctl.
+  */
+ int amdgpu_ttm_tt_set_userptr(struct ttm_buffer_object *bo,
+ 			      uint64_t addr, uint32_t flags)
+ {
+ 	struct amdgpu_ttm_tt *gtt;
+ 
++	/* The owning mm is taken from current; a kernel thread has none. */
++	if (unlikely(!current->mm))
++		return -EINVAL;
++
+ 	if (!bo->ttm) {
+ 		/* TODO: We want a separate TTM object type for userptrs */
+ 		bo->ttm = amdgpu_ttm_tt_create(bo, 0);
+@@ -1360,10 +1370,13 @@ int amdgpu_ttm_tt_set_userptr(struct ttm_buffer_object *bo,
+ 	gtt->userptr = addr;
+ 	gtt->userflags = flags;
+ 
+-	if (gtt->usertask)
+-		put_task_struct(gtt->usertask);
+-	gtt->usertask = current->group_leader;
+-	get_task_struct(gtt->usertask);
++	/* Pin the owning mm by mm_count. Userptr is only set from a process
++	 * context (ioctl), so current->mm is valid here.
++	 */
++	if (gtt->usermm)
++		mmdrop(gtt->usermm);
++	gtt->usermm = current->mm;
++	mmgrab(gtt->usermm);
+ 
+ 	return 0;
+ }
+@@ -1383,10 +1396,7 @@ struct mm_struct *amdgpu_ttm_tt_get_usermm(struct ttm_tt *ttm)
+ 	if (gtt == NULL)
+ 		return NULL;
+ 
+-	if (gtt->usertask == NULL)
+-		return NULL;
+-
+-	return gtt->usertask->mm;
++	return gtt->usermm;
+ }
+ 
+ /*
+-- 
+2.47.3
+
