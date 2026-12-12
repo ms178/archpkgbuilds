@@ -1,6 +1,21 @@
+# fish — PGO-optimized build for CachyOS (Clang/LLVM toolchain, fully self-contained)
+#
+# Two-pass profile-guided optimization:
+#   pass 1 — instrumented Release build; training workload = upstream test
+#            suite + a realistic interactive workload (config startup,
+#            completions, git prompts, function-library parsing/indenting,
+#            heavy scripting, broad builtin/variable/glob/job coverage)
+#   pass 2 — optimized Release build consuming the merged profile
+# Clang + LLD drive the Rust link (fish 4.9.x's binary is pure Rust).
+#
+# Fix (inlined, no external patch file): fish 4.9.3's cmake/Install.cmake uses
+# the invalid `install(SCRIPT CODE ...)` signature — SCRIPT expects a script
+# *file* as its single argument. CMake >= 4 hard-fails at configure time with
+# "install SCRIPT given invalid argument: SCRIPT: missing required value".
+# Replaced with `install(CODE ...)`, the same fix fish adopted on master.
 pkgname=fish
 pkgver=4.9.3
-pkgrel=3.1
+pkgrel=4.1
 pkgdesc='Smart and user friendly shell intended mostly for interactive use (PGO-optimized)'
 url='https://fishshell.com/'
 arch=('x86_64')
@@ -11,6 +26,7 @@ optdepends=(
   'pkgfile: command-not-found hook'
 )
 makedepends=('git' 'cmake' 'python-sphinx' 'rust' 'llvm' 'clang' 'lld')
+checkdepends=('expect' 'procps-ng' 'python-pexpect')
 install=fish.install
 backup=(etc/fish/config.fish)
 source=("${pkgname}::git+https://github.com/fish-shell/fish-shell#tag=${pkgver}?signed")
@@ -20,425 +36,368 @@ sha256sums=('SKIP')
 prepare() {
   cd "${pkgname}"
 
-  # CMake 4.5 rejects `install(SCRIPT CODE ...)`; the intended form is `install(CODE ...)`
-  sed -i 's/install(SCRIPT CODE/install(CODE/' cmake/Install.cmake
+  # ============ CMake 4.x fix: install(SCRIPT CODE ...) -> install(CODE ...) ============
+  # Idempotent: skip if the tree is already fixed.
+  if grep -q 'install(SCRIPT CODE' cmake/Install.cmake; then
+    patch -p1 <<'PATCH_EOF'
+diff --git a/cmake/Install.cmake b/cmake/Install.cmake
+index 37c2ebe..d9d5625 100644
+--- a/cmake/Install.cmake
++++ b/cmake/Install.cmake
+@@ -71,7 +71,7 @@ function(FISH_TRY_CREATE_DIRS)
+         else()
+             set(abs_dir "\$ENV{DESTDIR}${dir}")
+         endif()
+-        install(SCRIPT CODE "
++        install(CODE "
+             EXECUTE_PROCESS(COMMAND mkdir -p ${abs_dir} OUTPUT_QUIET ERROR_QUIET)
+             execute_process(COMMAND chmod 755 ${abs_dir} OUTPUT_QUIET ERROR_QUIET)
+         ")
+PATCH_EOF
+    grep -q 'install(CODE "' cmake/Install.cmake || {
+      echo "ERROR: could not apply the install(SCRIPT CODE) -> install(CODE) fix"
+      exit 1
+    }
+  fi
+
   # keep `fish --version` at the release version instead of "4.x.y-dirty"
-  git update-index --assume-unchanged cmake/Install.cmake
+  # (covers every file modified below)
+  git update-index --assume-unchanged cmake/Install.cmake Cargo.toml crates/xtask/Cargo.toml src/fds.rs
 
-  # Production-representative training workload
-  cat > pgo-training.fish << 'EOF'
-#!/usr/bin/env fish
+  # ============ Flaky unit-test fix: fd-number-reuse race (inlined) ============
+  # src/fds.rs::test_borrowed_fd_file_does_not_close asserts fcntl(fd, F_GETFD)
+  # < 0 after dropping the File. Unit tests run in parallel threads in one
+  # process, so once the fd is closed the kernel can hand the same fd number to
+  # another test thread opening a file at that instant and the assertion fails
+  # spuriously. Rewrite the check to verify closure by file identity (dev+ino
+  # via fstat) instead of by the raw fd number.
+  if grep -q 'assert!(flags < 0);' src/fds.rs; then
+    patch -p1 <<'FDSP_EOF'
+diff --git a/src/fds.rs b/src/fds.rs
+index 30b99cb..ee3b734 100644
+--- a/src/fds.rs
++++ b/src/fds.rs
+@@ -362,8 +362,27 @@ fn test_borrowed_fd_file_does_not_close() {
+         drop(borrowed);
+         let flags = unsafe { libc::fcntl(fd, libc::F_GETFD, 0) };
+         assert!(flags >= 0);
++        // Record the file's identity before closing it: after `drop(file)` closes
++        // the fd, the kernel may hand the same fd number to another thread running
++        // tests in parallel, so `fcntl(fd, F_GETFD) < 0` races with fd allocation.
++        // Verify closure by identity instead: the number must no longer refer to
++        // this file.
++        let mut orig_stat: libc::stat = unsafe { std::mem::zeroed() };
++        assert_eq!(unsafe { libc::fstat(fd, &mut orig_stat) }, 0);
+         drop(file);
+-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD, 0) };
+-        assert!(flags < 0);
++        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
++        let res = unsafe { libc::fstat(fd, &mut stat) };
++        if res == 0 {
++            // fd number reused by another thread: it must now refer to a different file
++            assert_ne!(
++                (stat.st_dev, stat.st_ino),
++                (orig_stat.st_dev, orig_stat.st_ino),
++                "fd {} still refers to the dropped file",
++                fd,
++            );
++        } else {
++            assert_eq!(res, -1);
++            assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
++        }
+     }
+ }
+FDSP_EOF
+    grep -q 'Verify closure by identity instead' src/fds.rs || {
+      echo "ERROR: could not apply the fd-reuse race fix to src/fds.rs"
+      exit 1
+    }
+  fi
 
-function run_test_section
-    set -l name $argv[1]
-    echo "==== $name ====" >&2
-    eval $argv[2..-1] 2>/dev/null
+  # ============ Cargo manifest warning fixes (inlined) ============
+  # fish 4.9.3 ships two unused workspace dependencies and an xtask crate
+  # that doesn't inherit workspace lints; cargo warns about all three.
+  # Remove/fix them at the source instead of suppressing the warnings.
+  sed -i '\|^fish-localization-extraction = { path = "crates/localization-extraction" }$|d' Cargo.toml
+  sed -i '\|^regex = "1.12.3"$|d' Cargo.toml
+  grep -q '^fish-localization-extraction = ' Cargo.toml && {
+    echo "ERROR: could not remove unused workspace dep fish-localization-extraction"
+    exit 1
+  }
+  grep -q '^regex = ' Cargo.toml && {
+    echo "ERROR: could not remove unused workspace dep regex"
+    exit 1
+  }
+  grep -q '^\[lints\]' crates/xtask/Cargo.toml || \
+    printf '\n[lints]\nworkspace = true\n' >> crates/xtask/Cargo.toml
+  grep -q '^\[lints\]' crates/xtask/Cargo.toml || {
+    echo "ERROR: could not add [lints] inheritance to crates/xtask/Cargo.toml"
+    exit 1
+  }
+
+  # ============ PGO training workload (inlined) ============
+  # Usage: fish --no-config pgo-training.fish <fish-binary> <fish-source-dir> <scratch-dir>
+  # Union of the best coverage: interactive startup with a config, completions
+  # (what <TAB> runs), prompts including the git prompt, parsing/indenting of
+  # fish's function library, heavy everyday scripting, plus broad builtin,
+  # variable, glob, control-flow, job-control and error-handling coverage.
+  cat > pgo-training.fish <<'FISH_EOF'
+set -l fish $argv[1]
+set -l src $argv[2]
+set -l T $argv[3]
+rm -rf $T; mkdir -p $T/config/fish/conf.d $T/data $T/home
+set -gx XDG_CONFIG_HOME $T/config
+set -gx XDG_DATA_HOME $T/data
+set -gx HOME $T/home
+set -gx GIT_OPTIONAL_LOCKS 0
+
+# 1) interactive startup with a typical user config
+printf '%s\n' \
+    'set -g fish_greeting' \
+    'abbr -a gs git status; abbr -a gco git checkout; abbr -a ll ls -lah' \
+    'alias la "ls -A"' \
+    'set -gx EDITOR nano; fish_add_path -g /usr/local/bin' \
+    'function mkcd; mkdir -p $argv[1]; and cd $argv[1]; end' \
+    'if status is-interactive; set -g fish_color_command blue; end' >$T/config/fish/config.fish
+for i in (seq 15)
+    $fish -i -c 'fish_prompt >/dev/null; fish_right_prompt >/dev/null; abbr --list >/dev/null' </dev/null >/dev/null 2>&1
 end
 
-# ============ CORE SHELL OPERATIONS ============
-run_test_section "Builtins & Commands" '
+# 2) completions: load and run completion scripts (A-L), like pressing <TAB>
+$fish -c '
+    set -l n 0
+    for f in (string match -r "/[a-l][^/]*\\.fish$" -- '$src'/share/completions/*.fish)
+        set -l cmd (string replace -r ".fish$" "" -- (path basename $f))
+        complete -C "$cmd -" >/dev/null 2>&1
+        complete -C "$cmd --" >/dev/null 2>&1
+        complete -C "$cmd " >/dev/null 2>&1
+        set n (math $n + 1)
+    end
+    complete -C "ls /usr/" >/dev/null; complete -C "cd ../" >/dev/null
+    complete -C "set fish_" >/dev/null; complete -C "functions __fish_" >/dev/null
+' >/dev/null 2>&1
+
+# 3) prompts in a git repository (fish_git_prompt runs a lot of fish code)
+cd $src
+$fish -c '
+    set -g __fish_git_prompt_showdirtystate 1
+    set -g __fish_git_prompt_showuntrackedfiles 1
+    set -g __fish_git_prompt_showupstream auto
+    set -g __fish_git_prompt_showstashstate 1
+    for i in (seq 20)
+        fish_git_prompt >/dev/null; fish_prompt >/dev/null; fish_vcs_prompt >/dev/null
+    end
+    for p in (fish_config prompt list 2>/dev/null)[1..8]
+        fish_config prompt choose $p 2>/dev/null; and fish_prompt >/dev/null
+    end
+' >/dev/null 2>&1
+cd $T
+
+# 4) parsing and indenting fish's own function library
+for f in $src/share/functions/*.fish
+    $fish -n $f 2>/dev/null
+end
+$fish -c 'for f in '$src'/share/functions/*.fish; fish_indent <$f >/dev/null; end' 2>/dev/null
+
+# 5) everyday scripting with builtins
+$fish -c '
+    set -l words
+    for line in (string split \n -- (cat '$src'/README.rst '$src'/CHANGELOG.rst))
+        for w in (string split " " -- $line)
+            set -l w (string lower -- (string trim -c ".,:;()`*" -- $w))
+            test -n "$w"; and set -a words $w
+        end
+    end
+    set -l uniq (printf "%s\n" $words | sort -u)
+    for w in $uniq[1..2000]
+        string match -q -r "^[a-z]+$" -- $w; and string length -- $w >/dev/null
+        string replace -a e E -- $w >/dev/null; string sub -s 2 -l 3 -- $w >/dev/null
+        string pad -w 20 -- $w >/dev/null; string escape -- "$w ! \$" >/dev/null
+        contains -- $w $uniq[1..50]; and set -l found 1
+    end
+    string join , -- $uniq[1..500] | string split , | count >/dev/null
+    for p in (path filter -f '$src'/src/*.rs)
+        path basename -- $p >/dev/null; path change-extension txt -- $p >/dev/null
+    end
+    function fib; if test $argv[1] -lt 2; echo $argv[1]; return; end
+        math (fib (math $argv[1] - 1)) + (fib (math $argv[1] - 2)); end
+    fib 15 >/dev/null
+    function opts; argparse h/help "n/name=" "c/count=!_validate_int" -- $argv; or return; echo $_flag_name; end
+    for i in (seq 500); opts -n x -c $i a b >/dev/null; end
+    set -l t (mktemp); printf "%s=%s\n" (seq 2000) (seq 2000) >$t
+    while read -l -d = k v; set -a keys $k; end <$t; rm $t
+    for i in (seq 300); test $i -gt 100 -a $i -lt 200; and set -l x (math "$i * 2 / 3"); end
+    for i in (seq 200); echo $i | read -l x; end
+    for i in (seq 100); set -l s (printf "%05d:%s" $i (string upper abc)); end
+    switch (uname); case Linux; set -l os linux; case "*"; set -l os other; end
+    begin; set -l IFS :; echo $PATH | read -la parts; end
+    history append "git status" "make -j8" "cd /tmp" 2>/dev/null
+' >/dev/null 2>&1
+
+# 6) broad builtin / variable / glob / control-flow / job / error coverage
+$fish -c '
+    # builtins & commands
     for cmd in ls pwd echo printf test true false cat head tail grep sed
         type -q $cmd; and eval $cmd --version 2>&1 | head -n1 >/dev/null
     end
-    which fish; command -v fish; type fish >/dev/null
     builtin -n | head -n 20 >/dev/null
-'
-
-run_test_section "Variable Operations" '
-    set -l local_var "value"
-    set -g global_var "persistent"
-    set -x exported_var "env"
-    set -U universal_var "cross-session" 2>&1 >/dev/null
-    set -e local_var
+    # variables
+    set -l local_var "value"; set -g global_var "persistent"; set -x exported_var "env"
     set -l list one two three four five
     echo $list[1] $list[-1] $list[2..4] >/dev/null
-    set -a list six seven
-    set -l empty; set -q empty; or echo "unset works" >/dev/null
-    count $list >/dev/null
-'
-
-run_test_section "String Processing" '
-    set -l text "The Quick Brown Fox Jumps Over The Lazy Dog"
-    string length -- $text >/dev/null
-    string sub -s 5 -l 10 -- $text >/dev/null
-    string lower -- $text >/dev/null
-    string upper -- $text >/dev/null
-    string replace -a " " "_" -- $text >/dev/null
-    string match -r "(?<word>[A-Z][a-z]+)" -- $text >/dev/null
-    string split " " -- $text | string collect >/dev/null
-    string trim " padded " >/dev/null
-    string escape -- "special chars: \$foo & bar" >/dev/null
-'
-
-run_test_section "Path & Glob Expansion" '
+    set -a list six seven; count $list >/dev/null
+    # globs & paths
     set -l testdir /tmp/fish_pgo_test
     mkdir -p $testdir/{a,b,c}/{1,2}
     touch $testdir/{a,b}/file{1..5}.{txt,log}
     echo $testdir/**/*.txt | string split " " | head -n 3 >/dev/null
     path basename $testdir/a/file1.txt >/dev/null
     path dirname $testdir/a/file1.txt >/dev/null
-    path filter -f $testdir/a/* >/dev/null
     realpath $testdir/./a/../b/file1.txt >/dev/null
     rm -rf $testdir
-'
-
-# ============ CONTROL FLOW ============
-run_test_section "Conditionals & Loops" '
-    if test (count $PATH) -gt 1; echo "PATH check" >/dev/null; end
-    test -d $HOME; and echo "home exists" >/dev/null
+    # control flow
     for i in (seq 1 10); math "$i * $i" >/dev/null; end
     set -l counter 5
-    while test $counter -gt 0
-        set counter (math "$counter - 1")
-    end
-    switch (uname)
-        case Linux; echo "linux" >/dev/null
-        case Darwin; echo "mac" >/dev/null
-        case "*"; echo "other" >/dev/null
-    end
-'
-
-run_test_section "Functions" '
+    while test $counter -gt 0; set counter (math "$counter - 1"); end
+    switch (uname); case Linux; echo linux >/dev/null; case "*"; echo other >/dev/null; end
+    # functions
     function add --argument a b; math "$a + $b"; end
-    function greet -a name -d "Greet user"
-        echo "Hello, $name!"
-    end
     add 5 7 >/dev/null
-    greet "Optimizer" >/dev/null
-    functions -q add; functions -e add
     function multiline
         set -l lines one two three
-        for line in $lines
-            string upper -- $line
-        end
+        for line in $lines; string upper -- $line; end
     end
     multiline >/dev/null
-'
-
-# ============ INTERACTIVE FEATURES ============
-run_test_section "Completions" '
-    complete -c testcmd -s h -l help -d "Help"
-    complete -c testcmd -s v -l verbose -d "Verbose"
-    complete -c testcmd -a "arg1 arg2 arg3"
-    complete -C "ls -" | head -n 5 >/dev/null
-    complete -C "cd /" | head -n 5 >/dev/null
-    complete -C "git che" | head -n 3 >/dev/null
-'
-
-run_test_section "Abbreviations" '
-    abbr -a gco "git checkout"
-    abbr -a gst "git status"
-    abbr -a ll "ls -lah"
+    # abbreviations & history & keybindings
+    abbr -a gco "git checkout"; abbr -a gst "git status"; abbr -a ll "ls -lah"
     abbr -l | head -n 3 >/dev/null
-    abbr -e gco gst ll 2>/dev/null
-'
-
-run_test_section "History" '
-    for i in (seq 1 20)
-        echo "history_entry_$i" >/dev/null
-        eval "set test_$i value_$i"
-    end
-    history --save 2>/dev/null
-    history | head -n 10 >/dev/null
-    history --search entry 2>/dev/null | head -n 3 >/dev/null
-    history --max=5 >/dev/null
-'
-
-run_test_section "Keybindings" '
+    for i in (seq 20); echo "history_entry_$i" >/dev/null; eval "set test_$i value_$i"; end
+    history --save 2>/dev/null; history | head -n 10 >/dev/null
     bind | head -n 20 >/dev/null
-    bind -k down down-or-search 2>/dev/null
-    bind \\cg cancel 2>/dev/null
-'
-
-# ============ JOB CONTROL ============
-run_test_section "Jobs & Processes" '
-    sleep 0.1 &
-    set -l j1 $last_pid
-    sleep 0.15 &
-    set -l j2 $last_pid
-    jobs >/dev/null
-    wait >/dev/null 2>&1
-'
-
-# ============ ADVANCED FEATURES ============
-run_test_section "Command Substitution" '
+    # job control
+    sleep 0.05 &; set -l j1 $last_pid
+    sleep 0.05 &; set -l j2 $last_pid
+    jobs >/dev/null; wait >/dev/null 2>&1
+    # command substitution, math, redirection, error handling
     set -l result (echo nested (echo deeply (echo "level 3")))
-    echo $result >/dev/null
-    set -l files (begin; ls /tmp 2>/dev/null | head -n3; or echo "fallback"; end)
-    echo (math "2 * "(math "3 + 4")) >/dev/null
-'
-
-run_test_section "Math" '
-    math "22/7" >/dev/null
-    math "sqrt(144)" >/dev/null
-    math "log2(1024)" >/dev/null
-    math "min(5, 3, 9, 1)" >/dev/null
-    math "max(5, 3, 9, 1)" >/dev/null
-    math -s0 "round(3.7)" >/dev/null
-'
-
-run_test_section "Status & Special Vars" '
-    true; echo $status >/dev/null
-    false; echo $status >/dev/null
-    echo $version >/dev/null
-    echo $hostname >/dev/null
-    echo $USER >/dev/null
-    echo (count $PATH) >/dev/null
-'
-
-run_test_section "Redirection & Pipes" '
+    math "22/7" >/dev/null; math "sqrt(144)" >/dev/null; math "log2(1024)" >/dev/null
     echo "test" | string upper >/dev/null
-    printf "%s\\n" one two three | string collect | string length >/dev/null
-    begin
-        echo stdout
-        echo stderr >&2
-    end 2>&1 | head -n 2 >/dev/null
-'
-
-run_test_section "Error Handling" '
+    printf "%s\n" one two three | string collect | string length >/dev/null
     if not command -v nonexistent_binary_12345 >/dev/null 2>&1
-        echo "Expected: command not found" >/dev/null
+        echo "expected not found" >/dev/null
     end
-    false; or echo "recovered from false" >/dev/null
-    true; and echo "true executed" >/dev/null
-'
+    false; or echo recovered >/dev/null; true; and echo executed >/dev/null
+    # config path resolution
+    echo $__fish_config_dir >/dev/null; echo $__fish_data_dir >/dev/null
+' >/dev/null 2>&1
 
-run_test_section "Prompt Simulation" '
-    function __pgo_prompt
-        set -l last_status $status
-        echo -n (whoami)@(prompt_hostname):(prompt_pwd) >/dev/null
-        test $last_status -ne 0; and echo -n " [$last_status]" >/dev/null
-        echo -n "\$ " >/dev/null
-    end
-    for i in (seq 1 5)
-        __pgo_prompt
-    end
-'
+rm -rf $T
+exit 0
+FISH_EOF
+}
 
-run_test_section "Argument Parsing" '
-    argparse h/help v/verbose "o/output=" -- -h --verbose -o file 2>/dev/null; or true
-'
+# PGO: build() and check() must pass cargo identical RUSTFLAGS, otherwise
+# `cargo test` in check() rebuilds fish without the profile before package()
+_rustflags_pgo() {
+  export RUSTFLAGS="${RUSTFLAGS%% -Cprofile-*} -Cprofile-$1"
+}
 
-run_test_section "Subshell & Process" '
-    fish -c "echo subshell" >/dev/null
-    fish -c "for i in (seq 3); echo \$i; end" >/dev/null
-'
-
-run_test_section "Configuration Loading" '
-    # Trigger config path resolution
-    echo $__fish_config_dir >/dev/null
-    echo $__fish_data_dir >/dev/null
-'
-
-echo "===== PGO TRAINING COMPLETED =====" >&2
-EOF
-  chmod +x pgo-training.fish
-
-  # Minimal config to exercise config loading paths
-  cat > pgo-config.fish << 'EOF'
-# Minimal config for PGO training
-set -g fish_greeting ""
-function fish_prompt
-    echo -n (whoami)"@"(prompt_hostname)" "(prompt_pwd)" > "
-end
-if status is-interactive
-    complete -c pgo_test -a "arg1 arg2"
-end
-EOF
+# use the profile if training produced one, otherwise build without PGO
+_rustflags_final() {
+  if [[ -s "${srcdir}/fish.profdata" ]]; then
+    _rustflags_pgo "use=${srcdir}/fish.profdata"
+  else
+    export RUSTFLAGS="${RUSTFLAGS%% -Cprofile-*}"
+  fi
 }
 
 build() {
   cd "${pkgname}"
 
-  # Snapshot user flags to re-apply in a controlled way
-  local U_CFLAGS="${CFLAGS}"
-  local U_CXXFLAGS="${CXXFLAGS}"
-  local U_LDFLAGS="${LDFLAGS}"
-  local U_RUSTFLAGS="${RUSTFLAGS}"
-
-  # Use clang/LLVM toolchain consistently for PGO
+  # Clang/LLVM toolchain; clang drives the Rust link through lld.
+  # (fish 4.9.3's CMake project is C-only — there is no C++ to configure.)
   export CC=clang
-  export CXX=clang++
   export AR=llvm-ar
   export NM=llvm-nm
   export RANLIB=llvm-ranlib
   export LLVM_PROFDATA=llvm-profdata
+  export RUSTFLAGS="-Clinker=clang -Clink-arg=-fuse-ld=lld"
 
-  # Ensure lld is used explicitly where supported
-  local LD_LLD
-  if command -v ld.lld >/dev/null 2>&1; then
-    LD_LLD=$(command -v ld.lld)
-  else
-    LD_LLD=ld.lld
-  fi
-
-  # Profile directory
-  local pgo_dir="${srcdir}/pgo-data"
-  mkdir -p "${pgo_dir}"
-
-  # ============ PASS 1: INSTRUMENTED BUILD ============
-  echo "==> Building instrumented binaries for PGO profiling..."
-
-  export CARGO_TARGET_DIR="${srcdir}/target-pgo-instrumented"
-  # Instrument Rust with profile-generate to this directory
-  export RUSTFLAGS="-Clinker=clang -Clink-arg=-fuse-ld=lld -Cprofile-generate=${pgo_dir} ${U_RUSTFLAGS}"
-
-  # Avoid leaking generic distro flags into CMake/Cargo implicitly
-  unset CFLAGS CXXFLAGS
-
-  cmake -S . -B build-instrumented \
-    -DCMAKE_INSTALL_PREFIX=/usr \
-    -DCMAKE_INSTALL_SYSCONFDIR=/etc \
-    -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-    -DCMAKE_C_COMPILER=clang \
-    -DCMAKE_CXX_COMPILER=clang++ \
-    -DCMAKE_AR=llvm-ar \
-    -DCMAKE_NM=llvm-nm \
-    -DCMAKE_RANLIB=llvm-ranlib \
-    -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=${LD_LLD} ${U_LDFLAGS} -fprofile-generate=${pgo_dir}" \
-    -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=${LD_LLD} ${U_LDFLAGS} -fprofile-generate=${pgo_dir}" \
-    -DCMAKE_C_FLAGS_RELWITHDEBINFO="${U_CFLAGS} -fprofile-generate=${pgo_dir}" \
-    -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="${U_CXXFLAGS} -fprofile-generate=${pgo_dir}" \
-    -DFISH_USE_SYSTEM_PCRE2=ON \
-    -DWITH_MESSAGE_LOCALIZATION=ON \
-    -DWITH_DOCS=OFF \
+  local cmake_options=(
+    -DCMAKE_INSTALL_PREFIX=/usr
+    -DCMAKE_INSTALL_SYSCONFDIR=/etc
+    -DCMAKE_BUILD_TYPE=Release
+    -DCMAKE_C_COMPILER=clang
+    -DCMAKE_AR=llvm-ar
+    -DCMAKE_NM=llvm-nm
+    -DCMAKE_RANLIB=llvm-ranlib
+    -DFISH_USE_SYSTEM_PCRE2=ON
+    -DWITH_MESSAGE_LOCALIZATION=ON
     -Wno-dev
+  )
 
-  cmake --build build-instrumented --parallel
+  local pgo_dir="${srcdir}/pgo"
+  rm -rf "${pgo_dir}"
+
+  # ============ PASS 1: INSTRUMENTED BUILD =========
+  echo "==> Building instrumented binaries for PGO profiling..."
+  _rustflags_pgo "generate=${pgo_dir}"
+  cmake -B build-pgo "${cmake_options[@]}" -DWITH_DOCS=OFF
+  cmake --build build-pgo --parallel
 
   # ============ TRAINING PHASE ============
   echo "==> Executing PGO training workload..."
+  # all profile data lands in one directory via LLVM_PROFILE_FILE
+  export LLVM_PROFILE_FILE="${pgo_dir}/fish-%p.profraw"
+  # upstream test suite (thousands of assertions across the whole shell)
+  tests/test_driver.py build-pgo >/dev/null 2>&1 || true
+  # realistic interactive + scripting workload
+  build-pgo/fish --no-config "${srcdir}/pgo-training.fish" \
+    "${PWD}/build-pgo/fish" "${PWD}" "${pgo_dir}/train" || true
+  unset LLVM_PROFILE_FILE
 
-  local train_home="${srcdir}/pgo-home"
-  rm -rf "${train_home}"
-  mkdir -p "${train_home}/.config/fish"
-
-  # Install minimal config to exercise config loading
-  cp pgo-config.fish "${train_home}/.config/fish/config.fish"
-
-  # Run training WITH config loading to cover common interactive paths
-  env -i \
-    HOME="${train_home}" \
-    PATH="/usr/bin:/bin" \
-    TERM=xterm-256color \
-    LC_ALL=C.UTF-8 \
-    XDG_CONFIG_HOME="${train_home}/.config" \
-    XDG_DATA_HOME="${train_home}/.local/share" \
-    LLVM_PROFILE_FILE="${pgo_dir}/fish-%p.profraw" \
-    ./build-instrumented/fish --private ./pgo-training.fish 2>&1 | \
-    grep -E '^(====|=====)' || true
-
-  # Also run with explicit command list to exercise parser/execution paths
-  echo "==> Training command list execution..." >&2
-  env -i \
-    HOME="${train_home}" \
-    PATH="/usr/bin:/bin" \
-    TERM=xterm-256color \
-    LC_ALL=C.UTF-8 \
-    LLVM_PROFILE_FILE="${pgo_dir}/fish-cmdlist-%p.profraw" \
-    ./build-instrumented/fish --private -c '
-      for i in (seq 1 5)
-        echo "cmd $i" >/dev/null
-        set test_var (math "$i * 2")
-      end
-    ' >/dev/null 2>&1 || true
-
-  local train_status=$?
-  echo "Training workload completed (exit code: ${train_status})"
-
-  # Additional training: utilities (fish_indent, fish_key_reader)
-  echo "==> Running auxiliary training..." >&2
-  for util in fish_indent fish_key_reader; do
-    if [[ -x "build-instrumented/${util}" ]]; then
-      env -i \
-        PATH="/usr/bin:/bin" \
-        TERM=xterm-256color \
-        LC_ALL=C.UTF-8 \
-        LLVM_PROFILE_FILE="${pgo_dir}/${util}-%p.profraw" \
-        "./build-instrumented/${util}" --help >/dev/null 2>&1 || true
-
-      if [[ "${util}" == "fish_indent" ]]; then
-        echo 'function test; echo hello; end' | \
-          env -i \
-            PATH="/usr/bin:/bin" \
-            TERM=xterm-256color \
-            LC_ALL=C.UTF-8 \
-            LLVM_PROFILE_FILE="${pgo_dir}/${util}-format-%p.profraw" \
-            "./build-instrumented/${util}" >/dev/null 2>&1 || true
-      fi
-    fi
-  done
+  # fail fast if training produced nothing
+  local profraw_count
+  profraw_count=$(find "${pgo_dir}" -name '*.profraw' -print 2>/dev/null | wc -l)
+  echo "Found ${profraw_count} profile file(s)"
+  [[ "${profraw_count}" -gt 0 ]] || {
+    echo "ERROR: No .profraw files generated! PGO will be ineffective."
+    return 1
+  }
 
   # ============ PROFILE PROCESSING ============
   echo "==> Merging profile data..."
-
-  local profraw_count
-  profraw_count=$(find "${pgo_dir}" -name '*.profraw' -print 2>/dev/null | wc -l)
-  if [[ "${profraw_count}" -eq 0 ]]; then
-    echo "ERROR: No .profraw files generated! PGO will be ineffective."
-    echo "Contents of ${pgo_dir}:"
-    ls -la "${pgo_dir}" || true
-    return 1
+  # llvm-profdata must understand rustc's LLVM profile format; if it doesn't,
+  # fall back to a regular build instead of failing
+  if ! "${LLVM_PROFDATA}" merge -o "${srcdir}/fish.profdata" "${pgo_dir}"/*.profraw; then
+    rm -f "${srcdir}/fish.profdata"
+    warning "llvm-profdata merge failed, building without PGO"
+  elif ! "${LLVM_PROFDATA}" show -counts "${srcdir}/fish.profdata" >/dev/null 2>&1; then
+    rm -f "${srcdir}/fish.profdata"
+    warning "merged profile is invalid, building without PGO"
+  else
+    echo "Profile summary (top functions):"
+    "${LLVM_PROFDATA}" show --topn=10 "${srcdir}/fish.profdata" 2>&1 | head -n 15 || true
   fi
 
-  echo "Found ${profraw_count} profile file(s)"
-
-  # Merge profiles; fail if merge or format is invalid so we don't feed bad data
-  if ! "${LLVM_PROFDATA}" merge \
-    --output="${pgo_dir}/merged.profdata" \
-    "${pgo_dir}"/*.profraw; then
-    echo "ERROR: Failed to merge profile data."
-    return 1
-  fi
-
-  # Validate profile format and non-emptiness
-  if ! "${LLVM_PROFDATA}" show -counts "${pgo_dir}/merged.profdata" >/dev/null 2>&1; then
-    echo "ERROR: merged.profdata is invalid or uses an unsupported format."
-    return 1
-  fi
-
-  echo "Profile summary (top functions):"
-  "${LLVM_PROFDATA}" show --topn=10 "${pgo_dir}/merged.profdata" 2>&1 | head -n 15 || true
-
-  # ============ PASS 2: OPTIMIZED BUILD ============
+  # ============ PASS 2: OPTIMIZED BUILD =========
   echo "==> Building optimized binaries with PGO..."
-
-  export CARGO_TARGET_DIR="${srcdir}/target-pgo-optimized"
-  # Apply PGO profile for Rust as well
-  export RUSTFLAGS="-Clinker=clang -Clink-arg=-fuse-ld=lld -Cprofile-use=${pgo_dir}/merged.profdata ${U_RUSTFLAGS}"
-
-  unset CFLAGS CXXFLAGS
-
-  cmake -S . -B build-optimized \
-    -DCMAKE_INSTALL_PREFIX=/usr \
-    -DCMAKE_INSTALL_SYSCONFDIR=/etc \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_C_COMPILER=clang \
-    -DCMAKE_CXX_COMPILER=clang++ \
-    -DCMAKE_AR=llvm-ar \
-    -DCMAKE_NM=llvm-nm \
-    -DCMAKE_RANLIB=llvm-ranlib \
-    -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=${LD_LLD} ${U_LDFLAGS} -fprofile-use=${pgo_dir}/merged.profdata" \
-    -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=${LD_LLD} ${U_LDFLAGS} -fprofile-use=${pgo_dir}/merged.profdata" \
-    -DCMAKE_C_FLAGS_RELEASE="${U_CFLAGS} -fprofile-use=${pgo_dir}/merged.profdata -Wno-profile-instr-out-of-date" \
-    -DCMAKE_CXX_FLAGS_RELEASE="${U_CXXFLAGS} -fprofile-use=${pgo_dir}/merged.profdata -Wno-profile-instr-out-of-date" \
-    -DFISH_USE_SYSTEM_PCRE2=ON \
-    -DWITH_MESSAGE_LOCALIZATION=ON \
-    -DWITH_DOCS=OFF \
-    -Wno-dev
-
-  # Build optimized, only filter out known benign PGO noise
-  # Keep other warnings intact for auditability.
-  cmake --build build-optimized --parallel 2> >(grep -v -E '(no profile data available for function|profile data may be out of date|some functions may not have profile data)') 1>&2
+  _rustflags_final
+  cmake -B build "${cmake_options[@]}"
+  cmake --build build --parallel
 
   echo "==> PGO build complete! Profile-guided optimizations applied."
 }
 
 check() {
-  echo "==> Skipping upstream tests (training workload validated functionality)"
+  cd "${pkgname}"
+  _rustflags_final
+  cmake --build build --target fish_run_tests
 }
 
 package() {
   cd "${pkgname}"
-  DESTDIR="${pkgdir}" cmake --install build-optimized
+  DESTDIR="${pkgdir}" cmake --install build
 }
+
+# vim: ts=2 sw=2 et:
