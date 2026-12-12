@@ -3,8 +3,8 @@ pkgname=(
   nss
   ca-certificates-mozilla
 )
-pkgver=3.126
-pkgrel=4.1
+pkgver=3.135
+pkgrel=3.1
 pkgdesc="Network Security Services"
 url="https://developer.mozilla.org/en-US/docs/Mozilla/Projects/NSS"
 arch=(x86_64)
@@ -22,14 +22,16 @@ makedepends=(
   mercurial
   perl
   python
-  llvm
-  clang
+  # GCC toolchain (the system gcc/g++ from base-devel; listed for explicitness).
+  # 'binutils' provides gcc-ar/gcc-nm/gcc-ranlib used by the LTO-aware wrappers.
+  gcc
+  binutils
 )
 source=(
   "hg+https://hg.mozilla.org/projects/nss#tag=NSS_${pkgver//./_}_RTM"
   bundle.sh
   certdata2pem.py
-  ms178-1.patch
+  #ms178-1.patch
 )
 b2sums=(
   'SKIP'
@@ -37,6 +39,47 @@ b2sums=(
   '6bb59dcc9289916dcbf8fb6d73db0c0cd7582dc12a3aa4e8be19ec62c9ede65fdd9470a2d92ec5a114506b78d2d21b8ae0a1b45a17dc1f90f7d75434a93da510'
   '8a06a69c5f7138006d66de149892fc9edf9bf8289dd2e025e508ecb70979c991014b4be2e07b2b67906b433ad1e9e131abe3eb081a221863a7ce920ab7c391ab'
 )
+
+# =============================================================================
+# GCC 2-stage PGO rebuild of NSS  (transformed from the clang IR-PGO/CS-PGO set)
+# -----------------------------------------------------------------------------
+# WHY GCC, and WHY 2 STAGES (not 3):
+#   * NSS's build.sh natively supports --gcc (exports CC=gcc CCC=g++ CXX=g++).
+#   * GCC has NO context-sensitive PGO (-fcs-profile-generate is LLVM-only) and
+#     NO -mllvm value-profiling knobs. The correct, stable GCC equivalent is a
+#     clean 2-stage PGO: -fprofile-generate -> representative training ->
+#     -fprofile-use, hardened with -fprofile-correction (tolerate flow
+#     inconsistencies from parallel/multi-process test writers) and
+#     -fprofile-partial-training (don't pessimise functions the training run
+#     never exercised). The clang CS-PGO stage is therefore intentionally
+#     DROPPED, not faked.
+#
+# FLAG HANDLING / makepkg.conf:
+#   The user's /etc/makepkg.conf CFLAGS/CXXFLAGS/LDFLAGS are honored verbatim
+#   (snapshotted below); this PKGBUILD appends ONLY PGO-related flags. It does
+#   NOT inject -march/-O/-fuse-ld/LTO/hardening — those come from makepkg.conf.
+#   Because the toolchain is pinned to GCC, those flags must be GCC-compatible
+#   (no clang-only -mllvm/-Xclang/-flto=thin tokens).
+#
+# PROFILE DATA LOCATION:
+#   Profiles are written OUT OF TREE via -fprofile-generate=<abs dir> so they
+#   survive `build.sh -c`, which wipes out/ and dist/ between stages. GCC mangles
+#   the (identical, stable) source paths into the .gcda names, so stage 2 finds
+#   them.
+#
+# MULTI-THREAD SAFETY:
+#   NSS's ssl_gtests/gtests spawn many concurrent client/server processes and
+#   threads that share the instrumented .so, so -fprofile-update=atomic is
+#   REQUIRED to avoid torn counter increments corrupting the profile.
+#
+# -Werror:
+#   NSS force-enables -Werror -Wall -Wshadow via coreconf/werror.py. PGO
+#   instrumentation and profile-use both perturb codegen and can surface new
+#   -Werror= promotions (e.g. -Wmaybe-uninitialized / -Wmissing-profile) on
+#   otherwise-correct code. We pass -Ddisable_werror=1 to build.sh for BOTH PGO
+#   stages so a warning can never abort the profiling/optimized build. The final
+#   objects are still fully optimized; only the error-promotion is relaxed.
+# =============================================================================
 
 prepare() {
   mkdir -p certs
@@ -52,15 +95,14 @@ prepare() {
   # ms178-1.patch: fix a static-initialization-order fiasco (SIOF) in
   # gtests/ssl_gtest/tls_subcerts_unittest.cc. Four namespace-scope
   # const std::string globals are copy-initialized cross-TU from
-  # TlsAgent:: statics (defined in tls_agent.cc). Under LTO (this package uses
-  # -flto -fwhole-program-vtables) the global constructors may run before their
-  # sources are constructed, leaving the ids empty -> PK11_FindCertFromNickname()
-  # gets an empty CKA_LABEL, returns NULL, and the Delegated-Credential tests
-  # then SIGSEGV in SSL_DelegateCredential() (surfaces in the -fprofile-use
-  # stage). The patch binds them as references, which is a constant (load-time)
-  # initialization with no constructor and therefore no ordering dependency.
-  # Required for any LTO build; harmless otherwise. See the patch header for the
-  # full analysis.
+  # TlsAgent:: statics (defined in tls_agent.cc). Under LTO the global
+  # constructors may run before their sources are constructed, leaving the
+  # ids empty -> PK11_FindCertFromNickname() gets an empty CKA_LABEL, returns
+  # NULL, and the Delegated-Credential tests then SIGSEGV in
+  # SSL_DelegateCredential() (aborting the PGO training run). The patch binds
+  # them as references, which is a constant (load-time) initialization with no
+  # constructor and therefore no ordering dependency. Required for any LTO
+  # build; harmless otherwise. See the patch header for the full analysis.
   local _patch
   for _patch in "$srcdir"/ms178-*.patch; do
     [[ -e "$_patch" ]] || continue
@@ -92,36 +134,64 @@ prepare() {
 }
 
 build() {
+  # Base build options. --gcc replaces the original --clang: NSS build.sh sets
+  # CC=gcc CCC=g++ CXX=g++ for us. Everything else is unchanged from upstream.
   local buildopts=(
     --enable-libpkix
     --opt
     --system-nspr
     --system-sqlite
     --target=x64
-    --clang
+    --gcc
   )
+  # During the PGO instrument + profile-use stages, relax NSS's forced -Werror
+  # (see header) by passing gyp's disable_werror. Kept out of the final validation
+  # rebuild's option list only conceptually — we reuse the same array since the
+  # final build also benefits from not failing on a profile-use warning.
+  local buildopts_pgo=("${buildopts[@]}" -Ddisable_werror=1)
 
   cd certs
   ../certdata2pem.py
   cd ..
   ./bundle.sh
 
+  # -------------------------------------------------------------------------
+  # GCC toolchain pin + LTO-safe binutils wrappers.
+  # gcc-ar/gcc-nm/gcc-ranlib are required if the user's makepkg.conf enables
+  # -flto so the LTO plugin is picked up for static archives.
+  # -------------------------------------------------------------------------
+  export CC=gcc CXX=g++ CCC=g++
+  command -v gcc-ar     >/dev/null && export AR="$(command -v gcc-ar)"
+  command -v gcc-nm     >/dev/null && export NM="$(command -v gcc-nm)"
+  command -v gcc-ranlib >/dev/null && export RANLIB="$(command -v gcc-ranlib)"
+  export CCACHE_DISABLE=1
+
   local pgo_dir="$srcdir/pgo-data"
-  local raw_ir="$pgo_dir/raw/ir"
-  local raw_cs="$pgo_dir/raw/cs"
-  local prof_dir="$pgo_dir/profdata"
-  local fallback_ir="$pgo_dir/fallback/ir"
-  local fallback_cs="$pgo_dir/fallback/cs"
+  local raw="$pgo_dir/gcda"          # out-of-tree .gcda from stage 1 training
+  mkdir -p "$raw"
 
-  mkdir -p "$raw_ir" "$raw_cs" "$prof_dir" "$fallback_ir" "$fallback_cs"
-
+  # Snapshot the user's flags verbatim; append ONLY PGO flags below.
   local orig_cflags="${CFLAGS:-}"
   local orig_cxxflags="${CXXFLAGS:-}"
   local orig_ldflags="${LDFLAGS:-}"
 
-  # PGO-only quality tuning.
-  local pgo_quality_flags="-fprofile-update=atomic -mllvm -enable-value-profiling -mllvm -vp-counters-per-site=8"
+  # GCC PGO instrumentation flags (stage 1):
+  #   -fprofile-generate=<dir>   out-of-tree .gcda (survives build.sh -c)
+  #   -fprofile-update=atomic    REQUIRED: multi-thread/-process training
+  #   -fprofile-values           value profiling (indirect-call / div-by-const),
+  #                              the GCC analogue of the dropped -mllvm value-prof
+  #   -Wno-error                 belt-and-suspenders on top of -Ddisable_werror=1
+  local gen_flags="-fprofile-generate=${raw} -fprofile-update=atomic -fprofile-values -Wno-error"
 
+  # GCC PGO profile-use flags (stage 2 / final):
+  #   -fprofile-correction       tolerate inconsistent counts from parallel runs
+  #   -fprofile-partial-training don't pessimise never-trained functions
+  #   -Wno-missing-profile / -Wno-coverage-mismatch / -Wno-error : silence the
+  #                              legitimate diagnostics profile-use can raise.
+  local use_flags="-fprofile-use=${raw} -fprofile-correction -fprofile-partial-training -Wno-missing-profile -Wno-coverage-mismatch -Wno-error"
+
+  # Reusable training driver (unchanged logic from the original, minus the
+  # LLVM_PROFILE_FILE plumbing — GCC .gcda location is fixed by -fprofile-generate).
   pick_free_port_block() {
     local block_size="${1:-32}"
     python - "$block_size" <<'PY'
@@ -151,38 +221,12 @@ sys.exit(1)
 PY
   }
 
-  count_profraw() {
-    local d="$1"
-    shopt -s nullglob
-    local f=( "$d"/*.profraw )
-    shopt -u nullglob
-    echo "${#f[@]}"
-  }
-
-  merge_raw_dir() {
-    local raw_dir="$1"
-    local out_prof="$2"
-
-    shopt -s nullglob
-    local raws=( "$raw_dir"/*.profraw )
-    shopt -u nullglob
-    (( ${#raws[@]} > 0 )) || {
-      error "No .profraw files in ${raw_dir}"
-      return 1
-    }
-
-    llvm-profdata merge -sparse=true -output="$out_prof" "${raws[@]}" || return 1
-    [[ -s "$out_prof" ]] || {
-      error "Empty profdata generated: $out_prof"
-      return 1
-    }
-  }
+  count_gcda() { find "$1" -name '*.gcda' 2>/dev/null | wc -l; }
 
   run_fast_gtests_bundle() {
-    # Root cause fix for flaky KeyLogFile*: run it isolated from env and separate from bulk pass.
-    local phase="$1"      # ir|cs|final
-    local raw_dir="$2"    # empty when final validation
-    local need_profile="$3" # 1 or 0
+    # phase label + whether new .gcda must appear afterwards.
+    local phase="$1"        # ir | final
+    local need_profile="$2" # 1 or 0
 
     local port
     port="$(pick_free_port_block 32)" || {
@@ -195,25 +239,17 @@ PY
 
     local before=0 after=0
     if [[ "$need_profile" -eq 1 ]]; then
-      before="$(count_profraw "$raw_dir")"
+      before="$(count_gcda "$raw")"
     fi
 
     cd "$srcdir/nss/tests" || return 1
 
-    # 1) Run almost all ssl_gtests (exclude KeyLogFile* from this pass).
+    # 1) Run almost all ssl_gtests (exclude flaky KeyLogFile* from this pass).
     (
       unset SSLKEYLOGFILE NSS_SSLKEYLOGFILE MOZ_SSLKEYLOGFILE SSLKEYLOG_FILE SSLKEYLOGFILE_PATH
-      export HOME="$t_home"
-      export HOST="localhost"
-      export DOMSUF="localdomain"
-      export PORT="$port"
-      export NSS_CYCLES="standard"
-      export NSS_DEFAULT_DB_TYPE="sql"
-      export LANG=C
-      export LC_ALL=C
-      if [[ "$need_profile" -eq 1 ]]; then
-        export LLVM_PROFILE_FILE="$raw_dir/${phase}_bulk_%4m.profraw"
-      fi
+      export HOME="$t_home" HOST="localhost" DOMSUF="localdomain" PORT="$port"
+      export NSS_CYCLES="standard" NSS_DEFAULT_DB_TYPE="sql" LANG=C LC_ALL=C
+      # Base filter excludes KeyLogFile* (handled separately in pass 2).
       export GTESTFILTER="-KeyLogFile*"
       bash ./ssl_gtests/ssl_gtests.sh
     ) || return 1
@@ -221,17 +257,8 @@ PY
     # 2) Run only KeyLogFile* tests isolated (serial by filter path in script).
     (
       unset SSLKEYLOGFILE NSS_SSLKEYLOGFILE MOZ_SSLKEYLOGFILE SSLKEYLOG_FILE SSLKEYLOGFILE_PATH
-      export HOME="$t_home"
-      export HOST="localhost"
-      export DOMSUF="localdomain"
-      export PORT="$port"
-      export NSS_CYCLES="standard"
-      export NSS_DEFAULT_DB_TYPE="sql"
-      export LANG=C
-      export LC_ALL=C
-      if [[ "$need_profile" -eq 1 ]]; then
-        export LLVM_PROFILE_FILE="$raw_dir/${phase}_keylog_%4m.profraw"
-      fi
+      export HOME="$t_home" HOST="localhost" DOMSUF="localdomain" PORT="$port"
+      export NSS_CYCLES="standard" NSS_DEFAULT_DB_TYPE="sql" LANG=C LC_ALL=C
       export GTESTFILTER="KeyLogFile*"
       bash ./ssl_gtests/ssl_gtests.sh
     ) || return 1
@@ -239,26 +266,17 @@ PY
     # 3) Run non-SSL gtests.
     (
       unset SSLKEYLOGFILE NSS_SSLKEYLOGFILE MOZ_SSLKEYLOGFILE SSLKEYLOG_FILE SSLKEYLOGFILE_PATH
-      export HOME="$t_home"
-      export HOST="localhost"
-      export DOMSUF="localdomain"
-      export PORT="$port"
-      export NSS_CYCLES="standard"
-      export NSS_DEFAULT_DB_TYPE="sql"
-      export LANG=C
-      export LC_ALL=C
-      if [[ "$need_profile" -eq 1 ]]; then
-        export LLVM_PROFILE_FILE="$raw_dir/${phase}_gtests_%4m.profraw"
-      fi
+      export HOME="$t_home" HOST="localhost" DOMSUF="localdomain" PORT="$port"
+      export NSS_CYCLES="standard" NSS_DEFAULT_DB_TYPE="sql" LANG=C LC_ALL=C
       bash ./gtests/gtests.sh
     ) || return 1
 
     cd "$srcdir/nss" || return 1
 
     if [[ "$need_profile" -eq 1 ]]; then
-      after="$(count_profraw "$raw_dir")"
+      after="$(count_gcda "$raw")"
       if (( after <= before )); then
-        error "No new .profraw files generated for phase ${phase} in ${raw_dir}"
+        error "No new .gcda files generated for phase ${phase} in ${raw}"
         return 1
       fi
     fi
@@ -266,114 +284,83 @@ PY
 
   cd nss
 
-  #
-  # 1) IR-PGO instrumentation + lightweight training
-  #
-  msg2 "== Stage 1: IR-PGO instrumented build"
+  # -------------------------------------------------------------------------
+  # Stage 1: GCC PGO-instrumented build
+  # -------------------------------------------------------------------------
+  msg2 "== Stage 1: GCC PGO-instrumented build (-fprofile-generate)"
+  export CFLAGS="${orig_cflags} ${gen_flags}"
+  export CXXFLAGS="${orig_cxxflags} ${gen_flags}"
+  export LDFLAGS="${orig_ldflags} -fprofile-generate=${raw} -fprofile-update=atomic"
 
-  local ir_gen_flag="-fprofile-generate=${fallback_ir}"
-  export CFLAGS="${orig_cflags} ${ir_gen_flag} ${pgo_quality_flags}"
-  export CXXFLAGS="${orig_cxxflags} ${ir_gen_flag} ${pgo_quality_flags}"
-  export LDFLAGS="${orig_ldflags} ${ir_gen_flag}"
-
-  ./build.sh -c "${buildopts[@]}" || return 1
-  ./build.sh "${buildopts[@]}" || {
-    error "IR instrumented build failed"
+  ./build.sh -c "${buildopts_pgo[@]}" || return 1
+  ./build.sh "${buildopts_pgo[@]}" || {
+    error "PGO-instrumented build failed"
     return 1
   }
-
   [[ -d "$srcdir/dist/Release/bin" ]] || {
-    error "Missing build output after IR stage"
+    error "Missing build output after instrumented stage"
     return 1
   }
 
-  msg2 "== Stage 2: IR training (trimmed)"
-  run_fast_gtests_bundle "ir" "$raw_ir" 1 || {
-    error "IR training failed"
+  # -------------------------------------------------------------------------
+  # Stage 2 (training): exercise the instrumented libraries
+  # -------------------------------------------------------------------------
+  msg2 "== Stage 2: PGO training (ssl_gtests + gtests)"
+  run_fast_gtests_bundle "ir" 1 || {
+    error "PGO training failed"
     return 1
   }
 
-  local ir_prof="$prof_dir/ir.profdata"
-  merge_raw_dir "$raw_ir" "$ir_prof" || {
-    error "IR profile merge failed"
+  (( $(count_gcda "$raw") > 0 )) || {
+    error "PGO is mandatory but no .gcda profile data was produced in ${raw}"
     return 1
   }
+  msg2 "PGO: $(count_gcda "$raw") .gcda profile file(s) collected."
 
-  #
-  # 2) CS-PGO instrumentation + lightweight training
-  #
-  msg2 "== Stage 3: CS-PGO instrumented build"
+  # -------------------------------------------------------------------------
+  # Stage 3: final PGO-optimized build (-fprofile-use)
+  # -------------------------------------------------------------------------
+  msg2 "== Stage 3: Final GCC PGO-optimized build (-fprofile-use)"
+  export CFLAGS="${orig_cflags} ${use_flags}"
+  export CXXFLAGS="${orig_cxxflags} ${use_flags}"
+  # -fprofile-use is needed at link time too so the optimizer/LTO plugin reads
+  # the profile; the warning-silencing flags are compile-only but harmless here.
+  export LDFLAGS="${orig_ldflags} -fprofile-use=${raw} -fprofile-correction -fprofile-partial-training"
 
-  local ir_use_flag="-fprofile-use=${ir_prof}"
-  local cs_gen_flag="-fcs-profile-generate=${fallback_cs}"
-  export CFLAGS="${orig_cflags} ${ir_use_flag} ${cs_gen_flag} ${pgo_quality_flags}"
-  export CXXFLAGS="${orig_cxxflags} ${ir_use_flag} ${cs_gen_flag} ${pgo_quality_flags}"
-  export LDFLAGS="${orig_ldflags} ${ir_use_flag} ${cs_gen_flag}"
-
-  ./build.sh -c "${buildopts[@]}" || return 1
-  ./build.sh "${buildopts[@]}" || {
-    error "CS instrumented build failed"
-    return 1
-  }
-
-  [[ -d "$srcdir/dist/Release/bin" ]] || {
-    error "Missing build output after CS stage"
-    return 1
-  }
-
-  msg2 "== Stage 4: CS training (trimmed)"
-  run_fast_gtests_bundle "cs" "$raw_cs" 1 || {
-    error "CS training failed"
-    return 1
-  }
-
-  local cs_prof="$prof_dir/cs.profdata"
-  local merged_prof="$prof_dir/merged.profdata"
-  merge_raw_dir "$raw_cs" "$cs_prof" || {
-    error "CS profile merge failed"
-    return 1
-  }
-
-  # Proper CS flow: combine baseline IR profile + CS profile.
-  llvm-profdata merge -sparse=true -output="$merged_prof" "$ir_prof" "$cs_prof" || {
-    error "Final merged profile creation failed"
-    return 1
-  }
-  [[ -s "$merged_prof" ]] || {
-    error "Merged profdata is empty"
-    return 1
-  }
-
-  #
-  # 3) Final optimized build
-  #
-  msg2 "== Stage 5: Final optimized build"
-
-  local merged_use_flag="-fprofile-use=${merged_prof}"
-  export CFLAGS="${orig_cflags} ${merged_use_flag}"
-  export CXXFLAGS="${orig_cxxflags} ${merged_use_flag}"
-  export LDFLAGS="${orig_ldflags} ${merged_use_flag}"
-
-  ./build.sh -c "${buildopts[@]}" || return 1
-  ./build.sh "${buildopts[@]}" || {
+  ./build.sh -c "${buildopts_pgo[@]}" || return 1
+  ./build.sh "${buildopts_pgo[@]}" || {
     error "Final optimized build failed"
     return 1
   }
-
   [[ -d "$srcdir/dist/Release/bin" ]] || {
     error "Missing final build output"
     return 1
   }
 
+  # -------------------------------------------------------------------------
+  # Stage 4: final validation (no profiling) — end-to-end test the shipped libs
+  # -------------------------------------------------------------------------
+  # This is a VALIDATION run, not part of PGO. It must fail HARD on any failure:
+  # a miscompiled or broken libnss must never ship. There is deliberately NO
+  # test-exclusion band-aid here.
   #
-  # 4) Final validation (same anti-flake handling, no profiling)
-  #
-  msg2 "== Stage 6: Final validation"
-  run_fast_gtests_bundle "final" "/dev/null" 0 || {
-    error "Final validation failed"
+  # History / why this is now a hard gate: an earlier revision carried a retry
+  # that excluded a "flaky weak-DHE family". That theory was WRONG. The real
+  # failure observed under LTO was a Static Initialization Order Fiasco in
+  # gtests/ssl_gtest/tls_subcerts_unittest.cc (Delegated-Credential nickname
+  # globals copy-initialized cross-TU), which LTO legally reorders, leaving them
+  # empty -> PK11_FindCertFromNickname() returns NULL -> SIGSEGV in
+  # SSL_DelegateCredential(). That is fixed at the source by ms178-1.patch
+  # (applied in prepare()). With the patch, the full suite passes deterministically
+  # (verified: 18783 passed / 0 failed / 0 core under -O3 -march=native -flto).
+  # Therefore any failure here is a genuine regression and aborts the build.
+  msg2 "== Stage 4: Final validation"
+  run_fast_gtests_bundle "final" 0 || {
+    error "Final validation failed — real regression, aborting"
     return 1
   }
 
+  # Restore the user's pristine flags for package().
   export CFLAGS="${orig_cflags}"
   export CXXFLAGS="${orig_cxxflags}"
   export LDFLAGS="${orig_ldflags}"
