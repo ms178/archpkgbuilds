@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+# linux-cgroup-always-install – cgroup delegation & terminal pool setup
+# Part of linux-cgroup-always-ms178 (v2).  Runs as root.  systemd >= 262.2.
+#
+#   linux-cgroup-always-install            full pass: every relevant uid,
+#                                          then enable + start the
+#                                          set-owner-cgroup-procs units
+#   linux-cgroup-always-install --uid N    idempotent setup for one uid
+#                                          (used by the systemd units at
+#                                          every user-slice activation)
+#   linux-cgroup-always-install --help     usage
+#
+# What --uid N does, strictly inside <CGROUP_ROOT>/user.slice/user-N.slice:
+#   1. make sure the slice cgroup exists          (mkdir -p)
+#   2. enable cpu io memory pids cpuset on the ancestors and the slice
+#   3. delegate: chown the slice dir + cgroup.procs + cgroup.subtree_control
+#      + cgroup.threads to N  (this is the "common ancestor cgroup.procs"
+#      write access that cgterm_attach / ananicy / boosters need to move
+#      processes between cgroups without privilege)
+#   4. create the terminal pools term-0..term-2:
+#        term-0 = all online CPUs            (cpuset partition: member)
+#        term-1 = P-cores (highest cpu_capacity), partition=root
+#        term-2 = E-cores (the rest),        partition=root
+#      partition=root (cpuset.cpus.partition, kernel 5.17+) gives each
+#      pool its own load-balancing domain – the gaming pool's BORE
+#      scheduling never fights the build pool.  Empty/inactive pools are
+#      demoted to member by the kernel automatically.  Set
+#      CGTERM_POOL_PARTITION=member to disable.
+#
+# Test hooks (used by tests/harness.py, harmless in production):
+#   CGROUP_ROOT    default /sys/fs/cgroup
+#   CPU_ROOT       default /sys/devices/system/cpu
+#   SYSTEMCTL      default systemctl (path to a shim in tests)
+#   UNITDIR        default /usr/lib/systemd/system
+#
+# Safe to run repeatedly.  Never touches anything outside
+# <CGROUP_ROOT>/user.slice/user-<uid>.slice/ except enabling controllers
+# on the two ancestor cgroups.
+
+set -u
+
+POOLS="${CGTERM_POOLS:-3}"
+CGROUP_ROOT="${CGROUP_ROOT:-/sys/fs/cgroup}"
+CPU_ROOT="${CPU_ROOT:-/sys/devices/system/cpu}"
+SYSTEMCTL="${SYSTEMCTL:-systemctl}"
+UNITDIR="${UNITDIR:-/usr/lib/systemd/system}"
+POOL_PARTITION="${CGTERM_POOL_PARTITION:-root}"
+
+log() { echo "linux-cgroup-always-install: $*"; }
+die() { echo "linux-cgroup-always-install: $*" >&2; exit "$2"; }
+
+usage() {
+  sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+enable_controllers() {
+  # enable_controllers <cgroup-dir> <controller>...
+  local cg="$1" c
+  shift
+  [[ -w "$cg/cgroup.subtree_control" ]] || return 0
+  for c in "$@"; do
+    echo "+$c" > "$cg/cgroup.subtree_control" 2>/dev/null || true
+  done
+}
+
+chown_delegation() {
+  # chown_delegation <cgroup-dir> <uid> <gid>
+  local dir="$1" uid="$2" gid="$3" f
+  [[ -d "$dir" ]] || return 0
+  chown "$uid:$gid" "$dir" 2>/dev/null || true
+  for f in cgroup.procs cgroup.subtree_control cgroup.threads; do
+    if [[ -e "$dir/$f" ]]; then
+      chown "$uid:$gid" "$dir/$f" 2>/dev/null || true
+    fi
+  done
+}
+
+hybrid_split() {
+  # Sets P_LIST (max cpu_capacity) and E_LIST (everything else),
+  # compacted to range notation.  Empty both on non-hybrid CPUs.
+  P_LIST="" E_LIST=""
+  local dir cap id maxcap="" pairs=() p=() e=()
+  for dir in "$CPU_ROOT"/cpu[0-9]*; do
+    [[ -r "$dir/cpu_capacity" ]] || continue
+    read -r cap < "$dir/cpu_capacity" || continue
+    [[ "$cap" =~ ^[0-9]+$ ]] || continue
+    id="${dir##*/cpu}"
+    pairs+=("$id:$cap")
+    if [[ -z "$maxcap" || "$cap" -gt "$maxcap" ]]; then
+      maxcap="$cap"
+    fi
+  done
+  (( ${#pairs[@]} > 0 )) || return 1
+  local pair
+  for pair in "${pairs[@]}"; do
+    if [[ "${pair#*:}" == "$maxcap" ]]; then
+      p+=("${pair%%:*}")
+    else
+      e+=("${pair%%:*}")
+    fi
+  done
+  (( ${#p[@]} > 0 && ${#e[@]} > 0 )) || return 1
+  P_LIST="$(compact_int_list "${p[@]}")"
+  E_LIST="$(compact_int_list "${e[@]}")"
+  return 0
+}
+
+compact_int_list() {
+  # 0 1 2 3 8 9 10 -> 0-3,8-10
+  [[ $# -gt 0 ]] || return 1
+  local sorted=() out=() start prev n
+  mapfile -t sorted < <(printf '%s\n' "$@" | sort -nu)
+  (( ${#sorted[@]} > 0 )) || return 1
+  start="${sorted[0]}"; prev="$start"
+  for n in "${sorted[@]:1}"; do
+    if (( n == prev + 1 )); then
+      prev="$n"
+    else
+      if (( start == prev )); then out+=("$start"); else out+=("$start-$prev"); fi
+      start="$n"; prev="$n"
+    fi
+  done
+  if (( start == prev )); then out+=("$start"); else out+=("$start-$prev"); fi
+  local IFS=,
+  echo "${out[*]}"
+}
+
+setup_uid() {
+  local uid="$1"
+  [[ "$uid" =~ ^[0-9]+$ ]] || die "invalid uid '$uid'" 2
+  local gid
+  gid="$(id -g "$uid" 2>/dev/null)" || gid="$uid"
+
+  [[ -d "$CGROUP_ROOT/user.slice" ]] || {
+    log "cgroup v2 hierarchy not found – nothing to do"
+    return 0
+  }
+
+  local base="$CGROUP_ROOT/user.slice/user-${uid}.slice"
+  mkdir -p "$base" 2>/dev/null || true
+  [[ -d "$base" ]] || { log "cannot create ${base} – skipped"; return 0; }
+
+  # Controller availability propagates downward: root -> user.slice -> slice.
+  enable_controllers "$CGROUP_ROOT"                       cpu io memory pids cpuset
+  enable_controllers "$CGROUP_ROOT/user.slice"            cpu io memory pids cpuset
+  enable_controllers "$base"                              cpu io memory pids cpuset
+
+  # The delegation itself: slice dir + the three delegation files.
+  chown_delegation "$base" "$uid" "$gid"
+
+  # ── terminal pools ──────────────────────────────────────────────
+  local online
+  online="$(tr -d ' ' < "$CPU_ROOT/online" 2>/dev/null)"
+  [[ -n "$online" ]] || online="0"
+
+  local P_LIST="" E_LIST=""
+  hybrid_split || true
+
+  make_pool() {
+    local idx="$1" cpus="$2" partition="${3:-member}" d="$base/term-$1"
+    mkdir -p "$d" 2>/dev/null || return 0
+    enable_controllers "$d" cpu io memory pids cpuset
+    if [[ -n "$cpus" ]]; then
+      echo "$cpus" > "$d/cpuset.cpus" 2>/dev/null || true
+    fi
+    if [[ "$partition" != "member" ]]; then
+      echo "$partition" > "$d/cpuset.cpus.partition" 2>/dev/null || true
+    fi
+    chown_delegation "$d" "$uid" "$gid"
+  }
+
+  make_pool 0 "$online" member
+  if [[ -n "$P_LIST" && -n "$E_LIST" ]]; then
+    make_pool 1 "$P_LIST" "$POOL_PARTITION"
+    make_pool 2 "$E_LIST" "$POOL_PARTITION"
+  fi
+  # term-3 and above: created on demand by cgterm_attach (inherited cpuset).
+
+  log "uid ${uid}: delegation + pools ready under ${base}"
+}
+
+main() {
+  case "${1:-}" in
+    --help|-h) usage; exit 0 ;;
+    --uid)
+      [[ -n "${2:-}" ]] || die "usage: $0 --uid N" 2
+      setup_uid "$2"
+      exit 0
+      ;;
+    "") ;;
+    *) die "unknown argument '$1'" 2 ;;
+  esac
+
+  # LCA_TEST_ROOTLESS=1: documented test hook (harness check() runs as user)
+  [[ "$(id -u)" == "0" || -n "${LCA_TEST_ROOTLESS:-}" ]] || die "must run as root" 1
+
+  # Full pass: every uid that already has a user slice, plus the caller.
+  local uids=() u
+  for u in "$CGROUP_ROOT"/user.slice/user-*.slice; do
+    [[ -d "$u" ]] || continue
+    u="${u##*/user-}"; u="${u%.slice}"
+    uids+=("$u")
+  done
+  [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]] && \
+    uids+=("$(id -u "${SUDO_USER}")")
+  uids+=("$(id -u "$(logname 2>/dev/null || echo root)")")
+  uids+=("1000")
+
+  # De-duplicate (numeric uids only).
+  local done="" out=()
+  for u in "${uids[@]}"; do
+    [[ "$u" =~ ^[0-9]+$ ]] || continue
+    case " $done " in *" $u "*) continue ;; esac
+    done="$done $u"
+    out+=("$u")
+  done
+
+  for u in "${out[@]}"; do
+    setup_uid "$u"
+  done
+
+  # Persistence: the units re-run setup_uid at every user-slice activation
+  # (i.e. every login), because the slice cgroup is torn down on logout.
+  "$SYSTEMCTL" daemon-reload >/dev/null 2>&1 || true
+  local units=() unit
+  for u in 0 1000; do
+    unit="set-owner-cgroup-procs-${u}.service"
+    if [[ -f "$UNITDIR/${unit}" ]]; then
+      "$SYSTEMCTL" enable "$unit" >/dev/null 2>&1 || true
+      units+=("$unit")
+    fi
+  done
+  # Apply for the live session right now (slice must exist to matter).
+  for unit in "${units[@]}"; do
+    "$SYSTEMCTL" start "$unit" >/dev/null 2>&1 || true
+  done
+
+  log "done.  Log out and back in (or reboot) for a clean user-manager tree."
+}
+
+# Allow unit tests to source this file without executing main.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
