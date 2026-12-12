@@ -1,3 +1,115 @@
+diff --git a/autotests/drm/mockDrmTest.cpp b/autotests/drm/mockDrmTest.cpp
+index 74dbe80..05f93e7 100644
+--- a/autotests/drm/mockDrmTest.cpp
++++ b/autotests/drm/mockDrmTest.cpp
+@@ -17,6 +17,7 @@
+ #include "core/outputlayer.h"
+ #include "core/session.h"
+ #include "drm_backend.h"
++#include "drm_commit.h"
+ #include "drm_connector.h"
+ #include "drm_crtc.h"
+ #include "drm_egl_backend.h"
+@@ -31,6 +32,7 @@
+ #include "wayland/drmlease_v1_p.h"
+ 
+ #include <drm_fourcc.h>
++#include <cerrno>
+ #include <fcntl.h>
+ #include <sys/socket.h>
+ #include <sys/utsname.h>
+@@ -76,6 +78,7 @@ private Q_SLOTS:
+     void cleanup();
+ 
+     void testAmsDetection();
++    void testAtomicCommitEventLifecycle();
+     void testOutputDetection_data();
+     void testOutputDetection();
+     void testZeroModesHandling();
+@@ -147,6 +150,41 @@ void DrmTest::testAmsDetection()
+     }
+ }
+ 
++void DrmTest::testAtomicCommitEventLifecycle()
++{
++    const auto mockGpu = findPrimaryDevice(0);
++    QVERIFY(mockGpu);
++
++    const auto session = Session::create(Session::Type::Noop);
++    const auto backend = std::make_unique<DrmBackend>(session.get());
++    auto device = DrmDevice::open(mockGpu->devNode);
++    QVERIFY(device);
++    auto gpu = std::make_unique<DrmGpu>(backend.get(), mockGpu->fd, std::move(device));
++
++    {
++        DrmAtomicCommit commit(gpu.get());
++        commit.requestPageflipEvent(1);
++
++        mockGpu->atomicCommitFailureErrno.store(EBUSY);
++        mockGpu->atomicCommitFailureCount.store(1);
++        errno = 0;
++        const auto failedCommit = commit.commit();
++        QVERIFY(!failedCommit.has_value());
++        QCOMPARE(errno, EBUSY);
++        QVERIFY(commit.commit().has_value());
++    }
++
++    {
++        DrmAtomicCommit testCommit(gpu.get());
++        testCommit.requestPageflipEvent(1);
++        QVERIFY(testCommit.test().has_value());
++        QVERIFY(testCommit.test().has_value());
++    }
++
++    gpu.reset();
++    verifyCleanup(mockGpu.get());
++}
++
+ void DrmTest::testOutputDetection_data()
+ {
+     QTest::addColumn<bool>("atomicModeSetting");
+diff --git a/autotests/drm/mock_drm.cpp b/autotests/drm/mock_drm.cpp
+index f78734d..28a8d70 100644
+--- a/autotests/drm/mock_drm.cpp
++++ b/autotests/drm/mock_drm.cpp
+@@ -995,6 +995,17 @@ int drmModeAtomicCommit(int fd, drmModeAtomicReqPtr req, uint32_t flags, void *u
+         return -(errno = EINVAL);
+     }
+ 
++    if ((flags & DRM_MODE_PAGE_FLIP_EVENT) && !(flags & DRM_MODE_ATOMIC_TEST_ONLY)) {
++        int failuresLeft = gpu->atomicCommitFailureCount.load(std::memory_order_relaxed);
++        while (failuresLeft > 0) {
++            if (gpu->atomicCommitFailureCount.compare_exchange_weak(
++                    failuresLeft, failuresLeft - 1, std::memory_order_relaxed)) {
++                const int injectedErrno = gpu->atomicCommitFailureErrno.load(std::memory_order_relaxed);
++                return -(errno = injectedErrno > 0 ? injectedErrno : EIO);
++            }
++        }
++    }
++
+     QList<MockConnector> connCopies;
+     for (const auto &conn : std::as_const(gpu->connectors)) {
+         connCopies << *conn;
+diff --git a/autotests/drm/mock_drm.h b/autotests/drm/mock_drm.h
+index 6b7e087..51a7372 100644
+--- a/autotests/drm/mock_drm.h
++++ b/autotests/drm/mock_drm.h
+@@ -14,6 +14,7 @@
+ #include <QList>
+ #include <QMap>
+ #include <QRect>
++#include <atomic>
+ #include <memory>
+ #include <mutex>
+ #include <vector>
+@@ -206,5 +207,7 @@ public:
+     QList<drmModeObjectPropertiesPtr> drmObjectProperties;
+     QList<drmModePlaneResPtr> drmPlaneRes;
+     QList<MockLease> leases;
++    std::atomic<int> atomicCommitFailureCount{0};
++    std::atomic<int> atomicCommitFailureErrno{0};
+     std::mutex m_mutex;
+ };
 diff --git a/autotests/wayland/server/CMakeLists.txt b/autotests/wayland/server/CMakeLists.txt
 index 5fdeaf8..f5e5c36 100644
 --- a/autotests/wayland/server/CMakeLists.txt
@@ -293,7 +405,7 @@ index 896c260..566dab3 100644
      for (const auto &gpu : m_gpus) {
          gpu->releaseUnusedBuffers();
 diff --git a/src/backends/drm/drm_colorop.cpp b/src/backends/drm/drm_colorop.cpp
-index a3d493f..c372674 100644
+index a3d493f..e075463 100644
 --- a/src/backends/drm/drm_colorop.cpp
 +++ b/src/backends/drm/drm_colorop.cpp
 @@ -334,16 +334,17 @@ std::optional<DrmAbstractColorOp::Priority> DrmLutColorOp16::colorOpPreference(c
@@ -369,6 +481,24 @@ index a3d493f..c372674 100644
                      .reserved = 0,
                  };
              }
+@@ -982,7 +988,7 @@ void DrmNamed1DLut::bypass(DrmAtomicCommit *commit)
+ std::optional<DrmAbstractColorOp::Scaling> DrmNamed1DLut::inputScaling(const ColorOp &op) const
+ {
+     const auto evaluateMat = [](const QMatrix4x4 &mat, float value) {
+-        return (mat * QVector3D(value, value, value)).x();
++        return mat.map(QVector3D(value, value, value)).x();
+     };
+     if (const auto tf = std::get_if<InverseColorTransferFunction>(&op.operation)) {
+         // PQ_125 has 125 as the maximum value (instead of 10'000 or 1)
+@@ -1020,7 +1026,7 @@ std::optional<DrmAbstractColorOp::Scaling> DrmNamed1DLut::inputScaling(const Col
+ std::optional<DrmAbstractColorOp::Scaling> DrmNamed1DLut::outputScaling(const ColorOp &op) const
+ {
+     const auto evaluateMat = [](const QMatrix4x4 &mat, float value) {
+-        return (mat * QVector3D(value, value, value)).x();
++        return mat.map(QVector3D(value, value, value)).x();
+     };
+     if (const auto tf = std::get_if<ColorTransferFunction>(&op.operation)) {
+         // PQ_125 has 125 as the maximum value (instead of 10'000 or 1)
 diff --git a/src/backends/drm/drm_colorop.h b/src/backends/drm/drm_colorop.h
 index b2df6db..2c80fac 100644
 --- a/src/backends/drm/drm_colorop.h
@@ -401,7 +531,7 @@ index b2df6db..2c80fac 100644
  };
  
 diff --git a/src/backends/drm/drm_commit.cpp b/src/backends/drm/drm_commit.cpp
-index 9bae7bb..dc474c9 100644
+index 9bae7bb..17ef255 100644
 --- a/src/backends/drm/drm_commit.cpp
 +++ b/src/backends/drm/drm_commit.cpp
 @@ -18,8 +18,14 @@
@@ -428,7 +558,34 @@ index 9bae7bb..dc474c9 100644
  {
  }
  
-@@ -68,12 +75,17 @@ DrmCommit *DrmCommit::take(uintptr_t id)
+@@ -46,10 +53,7 @@ DrmCommit::DrmCommit(const DrmCommit &other)
+ DrmCommit::~DrmCommit()
+ {
+     Q_ASSERT(QThread::currentThread() == QCoreApplication::instance()->thread());
+-    if (m_id) {
+-        std::lock_guard lock(s_commitsMutex);
+-        s_commits.remove(*m_id);
+-    }
++    cancelPageflipRegistration();
+ }
+ 
+ uintptr_t DrmCommit::registerPageflip()
+@@ -62,18 +66,32 @@ uintptr_t DrmCommit::registerPageflip()
+     return *m_id;
+ }
+ 
++void DrmCommit::cancelPageflipRegistration() noexcept
++{
++    std::lock_guard lock(s_commitsMutex);
++    if (m_id) {
++        s_commits.remove(*m_id);
++        m_id.reset();
++    }
++}
++
+ DrmCommit *DrmCommit::take(uintptr_t id)
+ {
+     std::lock_guard lock(s_commitsMutex);
      return s_commits.take(id);
  }
  
@@ -448,7 +605,7 @@ index 9bae7bb..dc474c9 100644
  {
      m_defunct = true;
  }
-@@ -102,32 +114,75 @@ std::expected<void, OutputError> DrmCommit::errnoToError()
+@@ -102,32 +120,75 @@ std::expected<void, OutputError> DrmCommit::errnoToError()
  DrmAtomicCommit::DrmAtomicCommit(DrmGpu *gpu, const QList<DrmPipeline *> &pipelines)
      : DrmCommit(gpu)
      , m_pipelines(pipelines)
@@ -531,7 +688,7 @@ index 9bae7bb..dc474c9 100644
          addProperty(plane->inFenceFd, buffer ? buffer->syncFd().get() : -1);
      }
      m_planes.emplace(plane);
-@@ -146,7 +201,7 @@ void DrmAtomicCommit::setVrr(DrmCrtc *crtc, bool vrr)
+@@ -146,7 +207,7 @@ void DrmAtomicCommit::setVrr(DrmCrtc *crtc, bool vrr)
      m_vrr = vrr;
  }
  
@@ -540,7 +697,7 @@ index 9bae7bb..dc474c9 100644
  {
      m_mode = mode;
  }
-@@ -177,6 +232,11 @@ std::expected<void, OutputError> DrmAtomicCommit::commit()
+@@ -177,6 +238,11 @@ std::expected<void, OutputError> DrmAtomicCommit::commit()
      return doCommit(flags);
  }
  
@@ -552,7 +709,7 @@ index 9bae7bb..dc474c9 100644
  std::expected<void, OutputError> DrmAtomicCommit::commitModeset()
  {
      m_modeset = true;
-@@ -185,38 +245,52 @@ std::expected<void, OutputError> DrmAtomicCommit::commitModeset()
+@@ -185,39 +251,64 @@ std::expected<void, OutputError> DrmAtomicCommit::commitModeset()
  
  std::expected<void, OutputError> DrmAtomicCommit::doCommit(uint32_t flags)
  {
@@ -574,7 +731,11 @@ index 9bae7bb..dc474c9 100644
 -        for (const auto &[property, value] : properties) {
 -            propertyIds.push_back(property);
 -            values.push_back(value);
-+    if (m_crtc) {
++    // TEST_ONLY only validates the requested state. A pageflip event is invalid for
++    // TEST_ONLY ioctls and would also register a commit that can never receive an event.
++    if (flags & DRM_MODE_ATOMIC_TEST_ONLY) {
++        flags &= ~DRM_MODE_PAGE_FLIP_EVENT;
++    } else if (m_crtc) {
 +        flags |= DRM_MODE_PAGE_FLIP_EVENT;
 +    }
 +    if (isTearing()) {
@@ -622,11 +783,20 @@ index 9bae7bb..dc474c9 100644
      };
 -    const bool success = drmIoctl(m_gpu->fd(), DRM_IOCTL_MODE_ATOMIC, &commitData) == 0;
 -    if (!success) {
+-        return errnoToError();
 +    if (drmIoctl(m_gpuFd, DRM_IOCTL_MODE_ATOMIC, &commitData) != 0) [[unlikely]] {
-         return errnoToError();
++        const int savedErrno = errno;
++        if (flags & DRM_MODE_PAGE_FLIP_EVENT) {
++            cancelPageflipRegistration();
++        }
++        errno = savedErrno;
++        auto error = errnoToError();
++        errno = savedErrno;
++        return error;
      }
      return {};
-@@ -225,21 +299,19 @@ std::expected<void, OutputError> DrmAtomicCommit::doCommit(uint32_t flags)
+ }
+@@ -225,21 +316,19 @@ std::expected<void, OutputError> DrmAtomicCommit::doCommit(uint32_t flags)
  void DrmAtomicCommit::pageFlipped(std::chrono::nanoseconds timestamp)
  {
      Q_ASSERT(QThread::currentThread() == QCoreApplication::instance()->thread());
@@ -654,7 +824,7 @@ index 9bae7bb..dc474c9 100644
          frame->presented(timestamp, m_mode);
      }
      m_frames.clear();
-@@ -251,6 +323,13 @@ void DrmAtomicCommit::pageFlipped(std::chrono::nanoseconds timestamp)
+@@ -251,6 +340,13 @@ void DrmAtomicCommit::pageFlipped(std::chrono::nanoseconds timestamp)
      }
  }
  
@@ -668,7 +838,7 @@ index 9bae7bb..dc474c9 100644
  bool DrmAtomicCommit::areBuffersReadable() const
  {
      return std::ranges::all_of(m_buffers, [](const auto &pair) {
-@@ -268,35 +347,78 @@ void DrmAtomicCommit::setDeadline(std::chrono::steady_clock::time_point deadline
+@@ -268,35 +364,78 @@ void DrmAtomicCommit::setDeadline(std::chrono::steady_clock::time_point deadline
      }
  }
  
@@ -756,7 +926,7 @@ index 9bae7bb..dc474c9 100644
      if (!m_targetPageflipTime) {
          m_targetPageflipTime = onTop->m_targetPageflipTime;
      } else if (onTop->m_targetPageflipTime) {
-@@ -312,17 +434,17 @@ void DrmAtomicCommit::merge(DrmAtomicCommit *onTop)
+@@ -312,17 +451,17 @@ void DrmAtomicCommit::merge(DrmAtomicCommit *onTop)
      }
  }
  
@@ -777,7 +947,7 @@ index 9bae7bb..dc474c9 100644
  {
      return m_targetPageflipTime;
  }
-@@ -333,7 +455,7 @@ bool DrmAtomicCommit::isReadyFor(std::chrono::steady_clock::time_point pageflipT
+@@ -333,7 +472,7 @@ bool DrmAtomicCommit::isReadyFor(std::chrono::steady_clock::time_point pageflipT
      return (!m_targetPageflipTime || pageflipTarget + s_pageflipSlop >= *m_targetPageflipTime) && areBuffersReadable();
  }
  
@@ -787,7 +957,7 @@ index 9bae7bb..dc474c9 100644
      return m_mode == PresentationMode::Async || m_mode == PresentationMode::AdaptiveAsync;
  }
 diff --git a/src/backends/drm/drm_commit.h b/src/backends/drm/drm_commit.h
-index 9c5abd8..098395f 100644
+index 9c5abd8..51e09b0 100644
 --- a/src/backends/drm/drm_commit.h
 +++ b/src/backends/drm/drm_commit.h
 @@ -1,9 +1,6 @@
@@ -820,7 +990,7 @@ index 9c5abd8..098395f 100644
  class DrmPipeline;
  class OutputFrame;
  
-@@ -41,21 +39,23 @@ class DrmCommit
+@@ -41,21 +39,24 @@ class DrmCommit
  public:
      virtual ~DrmCommit();
  
@@ -841,13 +1011,14 @@ index 9c5abd8..098395f 100644
      DrmCommit(const DrmCommit &other);
  
      uintptr_t registerPageflip();
++    void cancelPageflipRegistration() noexcept;
  
      DrmGpu *const m_gpu;
 +    const int m_gpuFd;
      bool m_defunct = false;
  
  private:
-@@ -65,40 +65,50 @@ private:
+@@ -65,40 +66,50 @@ private:
  class DrmAtomicCommit : public DrmCommit
  {
  public:
@@ -912,7 +1083,7 @@ index 9c5abd8..098395f 100644
  
      /**
       * NOTE if this is called multiple times, the pageflip event is only submitted
-@@ -107,17 +117,20 @@ public:
+@@ -107,17 +118,20 @@ public:
      void requestPageflipEvent(uint32_t crtcId);
  
  private:
@@ -939,7 +1110,7 @@ index 9c5abd8..098395f 100644
      bool m_modeset = false;
      std::optional<uint32_t> m_crtc;
      PresentationMode m_mode = PresentationMode::VSync;
-@@ -128,8 +141,8 @@ class DrmLegacyCommit : public DrmCommit
+@@ -128,8 +142,8 @@ class DrmLegacyCommit : public DrmCommit
  public:
      DrmLegacyCommit(DrmPipeline *pipeline, const std::shared_ptr<DrmFramebuffer> &buffer, const std::shared_ptr<OutputFrame> &frame);
  
@@ -951,7 +1122,7 @@ index 9c5abd8..098395f 100644
  
  private:
 diff --git a/src/backends/drm/drm_commit_thread.cpp b/src/backends/drm/drm_commit_thread.cpp
-index 76fcea7..838cfa2 100644
+index 76fcea7..3a89dbd 100644
 --- a/src/backends/drm/drm_commit_thread.cpp
 +++ b/src/backends/drm/drm_commit_thread.cpp
 @@ -13,305 +13,671 @@
@@ -1836,7 +2007,7 @@ index 76fcea7..838cfa2 100644
      }
  }
  
-@@ -320,99 +686,431 @@ DrmCommitThread::~DrmCommitThread()
+@@ -320,99 +686,432 @@ DrmCommitThread::~DrmCommitThread()
      if (m_thread) {
          {
              std::unique_lock lock(m_mutex);
@@ -1871,16 +2042,16 @@ index 76fcea7..838cfa2 100644
 +    submit();
 +}
 +
-+bool DrmCommitThread::tryCommit(std::unique_ptr<DrmAtomicCommit> &&commit, uint32_t flags)
++DrmCommitThread::TryCommitResult DrmCommitThread::tryCommit(std::unique_ptr<DrmAtomicCommit> &&commit, uint32_t flags)
 +{
 +    Q_ASSERT(QThread::currentThread() == thread());
 +    if (!commit) [[unlikely]] {
-+        return false;
++        return TryCommitResult::Failed;
 +    }
 +
 +    std::unique_lock lock(m_mutex);
 +    if (m_committed || !m_commits.empty()) {
-+        return false;
++        return TryCommitResult::Busy;
 +    }
 +
 +    const auto now = std::chrono::steady_clock::now();
@@ -1888,8 +2059,9 @@ index 76fcea7..838cfa2 100644
 +    commit->setDeadline(now);
 +    qCDebug(KWIN_DRM_COMMIT) << "tryCommit immediate flags" << flags;
 +    if (!commit->commitWithFlags(flags)) [[unlikely]] {
-+        qCDebug(KWIN_DRM_COMMIT) << "tryCommit failed errno" << errno;
-+        return false;
++        const int savedErrno = errno;
++        qCDebug(KWIN_DRM_COMMIT) << "tryCommit failed errno" << savedErrno;
++        return savedErrno == EBUSY ? TryCommitResult::Busy : TryCommitResult::Failed;
 +    }
 +
 +    // Cursor-only atomic updates submitted without PAGE_FLIP_EVENT don't get a
@@ -1897,7 +2069,7 @@ index 76fcea7..838cfa2 100644
 +    // the commit object die on return. This mirrors the legacy cursor ioctl path:
 +    // it is a state update, not a frame presentation event.
 +    commit->applyPlaneBuffers();
-+    return true;
++    return TryCommitResult::Submitted;
 +}
 +
  void DrmCommitThread::addCommit(std::unique_ptr<DrmAtomicCommit> &&commit)
@@ -2308,7 +2480,7 @@ index 76fcea7..838cfa2 100644
 -}
 +} // namespace KWin
 diff --git a/src/backends/drm/drm_commit_thread.h b/src/backends/drm/drm_commit_thread.h
-index 94ecee4..35a3ac9 100644
+index 94ecee4..9ef62cf 100644
 --- a/src/backends/drm/drm_commit_thread.h
 +++ b/src/backends/drm/drm_commit_thread.h
 @@ -10,7 +10,14 @@
@@ -2326,15 +2498,21 @@ index 94ecee4..35a3ac9 100644
  #include <mutex>
  #include <vector>
  
-@@ -30,47 +37,64 @@ class DrmCommitThread : public QObject
+@@ -30,47 +37,70 @@ class DrmCommitThread : public QObject
  
  public:
      explicit DrmCommitThread(DrmGpu *gpu, const QString &name);
 -    ~DrmCommitThread();
 +    ~DrmCommitThread() override;
++
++    enum class TryCommitResult {
++        Submitted,
++        Busy,
++        Failed,
++    };
  
      void addCommit(std::unique_ptr<DrmAtomicCommit> &&commit);
-+    bool tryCommit(std::unique_ptr<DrmAtomicCommit> &&commit, uint32_t flags);
++    TryCommitResult tryCommit(std::unique_ptr<DrmAtomicCommit> &&commit, uint32_t flags);
      void setPendingCommit(std::unique_ptr<DrmLegacyCommit> &&commit);
  
      /**
@@ -3734,7 +3912,7 @@ index 5e8cf94..de2ed56 100644
  }
  
 diff --git a/src/backends/drm/drm_pipeline.cpp b/src/backends/drm/drm_pipeline.cpp
-index 3a69f8d..bfd474a 100644
+index 3a69f8d..1000bfc 100644
 --- a/src/backends/drm/drm_pipeline.cpp
 +++ b/src/backends/drm/drm_pipeline.cpp
 @@ -9,7 +9,9 @@
@@ -3840,7 +4018,7 @@ index 3a69f8d..bfd474a 100644
  {
      const auto size = m_pending.mode->size();
      const float aspectRatio = size.width() / static_cast<float>(size.height());
-@@ -506,15 +555,47 @@ std::expected<void, OutputError> DrmPipeline::presentAsync(OutputLayer *layer, s
+@@ -506,15 +555,50 @@ std::expected<void, OutputError> DrmPipeline::presentAsync(OutputLayer *layer, s
      }
      const auto drmLayer = static_cast<DrmPipelineLayer *>(layer);
      if (drmLayer->plane()) {
@@ -3860,25 +4038,28 @@ index 3a69f8d..bfd474a 100644
 +            m_legacyCursorFastPathFailed = true;
 +        }
 +        bool directCommitRejected = false;
-+        if (s_directCursorCommit) {
++        if (s_directCursorCommit && !s_preemptiveCursorTest) {
 +            // Hardware cursor movement must not be queued behind fixed-vblank primary flips. If it
 +            // is, high-rate mouse input in a vsync game floods the commit queue with cursor-only
 +            // commits, pushes the primary frame behind stale pointer updates, and reproduces the
 +            // "move mouse -> fps tanks" failure. Cursor-only updates carry no OutputFrame and need
 +            // no presentation feedback, so submit them right away when no pageflip is in flight.
-+            // tryCommit() leaves the commit with the caller while the commit thread is busy; if the
-+            // kernel rejects it the queued path below (now with a full-state test) is used.
 +            auto directUpdate = std::make_unique<DrmAtomicCommit>(gpu(), QList{this});
 +            directUpdate->setPresentationMode(m_pending.presentationMode);
 +            if (prepareAtomicPlane(directUpdate.get(), drmLayer->plane(), drmLayer, nullptr)) {
 +                directUpdate->setAllowedVrrDelay(allowedVrrDelay);
-+                directCommitRejected = !m_commitThread->tryCommit(std::move(directUpdate), DRM_MODE_ATOMIC_NONBLOCK);
++                const auto result = m_commitThread->tryCommit(std::move(directUpdate), DRM_MODE_ATOMIC_NONBLOCK);
++                if (result == DrmCommitThread::TryCommitResult::Submitted) {
++                    return {};
++                }
++                // Busy means thread contention or a transient kernel EBUSY, neither of which
++                // proves that the cursor state is invalid. Queue it without an extra TEST_ONLY.
++                directCommitRejected = result == DrmCommitThread::TryCommitResult::Failed;
 +            }
 +        }
 +        // test the full state, to take pending commits into account. This ioctl runs on the main
-+        // thread for every cursor move; the commit thread detects the same errors on the real commit
-+        // (which only costs a dropped cursor update that the next move replaces), so by default the
-+        // test is only run after a commit was rejected or when explicitly requested.
++        // thread after a hard direct-commit rejection or when explicitly requested. A busy direct
++        // commit is queued normally instead of being treated as a kernel rejection.
 +        if (directCommitRejected || s_preemptiveCursorTest) {
 +            auto err = DrmPipeline::commitPipelinesAtomic({this}, gpu(), CommitMode::Test, nullptr, {});
 +            if (!err.has_value()) {
@@ -3893,7 +4074,7 @@ index 3a69f8d..bfd474a 100644
          if (!err.has_value()) {
              return err;
          }
-@@ -534,19 +615,20 @@ void DrmPipeline::applyPendingChanges()
+@@ -534,19 +618,20 @@ void DrmPipeline::applyPendingChanges()
      m_output->renderLoop()->setRefreshRate(m_pending.mode->refreshRate());
  }
  
@@ -3917,7 +4098,7 @@ index 3a69f8d..bfd474a 100644
      const auto safetyMargin = m_commitThread->pageFlipped(timestamp);
      // the commit thread adjusts the safety margin on every commit
      m_output->renderLoop()->setPresentationSafetyMargin(safetyMargin);
-@@ -564,17 +646,17 @@ void DrmPipeline::setOutput(DrmOutput *output)
+@@ -564,17 +649,17 @@ void DrmPipeline::setOutput(DrmOutput *output)
      }
  }
  
@@ -3938,7 +4119,7 @@ index 3a69f8d..bfd474a 100644
  {
      return m_pending.crtc && m_pending.mode && m_pending.active;
  }
-@@ -584,37 +666,37 @@ void DrmPipeline::revertPendingChanges()
+@@ -584,37 +669,37 @@ void DrmPipeline::revertPendingChanges()
      m_pending = m_next;
  }
  
@@ -3983,7 +4164,7 @@ index 3a69f8d..bfd474a 100644
  {
      return m_pending.enabled;
  }
-@@ -624,27 +706,27 @@ QList<DrmPipelineLayer *> DrmPipeline::layers() const
+@@ -624,27 +709,27 @@ QList<DrmPipelineLayer *> DrmPipeline::layers() const
      return m_pending.layers;
  }
  
@@ -8694,9 +8875,68 @@ index 5ad5b0a..03c1f8e 100644
                  }
              }
 diff --git a/src/input.cpp b/src/input.cpp
-index 76e0829..2e3d876 100644
+index 76e0829..78d278a 100644
 --- a/src/input.cpp
 +++ b/src/input.cpp
+@@ -1612,7 +1612,7 @@ public:
+             return false;
+         }
+         const QPointF p = event->position - decoration->window()->pos();
+-        QHoverEvent e(QEvent::HoverMove, p, p);
++        QHoverEvent e(QEvent::HoverMove, p, event->position, p);
+         QCoreApplication::instance()->sendEvent(decoration->decoration(), &e);
+         decoration->window()->processDecorationMove(p, event->position);
+         return true;
+@@ -1702,7 +1702,7 @@ public:
+         m_lastGlobalTouchPos = event->pos;
+         m_lastLocalTouchPos = event->pos - decoration->window()->pos();
+ 
+-        QHoverEvent hoverEvent(QEvent::HoverMove, m_lastLocalTouchPos, m_lastLocalTouchPos);
++        QHoverEvent hoverEvent(QEvent::HoverMove, m_lastLocalTouchPos, m_lastGlobalTouchPos, m_lastLocalTouchPos);
+         QCoreApplication::sendEvent(decoration->decoration(), &hoverEvent);
+ 
+         QMouseEvent e(QEvent::MouseButtonPress, m_lastLocalTouchPos, event->pos, Qt::LeftButton, Qt::LeftButton, input()->keyboardModifiers());
+@@ -1729,7 +1729,7 @@ public:
+         m_lastGlobalTouchPos = event->pos;
+         m_lastLocalTouchPos = event->pos - decoration->window()->pos();
+ 
+-        QHoverEvent e(QEvent::HoverMove, m_lastLocalTouchPos, m_lastLocalTouchPos);
++        QHoverEvent e(QEvent::HoverMove, m_lastLocalTouchPos, m_lastGlobalTouchPos, m_lastLocalTouchPos);
+         QCoreApplication::instance()->sendEvent(decoration->decoration(), &e);
+         decoration->window()->processDecorationMove(m_lastLocalTouchPos, event->pos);
+         return true;
+@@ -1761,7 +1761,7 @@ public:
+         QCoreApplication::sendEvent(decoration->decoration(), &e);
+         decoration->window()->processDecorationButtonRelease(Qt::LeftButton);
+ 
+-        QHoverEvent leaveEvent(QEvent::HoverLeave, QPointF(), QPointF());
++        QHoverEvent leaveEvent(QEvent::HoverLeave, QPointF(), QPointF(), QPointF());
+         QCoreApplication::sendEvent(decoration->decoration(), &leaveEvent);
+ 
+         m_lastGlobalTouchPos = QPointF();
+@@ -1778,11 +1778,11 @@ public:
+         }
+         if (event->type == TabletToolProximityEvent::EnterProximity) {
+             const QPointF p = event->position - decoration->window()->pos();
+-            QHoverEvent e(QEvent::HoverMove, p, p);
++            QHoverEvent e(QEvent::HoverMove, p, event->position, p);
+             QCoreApplication::instance()->sendEvent(decoration->decoration(), &e);
+             decoration->window()->processDecorationMove(p, event->position);
+         } else {
+-            QHoverEvent leaveEvent(QEvent::HoverLeave, QPointF(), QPointF());
++            QHoverEvent leaveEvent(QEvent::HoverLeave, QPointF(), QPointF(), QPointF());
+             QCoreApplication::sendEvent(decoration->decoration(), &leaveEvent);
+         }
+ 
+@@ -1797,7 +1797,7 @@ public:
+         }
+         const QPointF p = event->position - decoration->window()->pos();
+ 
+-        QHoverEvent e(QEvent::HoverMove, p, p);
++        QHoverEvent e(QEvent::HoverMove, p, event->position, p);
+         QCoreApplication::instance()->sendEvent(decoration->decoration(), &e);
+         decoration->window()->processDecorationMove(p, event->position);
+ 
 @@ -3467,6 +3467,31 @@ Window *InputRedirection::findToplevel(const QPointF &pos)
              return nullptr;
          }
@@ -10798,57 +11038,6 @@ index adb96cf..0000000
 -}
 -
 -}
-diff --git a/src/wayland/commit_timing_v1.h b/src/wayland/commit_timing_v1.h
-deleted file mode 100644
-index ae17cb0..0000000
---- a/src/wayland/commit_timing_v1.h
-+++ /dev/null
-@@ -1,45 +0,0 @@
--/*
--    SPDX-FileCopyrightText: 2025-2026 Xaver Hugl <xaver.hugl@kde.org>
--
--    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
--*/
--#pragma once
--
--#include <QObject>
--#include <QPointer>
--
--#include "wayland/qwayland-server-commit-timing-v1.h"
--
--namespace KWin
--{
--
--class Display;
--class SurfaceInterface;
--
--class CommitTimingManagerV1 : public QObject, private QtWaylandServer::wp_commit_timing_manager_v1
--{
--    Q_OBJECT
--
--public:
--    explicit CommitTimingManagerV1(Display *display, QObject *parent);
--
--private:
--    void wp_commit_timing_manager_v1_destroy(Resource *resource) override;
--    void wp_commit_timing_manager_v1_get_timer(Resource *resource, uint32_t id, struct ::wl_resource *surface) override;
--};
--
--class CommitTimingSurfaceV1 : private QtWaylandServer::wp_commit_timer_v1
--{
--public:
--    explicit CommitTimingSurfaceV1(wl_client *client, uint32_t id, uint32_t version, SurfaceInterface *surface);
--    ~CommitTimingSurfaceV1() override;
--
--private:
--    void wp_commit_timer_v1_destroy_resource(Resource *resource) override;
--    void wp_commit_timer_v1_set_timestamp(Resource *resource, uint32_t tv_sec_hi, uint32_t tv_sec_lo, uint32_t tv_nsec) override;
--    void wp_commit_timer_v1_destroy(Resource *resource) override;
--
--    const QPointer<SurfaceInterface> m_surface;
--};
--
--}
 diff --git a/src/wayland/committiming_p.h b/src/wayland/committiming_p.h
 new file mode 100644
 index 0000000..d04b304
@@ -11035,57 +11224,66 @@ index 0000000..d2b447a
 +}
 +
 +} // namespace KWin
-diff --git a/src/wayland/committiming_v1.h b/src/wayland/committiming_v1.h
-new file mode 100644
-index 0000000..2db4151
---- /dev/null
+diff --git a/src/wayland/commit_timing_v1.h b/src/wayland/committiming_v1.h
+similarity index 59%
+rename from src/wayland/commit_timing_v1.h
+rename to src/wayland/committiming_v1.h
+index ae17cb0..2db4151 100644
+--- a/src/wayland/commit_timing_v1.h
 +++ b/src/wayland/committiming_v1.h
-@@ -0,0 +1,46 @@
-+/*
+@@ -1,22 +1,21 @@
+ /*
+-    SPDX-FileCopyrightText: 2025-2026 Xaver Hugl <xaver.hugl@kde.org>
 +    SPDX-FileCopyrightText: 2026 Vlad Zahorodnii <vlad.zahorodnii@kde.org>
-+
-+    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
-+*/
-+#pragma once
-+
-+#include "wayland/qwayland-server-commit-timing-v1.h"
-+
+ 
+     SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+ */
+ #pragma once
+ 
+-#include <QObject>
+-#include <QPointer>
+-
+ #include "wayland/qwayland-server-commit-timing-v1.h"
+ 
 +#include <QObject>
 +
-+namespace KWin
-+{
-+
-+class Display;
-+class SurfaceInterface;
-+
+ namespace KWin
+ {
+ 
+ class Display;
+ class SurfaceInterface;
+ 
+-class CommitTimingManagerV1 : public QObject, private QtWaylandServer::wp_commit_timing_manager_v1
 +class CommitTimingManagerV1 : public QObject, public QtWaylandServer::wp_commit_timing_manager_v1
-+{
-+    Q_OBJECT
-+
-+public:
-+    explicit CommitTimingManagerV1(Display *display, QObject *parent);
-+
-+private:
-+    void wp_commit_timing_manager_v1_destroy(Resource *resource) override;
-+    void wp_commit_timing_manager_v1_get_timer(Resource *resource, uint32_t id, struct ::wl_resource *surface) override;
-+};
-+
+ {
+     Q_OBJECT
+ 
+@@ -28,18 +27,20 @@ private:
+     void wp_commit_timing_manager_v1_get_timer(Resource *resource, uint32_t id, struct ::wl_resource *surface) override;
+ };
+ 
+-class CommitTimingSurfaceV1 : private QtWaylandServer::wp_commit_timer_v1
 +class CommitTimerV1 : public QtWaylandServer::wp_commit_timer_v1
-+{
-+public:
+ {
+ public:
+-    explicit CommitTimingSurfaceV1(wl_client *client, uint32_t id, uint32_t version, SurfaceInterface *surface);
+-    ~CommitTimingSurfaceV1() override;
 +    explicit CommitTimerV1(wl_client *client, uint32_t id, uint32_t version, SurfaceInterface *surface);
 +    ~CommitTimerV1() override;
 +
 +    void notifySurfaceDestroyed() noexcept;
-+
-+private:
-+    void wp_commit_timer_v1_destroy_resource(Resource *resource) override;
-+    void wp_commit_timer_v1_destroy(Resource *resource) override;
+ 
+ private:
+     void wp_commit_timer_v1_destroy_resource(Resource *resource) override;
+-    void wp_commit_timer_v1_set_timestamp(Resource *resource, uint32_t tv_sec_hi, uint32_t tv_sec_lo, uint32_t tv_nsec) override;
+     void wp_commit_timer_v1_destroy(Resource *resource) override;
 +    void wp_commit_timer_v1_set_timestamp(Resource *resource, uint32_t tvSecHi, uint32_t tvSecLo, uint32_t tvNsec) override;
-+
+ 
+-    const QPointer<SurfaceInterface> m_surface;
 +    SurfaceInterface *m_surface;
-+};
-+
+ };
+ 
+-}
 +} // namespace KWin
 diff --git a/src/wayland/contenttype_v1.cpp b/src/wayland/contenttype_v1.cpp
 index de146c9..c7fa8ef 100644
