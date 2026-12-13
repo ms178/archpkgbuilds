@@ -915,7 +915,7 @@ end
 git clone --filter=blob:none --depth=1 https://github.com/llvm/llvm-project.git || die "Clone failed"
 cd llvm-project || die "cd llvm-project failed"
 # v3 patch contexts are pinned to this exact official LLVM revision.
-set -g LLVM_REBASE_COMMIT f6b8a7b7fc61406017cd5364a383c81d6560bbae
+set -g LLVM_REBASE_COMMIT 38dc29fdb98f6a02ffaa867c3725f1c800bf25d4
 if test (git rev-parse HEAD) != "$LLVM_REBASE_COMMIT"
     git fetch --depth=1 origin "$LLVM_REBASE_COMMIT"; or die "Could not fetch the v3 LLVM base"
 end
