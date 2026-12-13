@@ -1,57 +1,672 @@
 pkgname=lib32-mimalloc
-_pkgname=mimalloc
-pkgver=3.5.3
-pkgrel=2.1
-pkgdesc='General-purpose allocator with excellent performance characteristics (32-bit)'
-arch=('x86_64')
-url="https://github.com/microsoft/mimalloc"
-license=('MIT')
-depends=('glibc' 'mimalloc')
-makedepends=('git' 'cmake')
+pkgver=3.7.2
+pkgrel=6.1
+pkgdesc='General-purpose allocator with excellent performance characteristics (32-bit/i686 build)'
+arch=(x86_64)
+url='https://github.com/microsoft/mimalloc'
+license=(MIT)
+depends=(glibc)
+makedepends=(git cmake ninja clang llvm lld)
+provides=("lib32-mimalloc=$pkgver")
+conflicts=(lib32-mimalloc)
+options=(!strip)
 source=("$pkgname::git+$url#tag=v${pkgver}"
-#ms178-1.patch
+        # Add patches here, e.g.:
+        ms178-1.patch
 )
-b2sums=('SKIP')
+b2sums=('SKIP'
+        '5a71f6421d7f548767b4743d42f1e077d46d3b49c030d81e7915b5d1209e23ba43db7d0af90c47dd9fac431f1643fb551cdedc543453df93c644059ade64b069')
 
+#####################################################################
+#  Prepare – apply patches from source array                       #
+#####################################################################
 prepare() {
-  cd "${srcdir}/lib32-mimalloc"
+  cd "$pkgname"
 
   for src in "${source[@]}"; do
     src="${src%%::*}"
     src="${src##*/}"
-    [[ $src = *.patch ]] || continue
+    [[ $src == *.patch ]] || continue
+    echo "Applying patch: $src"
     patch -Np1 -i "../${src}"
   done
 }
 
+#####################################################################
+#  pkgver – derive from git tag                                    #
+#####################################################################
 pkgver() {
   cd "$pkgname"
   git describe --tags | sed 's/^v//'
 }
 
+#####################################################################
+#  Training workload generator                                     #
+#                                                                   #
+#  Comprehensive PGO training for mimalloc covering:               #
+#   • All size classes: small (≤256B), medium (≤4KB), large, huge  #
+#   • Standard API: malloc, calloc, realloc, free                  #
+#   • mimalloc API: mi_malloc, mi_zalloc, mi_calloc, mi_realloc,  #
+#     mi_recalloc, mi_reallocn, mi_malloc_small, mi_strdup        #
+#   • Aligned allocations: mi_malloc_aligned, mi_zalloc_aligned,  #
+#     mi_calloc_aligned, mi_realloc_aligned                        #
+#   • Heap API: mi_heap_new/delete/destroy, mi_heap_malloc/zalloc,#
+#     mi_heap_calloc, mi_heap_realloc, mi_heap_malloc_aligned     #
+#   • Introspection: mi_usable_size, mi_good_size                  #
+#   • Collection: mi_collect (GC/reclamation paths)                #
+#   • Thread lifecycle: mi_thread_init / mi_thread_done            #
+#   • Bursty allocate-many / free-many patterns                    #
+#   • Scaled: threads = max(4, 2×online_cores), rounds × iters    #
+#####################################################################
+_generate_training_c() {
+  cat > "$srcdir/mimalloc_training.c" <<'TRAINEOF'
+#define _POSIX_C_SOURCE 200809L
+#include <mimalloc.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <unistd.h>
+
+/* ── Tunables ─────────────────────────────────────────────────── */
+#define MAX_PTRS          8192
+#define SMALL_CEIL        256       /* bin allocation ceiling      */
+#define MEDIUM_CEIL       4096
+#define LARGE_CEIL        (256 * 1024)
+#define HUGE_CEIL         (8 * 1024 * 1024)
+#define TOUCH_CAP         8192      /* max bytes to memset         */
+#define NUM_ROUNDS        3
+
+/* ── Per-thread state ─────────────────────────────────────────── */
+typedef struct {
+  void*       ptrs[MAX_PTRS];
+  size_t      sizes[MAX_PTRS];
+  int         count;
+  int         id;
+  unsigned    seed;
+} tstate_t;
+
+/* ── Helpers ──────────────────────────────────────────────────── */
+static inline void slot_free(tstate_t* s, int i) {
+  if (s->ptrs[i]) { mi_free(s->ptrs[i]); s->ptrs[i] = NULL; s->sizes[i] = 0; }
+}
+
+static inline int next_slot(tstate_t* s) {
+  return (s->count++) % MAX_PTRS;
+}
+
+static inline void touch(void* p, size_t n) {
+  memset(p, 0xAB, n < TOUCH_CAP ? n : TOUCH_CAP);
+}
+
+/* ── Phase: small allocations (bin fast-path) ─────────────────── */
+static void phase_small(tstate_t* s) {
+  for (int i = 0; i < 2000; i++) {
+    int idx = next_slot(s);
+    slot_free(s, idx);
+    size_t sz = (rand_r(&s->seed) % SMALL_CEIL) + 1;
+    void* p = mi_malloc(sz);
+    if (p) { s->ptrs[idx] = p; s->sizes[idx] = sz; touch(p, sz); }
+  }
+}
+
+/* ── Phase: medium allocations (page-level) ───────────────────── */
+static void phase_medium(tstate_t* s) {
+  for (int i = 0; i < 500; i++) {
+    int idx = next_slot(s);
+    slot_free(s, idx);
+    size_t sz = SMALL_CEIL + rand_r(&s->seed) % (MEDIUM_CEIL - SMALL_CEIL);
+    void* p = mi_malloc(sz);
+    if (p) { s->ptrs[idx] = p; s->sizes[idx] = sz; touch(p, sz); }
+  }
+}
+
+/* ── Phase: large allocations ─────────────────────────────────── */
+static void phase_large(tstate_t* s) {
+  for (int i = 0; i < 100; i++) {
+    int idx = next_slot(s);
+    slot_free(s, idx);
+    size_t sz = MEDIUM_CEIL + rand_r(&s->seed) % (LARGE_CEIL - MEDIUM_CEIL);
+    void* p = mi_malloc(sz);
+    if (p) { s->ptrs[idx] = p; s->sizes[idx] = sz; touch(p, sz); }
+  }
+}
+
+/* ── Phase: huge allocations (direct mmap) ────────────────────── */
+static void phase_huge(tstate_t* s) {
+  for (int i = 0; i < 20; i++) {
+    int idx = next_slot(s);
+    slot_free(s, idx);
+    size_t sz = LARGE_CEIL + rand_r(&s->seed) % (HUGE_CEIL - LARGE_CEIL);
+    void* p = mi_malloc(sz);
+    if (p) { s->ptrs[idx] = p; s->sizes[idx] = sz; touch(p, sz); }
+  }
+}
+
+/* ── Phase: realloc / recalloc patterns ───────────────────────── */
+static void phase_realloc(tstate_t* s) {
+  for (int i = 0; i < 600; i++) {
+    size_t sz = (rand_r(&s->seed) % 1024) + 1;
+    void* p = mi_malloc(sz);
+    if (!p) continue;
+    touch(p, sz);
+
+    /* grow */
+    size_t nsz = sz * 2 + rand_r(&s->seed) % 1024;
+    void* q = mi_realloc(p, nsz);
+    if (q) { p = q; sz = nsz; }
+
+    /* shrink */
+    nsz = sz / 2;
+    if (nsz > 0) {
+      q = mi_realloc(p, nsz);
+      if (q) { p = q; sz = nsz; }
+    }
+
+    /* mi_recalloc – zero-initialized realloc
+       Note (3.7.2): `mi_recalloc` is now a 4-arg macro forwarding to
+       `mi_recalloc_sized(p, oldcount, newcount, size)`. The old 3-arg form
+       survives only as a deprecated parenthesized function. Pass SIZE_MAX as
+       `oldcount` — this is exactly what the deprecated 3-arg wrapper does
+       (src/alloc/alloc.c), so the semantics are unchanged. */
+    size_t cnt = (rand_r(&s->seed) % 100) + 1;
+    q = mi_recalloc_sized(p, SIZE_MAX, cnt, 16);
+    if (q) p = q;
+
+    /* mi_reallocn */
+    q = mi_reallocn(p, (rand_r(&s->seed) % 50) + 1, 32);
+    if (q) p = q;
+
+    mi_free(p);
+  }
+}
+
+/* ── Phase: calloc and zalloc ─────────────────────────────────── */
+static void phase_calloc(tstate_t* s) {
+  for (int i = 0; i < 400; i++) {
+    int idx = next_slot(s);
+    slot_free(s, idx);
+    size_t cnt = (rand_r(&s->seed) % 200) + 1;
+    size_t sz  = (rand_r(&s->seed) % 256) + 1;
+    void* p;
+    if (rand_r(&s->seed) & 1)
+      p = mi_calloc(cnt, sz);
+    else
+      p = mi_zalloc(cnt * sz);
+    if (p) { s->ptrs[idx] = p; s->sizes[idx] = cnt * sz; }
+  }
+}
+
+/* ── Phase: aligned allocations ───────────────────────────────── */
+static void phase_aligned(tstate_t* s) {
+  static const size_t aligns[] = { 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096 };
+  static const int naligns = sizeof(aligns) / sizeof(aligns[0]);
+
+  for (int i = 0; i < 300; i++) {
+    int idx = next_slot(s);
+    slot_free(s, idx);
+    size_t a = aligns[rand_r(&s->seed) % naligns];
+    size_t sz = a * ((rand_r(&s->seed) % 64) + 1);
+
+    void* p = NULL;
+    switch (rand_r(&s->seed) % 4) {
+      case 0: p = mi_malloc_aligned(sz, a); break;
+      case 1: p = mi_zalloc_aligned(sz, a); break;
+      case 2: p = mi_calloc_aligned(1, sz, a); break;
+      case 3: p = mi_malloc_aligned_at(sz, a, 0); break;
+    }
+    if (p) {
+      s->ptrs[idx] = p;
+      s->sizes[idx] = sz;
+      touch(p, sz);
+    }
+  }
+}
+
+/* ── Phase: heap API ──────────────────────────────────────────── */
+static void phase_heap(tstate_t* s) {
+  mi_heap_t* heap = mi_heap_new();
+  if (!heap) return;
+
+  void* ptrs[256];
+
+  /* allocate from heap */
+  for (int i = 0; i < 256; i++) {
+    size_t sz = (rand_r(&s->seed) % 1024) + 1;
+    if (rand_r(&s->seed) & 1)
+      ptrs[i] = mi_heap_malloc(heap, sz);
+    else
+      ptrs[i] = mi_heap_zalloc(heap, sz);
+    if (ptrs[i]) touch(ptrs[i], sz);
+  }
+
+  /* heap calloc */
+  for (int i = 0; i < 64; i++) {
+    int idx = rand_r(&s->seed) % 256;
+    if (ptrs[idx]) { mi_free(ptrs[idx]); ptrs[idx] = NULL; }
+    size_t cnt = (rand_r(&s->seed) % 32) + 1;
+    size_t sz  = (rand_r(&s->seed) % 256) + 1;
+    ptrs[idx] = mi_heap_calloc(heap, cnt, sz);
+  }
+
+  /* heap realloc */
+  for (int i = 0; i < 64; i++) {
+    int idx = rand_r(&s->seed) % 256;
+    if (!ptrs[idx]) continue;
+    size_t nsz = (rand_r(&s->seed) % 2048) + 1;
+    void* p = mi_heap_realloc(heap, ptrs[idx], nsz);
+    if (p) { ptrs[idx] = p; touch(p, nsz < 64 ? nsz : 64); }
+  }
+
+  /* heap aligned */
+  for (int i = 0; i < 32; i++) {
+    int idx = rand_r(&s->seed) % 256;
+    if (ptrs[idx]) { mi_free(ptrs[idx]); ptrs[idx] = NULL; }
+    size_t a = 1ULL << (rand_r(&s->seed) % 8 + 3);   /* 8..1024 */
+    size_t sz = a * ((rand_r(&s->seed) % 16) + 1);
+    ptrs[idx] = mi_heap_malloc_aligned(heap, sz, a);
+    if (ptrs[idx]) touch(ptrs[idx], sz < 256 ? sz : 256);
+  }
+
+  /* heap collect (exercises reclamation path) */
+  mi_heap_collect(heap, false);
+
+  /* free remaining */
+  for (int i = 0; i < 256; i++)
+    if (ptrs[i]) mi_free(ptrs[i]);
+
+  mi_heap_collect(heap, true);
+  mi_heap_delete(heap);
+}
+
+/* ── Phase: mi_malloc_small + introspection ───────────────────── */
+static void phase_introspect(tstate_t* s) {
+  for (int i = 0; i < 400; i++) {
+    int idx = next_slot(s);
+    slot_free(s, idx);
+    size_t sz = (rand_r(&s->seed) % 128) + 1;    /* small only */
+    void* p = mi_malloc_small(sz);
+    if (!p) continue;
+    s->ptrs[idx] = p;
+    s->sizes[idx] = sz;
+
+    /* exercise introspection */
+    size_t usable = mi_usable_size(p);
+    size_t good   = mi_good_size(sz);
+    (void)usable; (void)good;
+  }
+}
+
+/* ── Phase: strdup / strndup ──────────────────────────────────── */
+static void phase_strdup(tstate_t* s) {
+  static const char* strs[] = {
+    "hello", "world", "mimalloc", "profile-guided", "optimization",
+    "a somewhat longer string for training coverage"
+  };
+  static const int nstrs = sizeof(strs) / sizeof(strs[0]);
+
+  for (int i = 0; i < 100; i++) {
+    int idx = next_slot(s);
+    slot_free(s, idx);
+    const char* src = strs[rand_r(&s->seed) % nstrs];
+    char* dup = (rand_r(&s->seed) & 1) ? mi_strdup(src) : mi_strndup(src, 16);
+    if (dup) { s->ptrs[idx] = dup; s->sizes[idx] = strlen(dup) + 1; }
+  }
+}
+
+/* ── Phase: bursty alloc/free ─────────────────────────────────── */
+static void phase_burst(tstate_t* s) {
+  for (int b = 0; b < 5; b++) {
+    /* allocate many */
+    for (int i = 0; i < MAX_PTRS / 2; i++) {
+      int idx = next_slot(s);
+      slot_free(s, idx);
+      size_t sz = (rand_r(&s->seed) % 4096) + 1;
+      void* p = mi_malloc(sz);
+      if (p) { s->ptrs[idx] = p; s->sizes[idx] = sz; touch(p, sz); }
+    }
+    /* free many */
+    for (int i = 0; i < MAX_PTRS / 2; i++) {
+      int idx = rand_r(&s->seed) % MAX_PTRS;
+      slot_free(s, idx);
+    }
+  }
+}
+
+/* ── Phase: mixed (random dispatch) ───────────────────────────── */
+static void phase_mixed(tstate_t* s) {
+  switch (rand_r(&s->seed) % 10) {
+    case 0: phase_small(s);      break;
+    case 1: phase_medium(s);     break;
+    case 2: phase_large(s);      break;
+    case 3: phase_realloc(s);    break;
+    case 4: phase_aligned(s);    break;
+    case 5: phase_heap(s);       break;
+    case 6: phase_calloc(s);     break;
+    case 7: phase_introspect(s); break;
+    case 8: phase_strdup(s);     break;
+    case 9: phase_burst(s);      break;
+  }
+}
+
+/* ── Cleanup ──────────────────────────────────────────────────── */
+static void cleanup(tstate_t* s) {
+  for (int i = 0; i < MAX_PTRS; i++)
+    slot_free(s, i);
+}
+
+/* ── Thread entry point ───────────────────────────────────────── */
+static void* thread_worker(void* arg) {
+  tstate_t* s = (tstate_t*)arg;
+  s->seed = (unsigned int)(time(NULL) ^ (uintptr_t)(s->id + 1) * 0x9e3779b9U);
+
+  mi_thread_init();
+
+  /* Phase 1 – structured exercises, one of each */
+  phase_small(s);
+  phase_medium(s);
+  phase_large(s);
+  phase_huge(s);
+  phase_realloc(s);
+  phase_calloc(s);
+  phase_aligned(s);
+  phase_heap(s);
+  phase_introspect(s);
+  phase_strdup(s);
+
+  /* Phase 2 – random mixed workload */
+  for (int i = 0; i < 60; i++)
+    phase_mixed(s);
+
+  /* Phase 3 – bursty alloc/free */
+  phase_burst(s);
+
+  /* Cleanup */
+  cleanup(s);
+
+  mi_thread_done();
+  return NULL;
+}
+
+/* ── Main ─────────────────────────────────────────────────────── */
+int main(void) {
+  // PGO training workload: exercise multi-threaded allocation, but keep
+  // the concurrent thread count bounded. Each worker thread allocates its
+  // own thread-local state through mimalloc's shared meta-allocator
+  // (theap_meta). Launching ~2x cores simultaneous threads (e.g. 56 on a
+  // 28-core host) overwhelms that allocator and triggers
+  // "unable to allocate thread local variables" (mi_thread_locals_expand
+  // returns NULL). This is independent of 32/64-bit and is purely a
+  // training-workload property, so cap the count well below the failure
+  // threshold (measured stable up to 24; 16 gives ample margin while still
+  // covering multi-threaded allocation paths for PGO profiling).
+  int nthreads = sysconf(_SC_NPROCESSORS_ONLN) * 2;
+  if (nthreads < 4)  nthreads = 4;
+  if (nthreads > 16) nthreads = 16;
+
+  printf("mimalloc PGO training: %d threads × %d rounds\n", nthreads, NUM_ROUNDS);
+
+  mi_process_init();
+
+  pthread_t* threads = (pthread_t*)mi_malloc(sizeof(pthread_t) * (size_t)nthreads);
+  tstate_t*  states  = (tstate_t*)mi_calloc((size_t)nthreads, sizeof(tstate_t));
+  if (!threads || !states) {
+    fprintf(stderr, "Failed to allocate thread state\n");
+    return 1;
+  }
+
+  for (int round = 0; round < NUM_ROUNDS; round++) {
+    printf("  round %d/%d\n", round + 1, NUM_ROUNDS);
+
+    for (int i = 0; i < nthreads; i++) {
+      states[i].id    = i;
+      states[i].count = 0;
+      pthread_create(&threads[i], NULL, thread_worker, &states[i]);
+    }
+    for (int i = 0; i < nthreads; i++)
+      pthread_join(threads[i], NULL);
+
+    /* exercise GC / reclamation between rounds */
+    mi_collect(false);
+  }
+
+  mi_collect(true);
+
+  mi_free(threads);
+  mi_free(states);
+
+  printf("Training complete.\n");
+  return 0;
+}
+TRAINEOF
+}
+
+#####################################################################
+#  Build – 3-stage CS-PGO (32-bit / i686)                          #
+#                                                                   #
+#   Stage 1: PGO instrumentation + training → stage1.profdata      #
+#   Stage 2: CS-PGO instrumentation (using stage1 profile)         #
+#            + training → merge(stage1, stage2) = cs.profdata      #
+#   Stage 3: Final optimised build using merged CS-PGO profile     #
+#
+#   NOTE: The 64-bit PKGBUILD additionally runs a Stage-4 BOLT pass.
+#   BOLT (llvm-bolt) is a post-link binary optimizer that operates on
+#   X86-64 and AArch64 ELF binaries ONLY — it does NOT support 32-bit
+#   / i686 ELF (see llvm/llvm-project#70328 and the BOLT README). A
+#   32-bit .so therefore cannot be BOLT-optimised, so the BOLT stage is
+#   intentionally omitted here. The PGO + CS-PGO + training workload
+#   (Stages 1-3) is identical to the 64-bit PKGBUILD.
+#####################################################################
 build() {
-  export CC="clang -m32"
-  export CXX="clang++ -m32"
-  export PKG_CONFIG_PATH='/usr/lib32/pkgconfig'
+  cd "$pkgname"
+  _generate_training_c
 
-  cmake -S "$pkgname" -B build \
-    -DCMAKE_INSTALL_PREFIX=/usr \
-    -DCMAKE_INSTALL_LIBDIR=lib32 \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DMI_BUILD_SHARED=ON \
-    -DMI_BUILD_STATIC=OFF \
-    -DMI_BUILD_OBJECT=OFF \
-    -DMI_INSTALL_TOPLEVEL=OFF # Correctly set to OFF
+  # ── LLVM/Clang toolchain ────────────────────────────────────────
+  export CC=clang
+  export CXX=clang++
+  export AR=llvm-ar
+  export NM=llvm-nm
+  export RANLIB=llvm-ranlib
 
-  cmake --build build
+  # ── Preserve pristine makepkg flags as ARRAYS ───────────────────
+  #    read -ra splits on $IFS (whitespace) only — no glob expansion.
+  #    "${arr[@]}" expands each element as a separate, properly quoted
+  #    word.  This is the correct bash pattern for compiler flag lists.
+  local -a _BASE_CFLAGS _BASE_LDFLAGS
+  read -ra _BASE_CFLAGS  <<< "$CFLAGS"
+  read -ra _BASE_LDFLAGS <<< "$LDFLAGS"
+
+  # ── 32-bit target + libatomic-alignment advisory ──────────────────────────
+  #   -m32 selects the i686 target for EVERY compilation path
+  #   (cmake sources AND the direct training-program compile below),
+  #   so the training binary matches the 32-bit library ABI.
+  #   -Wno-atomic-alignment silences clang's advisory that 64-bit
+  #   atomics on a 4-byte-aligned field "may incur significant
+  #   performance penalty" on i686 — correctness is unaffected; libatomic
+  #   is the correct runtime fallback for 64-bit atomics on i686 (there
+  #   is no hardware 64-bit atomic on 32-bit x86).
+  _BASE_CFLAGS+=(-m32 -Wno-atomic-alignment -Wno-backend-plugin)
+
+  # LTO+PGO profile-cfg-mismatch advisories: lld's --lto-pgo-warn-mismatch
+  # (on by default) warns when the trained PGO profile's control-flow hash
+  # differs slightly from the recompiled code after optimisation. This is
+  # expected and harmless (profiles are collected on a training workload,
+  # not the final binary), so the targeted switch silences the noise without
+  # hiding any real diagnostic.
+  _BASE_LDFLAGS+=(-Wl,--no-lto-pgo-warn-mismatch)
+
+  # String versions for cmake -D (cmake expects a single string argument)
+  # Note: mimalloc is a pure-C project; CXXFLAGS are never used, so they are
+  # not passed to cmake (passing them would trigger an unused-variable warning).
+  local _BASE_CFLAGS_STR="${_BASE_CFLAGS[*]}"
+  local _BASE_LDFLAGS_STR="${_BASE_LDFLAGS[*]}"
+
+  # ── Common cmake options (shared across all stages) ──────────────
+  local _cmake_common=(
+    -D CMAKE_INSTALL_PREFIX=/usr
+    -D MI_BUILD_SHARED=ON
+    -D MI_BUILD_STATIC=OFF
+    -D MI_BUILD_OBJECT=OFF
+    -D MI_INSTALL_TOPLEVEL=OFF
+    -D MI_OVERRIDE=ON
+    -D CMAKE_UNITY_BUILD=OFF
+    -D MI_USE_LIBATOMIC=ON
+    -D CMAKE_INSTALL_LIBDIR=lib32
+  )
+
+  # ── PGO flag helpers ────────────────────────────────────────────
+  #    Return a SPACE-SEPARATED STRING suitable for cmake -D.
+  #    Callers also build arrays for direct clang invocations.
+  _pgo_gen_flags() {
+    local dir="$1"
+    echo "-fprofile-generate=${dir} -fno-omit-frame-pointer -g3" \
+         "-Xclang -mllvm -Xclang -vp-counters-per-site=300" \
+         "-Xclang -mllvm -Xclang -runtime-counter-relocation" \
+         "-Xclang -mllvm -Xclang -enable-value-profiling"
+  }
+
+  _cspgo_gen_flags() {
+    local profile="$1" dir="$2"
+    echo "-fprofile-use=${profile}" \
+         "-fcs-profile-generate=${dir}" \
+         "-fno-omit-frame-pointer -g3" \
+         "-Xclang -mllvm -Xclang -vp-counters-per-site=300" \
+         "-Xclang -mllvm -Xclang -runtime-counter-relocation" \
+         "-Xclang -mllvm -Xclang -enable-value-profiling"
+  }
+
+  _pgo_use_flags() {
+    local profile="$1"
+    echo "-fprofile-use=${profile}"
+  }
+
+  # ── Helper: build, test, and train one stage ────────────────────
+  #    $1 = build dir name   $2 = label   $3 = extra flags (string for cmake)
+  _run_training() {
+    local build_dir="$1"
+    local label="$2"
+    local extra_cflags="$3"
+
+    # Build and run unit tests (exercises many internal paths)
+    ( cd "$build_dir"; ctest --output-on-failure -j"$(nproc)" ) || true
+
+    # Build a combined flags array for direct clang invocation.
+    # _BASE_CFLAGS is already an array; extra_cflags is a string
+    # that needs splitting — read -ra handles that safely.
+    local -a _train_cflags
+    read -ra _train_cflags <<< "${_BASE_CFLAGS[*]} ${extra_cflags}"
+
+    echo "  [$label] Compiling training program..."
+    clang "${_train_cflags[@]}" -pthread \
+          -I"${srcdir}/$pkgname/include" \
+          -L"${srcdir}/$pkgname/${build_dir}" \
+          "$srcdir/mimalloc_training.c" \
+          -o "$srcdir/mimalloc_training" \
+          -lmimalloc || { echo "ERROR: training compilation failed for $label"; return 1; }
+
+    # Run training workload
+    echo "  [$label] Running training workload..."
+    LD_LIBRARY_PATH="${srcdir}/$pkgname/${build_dir}" \
+      "$srcdir/mimalloc_training" || true
+  }
+
+  ########################
+  # Stage 1: PGO generate #
+  ########################
+  local _pgo_dir="$srcdir/pgo"
+  rm -rf "$_pgo_dir"
+  mkdir -p "$_pgo_dir"
+
+  local _s1_flags
+  _s1_flags=$(_pgo_gen_flags "$_pgo_dir")
+
+  echo "==> Stage 1/3: PGO instrumentation build..."
+  cmake -B build-pgo-gen -G Ninja \
+        "${_cmake_common[@]}" \
+        -D "CMAKE_C_FLAGS=${_BASE_CFLAGS_STR} ${_s1_flags}" \
+        -D "CMAKE_EXE_LINKER_FLAGS=${_BASE_LDFLAGS_STR} ${_s1_flags}" \
+        -D "CMAKE_SHARED_LINKER_FLAGS=${_BASE_LDFLAGS_STR} ${_s1_flags}" \
+        -D CMAKE_BUILD_TYPE=None
+  ninja -C build-pgo-gen
+
+  _run_training build-pgo-gen "stage1-pgo" "$_s1_flags"
+
+  # Merge stage-1 profile data
+  echo "  [stage1] Merging profile data..."
+  llvm-profdata merge -output="$_pgo_dir/stage1.profdata" "$_pgo_dir"/*.profraw
+  rm -f "$_pgo_dir"/*.profraw
+
+  ########################
+  # Stage 2: CS-PGO gen  #
+  ########################
+  local _cs_dir="$srcdir/cspgo"
+  rm -rf "$_cs_dir"
+  mkdir -p "$_cs_dir"
+
+  local _s2_flags
+  _s2_flags=$(_cspgo_gen_flags "$_pgo_dir/stage1.profdata" "$_cs_dir")
+
+  echo "==> Stage 2/3: CS-PGO instrumentation build..."
+  cmake -B build-cspgo-gen -G Ninja \
+        "${_cmake_common[@]}" \
+        -D "CMAKE_C_FLAGS=${_BASE_CFLAGS_STR} ${_s2_flags}" \
+        -D "CMAKE_EXE_LINKER_FLAGS=${_BASE_LDFLAGS_STR} ${_s2_flags}" \
+        -D "CMAKE_SHARED_LINKER_FLAGS=${_BASE_LDFLAGS_STR} ${_s2_flags}" \
+        -D CMAKE_BUILD_TYPE=None
+  ninja -C build-cspgo-gen
+
+  _run_training build-cspgo-gen "stage2-cspgo" "$_s2_flags"
+
+  # Merge CS-PGO data with stage-1 profile
+  echo "  [stage2] Merging CS-PGO + stage-1 profiles..."
+  llvm-profdata merge -output="$_cs_dir/cs.profdata" \
+                      "$_cs_dir"/*.profraw \
+                      "$_pgo_dir/stage1.profdata"
+  rm -f "$_cs_dir"/*.profraw
+
+  ########################
+  # Stage 3: Final build #
+  ########################
+  #   Final optimised build consuming the merged CS-PGO profile.
+  #   (No --emit-relocs and no BOLT: BOLT only supports 64-bit ELF.)
+  local _s3_flags
+  _s3_flags=$(_pgo_use_flags "$_cs_dir/cs.profdata")
+
+  echo "==> Stage 3/3: Final optimised build with merged CS-PGO profile..."
+  cmake -B build-final -G Ninja \
+        "${_cmake_common[@]}" \
+        -D "CMAKE_C_FLAGS=${_BASE_CFLAGS_STR} ${_s3_flags}" \
+        -D "CMAKE_EXE_LINKER_FLAGS=${_BASE_LDFLAGS_STR} ${_s3_flags}" \
+        -D "CMAKE_SHARED_LINKER_FLAGS=${_BASE_LDFLAGS_STR} ${_s3_flags}" \
+        -D CMAKE_BUILD_TYPE=Release
+  ninja -C build-final
 }
 
+#####################################################################
 check() {
-  cd build
-  ctest --output-on-failure
+  cd "$pkgname/build-final"
+  LD_LIBRARY_PATH="$PWD" ctest --output-on-failure -j"$(nproc)"
 }
 
+#####################################################################
+#  Package                                                          #
+#                                                                   #
+#  options=(!strip) is set so we control stripping manually here.  #
+#  llvm-strip is used for correct handling of LLVM-generated bins.  #
+#####################################################################
 package() {
-  DESTDIR="$pkgdir" cmake --install build
-  install -vDm644 -t "$pkgdir/usr/share/licenses/$pkgname" "$pkgname/LICENSE"
+  cd "$pkgname"
+  DESTDIR="$pkgdir" cmake --install build-final
+
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname"
+
+  # Manual stripping (required because options=(!strip))
+  find "$pkgdir" -type f \( -name '*.so*' -o -name '*.a' -o -executable \) -print0 2>/dev/null | \
+    while IFS= read -r -d '' file; do
+      if llvm-strip --strip-unneeded "$file" 2>/dev/null || llvm-strip --strip-all "$file" 2>/dev/null; then
+        : # stripped successfully
+      fi
+    done
 }
