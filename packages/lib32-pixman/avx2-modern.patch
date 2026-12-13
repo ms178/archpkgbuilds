@@ -1,45 +1,8 @@
-From: Super-Genius Pixman Developer <genius@pixman.org>
-Subject: [PATCH] pixman: Add modern AVX2 optimized backend
-
-This patch introduces a new AVX2-accelerated backend for common
-compositing operations, significantly improving performance on modern
-x86 CPUs.
-
-It combines and updates the original work from Raghuveer Devulapalli,
-porting the build system integration from Autotools to Meson and
-improving code clarity and robustness after a thorough audit.
-
-Key features:
-- AVX2-optimized implementations for OVER, ADD, OVER_REVERSE, and
-  OUT_REVERSE compositing operations.
-- New fast paths for a8r8g8b8 and a8b8g8r8 formats.
-- An optimized fetcher for the x8r8g8b8 format.
-- Robust, cross-compiler runtime CPU detection for AVX2, including OS
-  support verification (OSXSAVE).
-- Full and correct integration with the Meson build system.
-
-Performance benefits benchmarked on an Intel(R) Core(TM) i9-7900 CPU @
-3.30GHz.
-
-| cairo-perf-trace      | AVX2 Avg | SSE2 Avg | % change |
-|-----------------------+----------+----------+----------|
-| poppler               | 1.125s   | 1.284s   | +14.13%  |
-| firefox-canvas-scroll | 2.503s   | 2.853s   | +13.98%  |
----
- meson.build                  | 30 +++++++++++
- meson.options                |  5 ++
- pixman/meson.build           | 11 ++++
- pixman/pixman-avx2.c         | 642 +++++++++++++++++++++++++++++++++++++++++++
- pixman/pixman-private.h      |  5 ++
- pixman/pixman-x86.c          | 61 ++++++++++++++++++--
- 6 files changed, 746 insertions(+), 8 deletions(-)
- create mode 100644 pixman/pixman-avx2.c
-
 diff --git a/meson.build b/meson.build
-index f47b689..5f411b5 100644
+index 2a50c9e..6db1802 100644
 --- a/meson.build
 +++ b/meson.build
-@@ -267,6 +267,36 @@ elif use_ssse3.enabled()
+@@ -224,6 +224,36 @@ elif use_ssse3.enabled()
    error('ssse3 Support unavailable, but required')
  endif
  
@@ -77,23 +40,23 @@ index f47b689..5f411b5 100644
  have_vmx = false
  vmx_flags = ['-maltivec', '-mabi=altivec']
 diff --git a/meson.options b/meson.options
-index a081297..89b78a0 100644
+index 12c0266..8393132 100644
 --- a/meson.options
 +++ b/meson.options
-@@ -42,6 +42,11 @@
+@@ -38,6 +38,11 @@ option(
+   type : 'feature',
    description : 'Use X86 SSSE3 intrinsic optimized paths',
  )
- option(
++option(
 +  'avx2',
 +  type : 'feature',
 +  description : 'Use X86 AVX2 intrinsic optimized paths',
 +)
-+option(
+ option(
    'vmx',
    type : 'feature',
-   description : 'Use PPC VMX/Altivec intrinsic optimized paths',
 diff --git a/pixman/meson.build b/pixman/meson.build
-index 7203ab3..4b0451a 100644
+index 5d66b43..78be7d8 100644
 --- a/pixman/meson.build
 +++ b/pixman/meson.build
 @@ -48,6 +48,7 @@ simds = [
@@ -102,22 +65,14 @@ index 7203ab3..4b0451a 100644
    ['ssse3', have_ssse3, ssse3_flags, []],
 +  ['avx2', have_avx2, avx2_flags, []],
    ['vmx', have_vmx, vmx_flags, []],
-   ['arm-simd', have_armv6_simd, [],
-    ['pixman-arm-simd-asm.S', 'pixman-arm-simd-asm-scaled.S']],
-@@ -76,6 +77,7 @@ pixman_files = files(
-   'pixman-access.c',
-   'pixman-access-accessors.c',
-   'pixman-arm.c',
-+  'pixman-avx2.c',
-   'pixman-bits-image.c',
-   'pixman-combine32.c',
-   'pixman-combine-float.c',
+   ['power8', have_power8, power8_flags, []],
+   ['power9', have_power9, power9_flags, []],
 diff --git a/pixman/pixman-avx2.c b/pixman/pixman-avx2.c
 new file mode 100644
-index 0000000..60e4514
+index 0000000..1f27918
 --- /dev/null
 +++ b/pixman/pixman-avx2.c
-@@ -0,0 +1,613 @@
+@@ -0,0 +1,606 @@
 +/*
 + *  pixman-avx2.c — AVX2 fast paths for Pixman
 + *
@@ -282,13 +237,6 @@ index 0000000..60e4514
 +/*  32-bit pixel helpers                                                */
 +/* -------------------------------------------------------------------- */
 +static force_inline __m256i
-+create_mask_2x32_256 (uint32_t mask0, uint32_t mask1)
-+{
-+    return _mm256_set_epi32 (mask0, mask1, mask0, mask1,
-+                             mask0, mask1, mask0, mask1);
-+}
-+
-+static force_inline __m256i
 +unpack_32_1x256 (uint32_t data)
 +{
 +    return _mm256_unpacklo_epi8 (
@@ -312,15 +260,15 @@ index 0000000..60e4514
 +                 __m256i         data_mask)
 +{
 +    __m256i src = load_256_unaligned_masked ((const int *)ps, data_mask);
++    __m256i mask, s_lo, s_hi, m_lo, m_hi;
 +
 +    if (!pm)
 +        return src;
 +
-+    __m256i mask = load_256_unaligned_masked ((const int *)pm, data_mask);
++    mask = load_256_unaligned_masked ((const int *)pm, data_mask);
 +    if (is_transparent_256 (mask))
 +        return _mm256_setzero_si256 ();
 +
-+    __m256i s_lo, s_hi, m_lo, m_hi;
 +    unpack_256_2x256 (src,  &s_lo, &s_hi);
 +    unpack_256_2x256 (mask, &m_lo, &m_hi);
 +    expand_alpha_2x256 (m_lo, m_hi, &m_lo, &m_hi);
@@ -732,7 +680,7 @@ index 0000000..60e4514
 +    return imp;
 +}
 diff --git a/pixman/pixman-private.h b/pixman/pixman-private.h
-index 74d23e4..050a316 100644
+index ba9d870..c719dd3 100644
 --- a/pixman/pixman-private.h
 +++ b/pixman/pixman-private.h
 @@ -1,27 +1,58 @@
@@ -811,7 +759,7 @@ index 74d23e4..050a316 100644
  #include "pixman-compiler.h"
  
  /*
-@@ -630,6 +660,11 @@ pixman_implementation_t *
+@@ -650,6 +680,11 @@ pixman_implementation_t *
  _pixman_implementation_create_ssse3 (pixman_implementation_t *fallback);
  #endif
  
@@ -824,7 +772,7 @@ index 74d23e4..050a316 100644
  pixman_implementation_t *
  _pixman_implementation_create_arm_simd (pixman_implementation_t *fallback);
 diff --git a/pixman/pixman-x86.c b/pixman/pixman-x86.c
-index 05297c4..697841c 100644
+index 3216da9..57b2aba 100644
 --- a/pixman/pixman-x86.c
 +++ b/pixman/pixman-x86.c
 @@ -19,178 +19,217 @@
@@ -853,39 +801,9 @@ index 05297c4..697841c 100644
 +#define ECX_SSSE3    (1u << 9)
 +#define ECX_OSXSAVE  (1u << 27)
 +#define ECX_AVX      (1u << 28)
-+
-+#define EDX_MMX      (1u << 23)
-+#define EDX_SSE      (1u << 25)
-+#define EDX_SSE2     (1u << 26)
-+
-+#define EBX_AVX2     (1u << 5)
-+
-+/* -------------------------------------------------------------------- */
-+/*  Very small abstraction around CPUID                                 */
-+/* -------------------------------------------------------------------- */
-+#if defined(__GNUC__) || defined(__clang__)
-+#   include <cpuid.h>
-+
-+static inline void
-+pixman_cpuid (uint32_t leaf,
-+              uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
-+{
-+    #   if defined(__i386__) && defined(__PIC__)
-+    /* Preserve EBX which is reserved for PIC base register.       */
-+    uint32_t ebx;
-+    __asm__ volatile ("xchgl %%ebx, %1 ; cpuid ; xchgl %%ebx, %1"
-+    : "=a" (*a), "=&r" (ebx), "=c" (*c), "=d" (*d)
-+    : "0" (leaf), "2" (0));
-+    *b = ebx;
-+    #   else
-+    __cpuid (leaf, *a, *b, *c, *d);
-+    #   endif
-+}
  
 -typedef enum
-+static inline uint64_t
-+pixman_xgetbv (void)
- {
+-{
 -    X86_MMX			= (1 << 0),
 -    X86_MMX_EXTENSIONS		= (1 << 1),
 -    X86_SSE			= (1 << 2) | X86_MMX_EXTENSIONS,
@@ -893,37 +811,25 @@ index 05297c4..697841c 100644
 -    X86_CMOV			= (1 << 4),
 -    X86_SSSE3			= (1 << 5)
 -} cpu_features_t;
--
++#define EDX_MMX      (1u << 23)
++#define EDX_SSE      (1u << 25)
++#define EDX_SSE2     (1u << 26)
+ 
 -#ifdef HAVE_GETISAX
-+    uint32_t eax, edx;
-+    __asm__ volatile (".byte 0x0f, 0x01, 0xd0"   /* xgetbv */
-+    : "=a" (eax), "=d" (edx)
-+    : "c" (0));
-+    return ((uint64_t)edx << 32) | eax;
-+}
++#define EBX_AVX2     (1u << 5)
  
 -#include <sys/auxv.h>
-+#elif defined(_MSC_VER) /*---------------------- MSVC -----------------*/
-+#   include <intrin.h>
-+#   pragma intrinsic(__cpuid)
-+#   pragma intrinsic(_xgetbv)
-+
-+static inline void
-+pixman_cpuid (uint32_t leaf,
-+              uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
-+{
-+    int regs[4];
-+    __cpuidex (regs, (int)leaf, 0);
-+    *a = (uint32_t)regs[0];
-+    *b = (uint32_t)regs[1];
-+    *c = (uint32_t)regs[2];
-+    *d = (uint32_t)regs[3];
-+}
++/* -------------------------------------------------------------------- */
++/*  Very small abstraction around CPUID                                 */
++/* -------------------------------------------------------------------- */
++#if defined(__GNUC__) || defined(__clang__)
++#   include <cpuid.h>
  
 -static cpu_features_t
 -detect_cpu_features (void)
-+static inline uint64_t
-+pixman_xgetbv (void)
++static inline void
++pixman_cpuid (uint32_t leaf,
++              uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
  {
 -    cpu_features_t features = 0;
 -    unsigned int result = 0;
@@ -943,25 +849,58 @@ index 05297c4..697841c 100644
 -	if (result & AV_386_SSSE3)
 -	    features |= X86_SSSE3;
 -    }
--
++    #   if defined(__i386__) && defined(__PIC__)
++    /* Preserve EBX which is reserved for PIC base register.       */
++    uint32_t ebx;
++    __asm__ volatile ("xchgl %%ebx, %1 ; cpuid ; xchgl %%ebx, %1"
++    : "=a" (*a), "=&r" (ebx), "=c" (*c), "=d" (*d)
++    : "0" (leaf), "2" (0));
++    *b = ebx;
++    #   else
++    __cpuid (leaf, *a, *b, *c, *d);
++    #   endif
++}
+ 
 -    return features;
-+    return _xgetbv (0);
++static inline uint64_t
++pixman_xgetbv (void)
++{
++    uint32_t eax, edx;
++    __asm__ volatile (".byte 0x0f, 0x01, 0xd0"   /* xgetbv */
++    : "=a" (eax), "=d" (edx)
++    : "c" (0));
++    return ((uint64_t)edx << 32) | eax;
  }
  
- #else
-+#   error "Unsupported compiler for CPUID/XGETBV"
-+#endif /* toolchain switch */
+-#else
++#elif defined(_MSC_VER) /*---------------------- MSVC -----------------*/
++#   include <intrin.h>
++#   pragma intrinsic(__cpuid)
++#   pragma intrinsic(_xgetbv)
  
 -#if defined (__GNUC__)
 -#include <cpuid.h>
 -#elif defined(_MSC_VER)
 -#include <intrin.h>
 -#endif
--
++static inline void
++pixman_cpuid (uint32_t leaf,
++              uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
++{
++    int regs[4];
++    __cpuidex (regs, (int)leaf, 0);
++    *a = (uint32_t)regs[0];
++    *b = (uint32_t)regs[1];
++    *c = (uint32_t)regs[2];
++    *d = (uint32_t)regs[3];
++}
+ 
 -static void
 -pixman_cpuid (uint32_t feature,
 -	      uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
--{
++static inline uint64_t
++pixman_xgetbv (void)
+ {
 -#if defined (__GNUC__)
 -    *a = *b = *c = *d = 0;
 -    __get_cpuid(feature, a, b, c, d);
@@ -977,7 +916,13 @@ index 05297c4..697841c 100644
 -#else
 -#error Unknown compiler
 -#endif
--}
++    return _xgetbv (0);
+ }
+ 
++#else
++#   error "Unsupported compiler for CPUID/XGETBV"
++#endif /* toolchain switch */
++
 +/* -------------------------------------------------------------------- */
 +/*  Existing feature enumeration (unchanged)                            */
 +/* -------------------------------------------------------------------- */
@@ -991,7 +936,7 @@ index 05297c4..697841c 100644
 +    X86_SSSE3            = (1 << 5)
 +    /* No public AVX2 flag needed—the test is done separately          */
 +} cpu_features_t;
- 
++
 +/* -------------------------------------------------------------------- */
 +/*  Portable feature detection                                          */
 +/* -------------------------------------------------------------------- */
@@ -1014,8 +959,9 @@ index 05297c4..697841c 100644
 -	features |= X86_SSE2;
 -    if (c & (1 << 9))
 -	features |= X86_SSSE3;
- 
+-
 -    /* Check for AMD specific features */
++
 +    if (d & (1 << 15))  features |= X86_CMOV;
 +    if (d & EDX_MMX)    features |= X86_MMX;
 +    if (d & EDX_SSE)    features |= X86_SSE;
@@ -1029,8 +975,7 @@ index 05297c4..697841c 100644
 -
 -	/* Get vendor string */
 -	memset (vendor, 0, sizeof vendor);
-+        char vendor[13] = {0};
- 
+-
 -	pixman_cpuid (0x00, &a, &b, &c, &d);
 -	memcpy (vendor + 0, &b, 4);
 -	memcpy (vendor + 4, &d, 4);
@@ -1049,6 +994,8 @@ index 05297c4..697841c 100644
 -		    features |= X86_MMX_EXTENSIONS;
 -	    }
 -	}
++        char vendor[13] = {0};
++
 +        pixman_cpuid (0x00, &a, &b, &c, &d);
 +        memcpy (vendor + 0, &b, 4);
 +        memcpy (vendor + 4, &d, 4);
@@ -1092,7 +1039,8 @@ index 05297c4..697841c 100644
      }
 +    return (caps & mask) == mask;
 +}
-+
+ 
+-    return (features & feature) == feature;
 +/* -------------------------------------------------------------------- */
 +/*  Separate, minimalist AVX2 check                                     */
 +/* -------------------------------------------------------------------- */
@@ -1101,8 +1049,7 @@ index 05297c4..697841c 100644
 +have_avx2 (void)
 +{
 +    uint32_t a, b, c, d;
- 
--    return (features & feature) == feature;
++
 +    /* Need AVX + OSXSAVE ------------------------------------------- */
 +    pixman_cpuid (0x01, &a, &b, &c, &d);
 +    if (!(c & ECX_AVX) || !(c & ECX_OSXSAVE))
