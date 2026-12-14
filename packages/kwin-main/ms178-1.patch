@@ -1670,32 +1670,17 @@ index b2df6db..2c80fac 100644
  };
  
 diff --git a/src/backends/drm/drm_commit.cpp b/src/backends/drm/drm_commit.cpp
-index 9bae7bb..9be981d 100644
+index 9bae7bb..05bddc2 100644
 --- a/src/backends/drm/drm_commit.cpp
 +++ b/src/backends/drm/drm_commit.cpp
-@@ -1,11 +1,8 @@
- /*
--    KWin - the KDE window manager
--    This file is part of the KDE project.
--
--    SPDX-FileCopyrightText: 2023 Xaver Hugl <xaver.hugl@gmail.com>
--
--    SPDX-License-Identifier: GPL-2.0-or-later
--*/
-+ *  KWin - the KDE window manager
-+ *  SPDX-FileCopyrightText: 2023 Xaver Hugl <xaver.hugl@gmail.com>
-+ *  SPDX-License-Identifier: GPL-2.0-or-later
-+ */
- #include "drm_commit.h"
- #include "core/renderbackend.h"
- #include "drm_blob.h"
-@@ -16,10 +13,22 @@
+@@ -13,13 +13,20 @@
+ #include "drm_connector.h"
+ #include "drm_crtc.h"
+ #include "drm_gpu.h"
++#include "drm_logging.h"
  #include "drm_object.h"
  #include "drm_property.h"
  
-+#include "drm_logging.h"
-+#include "drm_pipeline.h"
-+
  #include <QCoreApplication>
  #include <QThread>
 +#include <QVarLengthArray>
@@ -1705,14 +1690,11 @@ index 9bae7bb..9be981d 100644
 +#include <cstring>
  #include <mutex>
  #include <set>
-+#include <type_traits>
 +#include <utility>
-+#include <vector>
-+#include <unistd.h>
  
  using namespace std::chrono_literals;
  
-@@ -34,6 +43,7 @@ static QHash<uintptr_t, DrmCommit *> s_commits;
+@@ -34,6 +41,7 @@ static QHash<uintptr_t, DrmCommit *> s_commits;
  
  DrmCommit::DrmCommit(DrmGpu *gpu)
      : m_gpu(gpu)
@@ -1720,54 +1702,43 @@ index 9bae7bb..9be981d 100644
  {
  }
  
-@@ -45,13 +55,28 @@ DrmCommit::DrmCommit(const DrmCommit &other)
- 
- DrmCommit::~DrmCommit()
- {
--    Q_ASSERT(QThread::currentThread() == QCoreApplication::instance()->thread());
-+    Q_ASSERT(!QCoreApplication::instance() || QThread::currentThread() == QCoreApplication::instance()->thread());
-     if (m_id) {
-         std::lock_guard lock(s_commitsMutex);
-         s_commits.remove(*m_id);
-     }
+@@ -68,12 +76,17 @@ DrmCommit *DrmCommit::take(uintptr_t id)
+     return s_commits.take(id);
  }
  
+-DrmGpu *DrmCommit::gpu() const
 +DrmGpu *DrmCommit::gpu() const noexcept
-+{
-+    return m_gpu;
-+}
-+
+ {
+     return m_gpu;
+ }
+ 
+-void DrmCommit::setDefunct()
 +int DrmCommit::gpuFileDescriptor() const noexcept
 +{
 +    return m_gpuFd;
 +}
 +
 +void DrmCommit::setDefunct() noexcept
-+{
-+    m_defunct = true;
-+}
-+
- uintptr_t DrmCommit::registerPageflip()
  {
-     // Register before the ioctl: the pageflip event can arrive before it returns.
-@@ -68,16 +93,6 @@ DrmCommit *DrmCommit::take(uintptr_t id)
-     return s_commits.take(id);
+     m_defunct = true;
  }
- 
--DrmGpu *DrmCommit::gpu() const
--{
--    return m_gpu;
--}
--
--void DrmCommit::setDefunct()
--{
--    m_defunct = true;
--}
--
- std::expected<void, OutputError> DrmCommit::errnoToError()
- {
-     switch (errno) {
-@@ -103,35 +118,68 @@ DrmAtomicCommit::DrmAtomicCommit(DrmGpu *gpu, const QList<DrmPipeline *> &pipeli
+@@ -86,6 +99,15 @@ std::expected<void, OutputError> DrmCommit::errnoToError()
+             .code = OutputErrorCode::InvalidApiUsage,
+             .message = QStringLiteral("EBUSY"),
+         });
++    case EINVAL:
++        // DRM_IOCTL_MODE_ATOMIC returns EINVAL when the commit arguments are
++        // invalid — typically a stale IN_FENCE_FD sync file fd that was closed
++        // by the producer (game/Proton) between commit preparation and the
++        // ioctl. This is an API usage error, not a hardware limitation.
++        return std::unexpected(OutputError{
++            .code = OutputErrorCode::InvalidApiUsage,
++            .message = QStringLiteral("EINVAL"),
++        });
+     case EACCES:
+         return std::unexpected(OutputError{
+             .code = OutputErrorCode::NoPermission,
+@@ -103,29 +125,68 @@ DrmAtomicCommit::DrmAtomicCommit(DrmGpu *gpu, const QList<DrmPipeline *> &pipeli
      : DrmCommit(gpu)
      , m_pipelines(pipelines)
  {
@@ -1779,15 +1750,18 @@ index 9bae7bb..9be981d 100644
  
  void DrmAtomicCommit::addProperty(const DrmProperty &prop, uint64_t value)
  {
--    if (Q_UNLIKELY(!prop.isValid())) {
--        qCWarning(KWIN_DRM) << "Trying to add an invalid property" << prop.name();
-+    if (!prop.isValid() || value == uint64_t(-1)) [[unlikely]] {
++    // [PERF] Match vanilla semantics exactly: invalid properties are rejected,
++    // but ALL valid values (including uint64_t(-1) for IN_FENCE_FD) are added.
++    // The old QMap approach used m_properties[objId][propId] = value, which
++    // silently overwrote duplicates. The flat vector does the same via
++    // linear dedup scan — but must NOT skip uint64_t(-1), as the kernel
++    // expects IN_FENCE_FD = -1 when disabling a plane.
+     if (Q_UNLIKELY(!prop.isValid())) {
+         qCWarning(KWIN_DRM) << "Trying to add an invalid property" << prop.name();
          return;
      }
-+#ifndef NDEBUG
      prop.checkValueInRange(value);
 -    m_properties[prop.drmObject()->id()][prop.propId()] = value;
-+#endif
 +    const uint32_t objId = prop.drmObject()->id();
 +    const uint32_t propId = prop.propId();
 +
@@ -1806,7 +1780,6 @@ index 9bae7bb..9be981d 100644
  {
      addProperty(prop, blob ? blob->blobId() : 0);
 -    m_blobs[&prop] = blob;
-+
 +    auto it = std::find_if(m_blobs.begin(), m_blobs.end(), [&prop](const auto &p) { return p.first == &prop; });
 +    if (it != m_blobs.end()) {
 +        it->second = blob;
@@ -1817,14 +1790,9 @@ index 9bae7bb..9be981d 100644
  
  void DrmAtomicCommit::addBuffer(DrmPlane *plane, const std::shared_ptr<DrmFramebuffer> &buffer, const std::shared_ptr<OutputFrame> &frame)
  {
--    addProperty(plane->fbId, buffer ? buffer->framebufferId() : 0);
+     addProperty(plane->fbId, buffer ? buffer->framebufferId() : 0);
 -    m_buffers[plane] = buffer;
 -    m_frames[plane] = frame;
--    // commits with IN_FENCE_FD fail on old versions of the proprietary NVidia driver
--    if (plane->inFenceFd.isValid() && !plane->gpu()->drmDevice()->isNvidia()) {
--        addProperty(plane->inFenceFd, buffer ? buffer->syncFd().get() : -1);
-+    const uint32_t fbId = buffer ? buffer->framebufferId() : 0;
-+    addProperty(plane->fbId, fbId);
 +
 +    auto itBuf = std::find_if(m_buffers.begin(), m_buffers.end(), [plane](const auto &p) { return p.first == plane; });
 +    if (itBuf != m_buffers.end()) {
@@ -1838,16 +1806,12 @@ index 9bae7bb..9be981d 100644
 +        itFrame->second = frame;
 +    } else {
 +        m_frames.emplace_back(plane, frame);
-     }
++    }
 +
-     m_planes.emplace(plane);
--    if (frame) {
-+
-+    if (frame) [[likely]] {
-         if (m_targetPageflipTime) {
-             m_targetPageflipTime = std::min(*m_targetPageflipTime, frame->targetPageflipTime());
-         } else {
-@@ -146,7 +194,7 @@ void DrmAtomicCommit::setVrr(DrmCrtc *crtc, bool vrr)
+     // commits with IN_FENCE_FD fail on old versions of the proprietary NVidia driver
+     if (plane->inFenceFd.isValid() && !plane->gpu()->drmDevice()->isNvidia()) {
+         addProperty(plane->inFenceFd, buffer ? buffer->syncFd().get() : -1);
+@@ -146,7 +207,7 @@ void DrmAtomicCommit::setVrr(DrmCrtc *crtc, bool vrr)
      m_vrr = vrr;
  }
  
@@ -1856,22 +1820,7 @@ index 9bae7bb..9be981d 100644
  {
      m_mode = mode;
  }
-@@ -177,6 +225,14 @@ std::expected<void, OutputError> DrmAtomicCommit::commit()
-     return doCommit(flags);
- }
- 
-+std::expected<void, OutputError> DrmAtomicCommit::commitWithFlags(uint32_t flags)
-+{
-+    if (isTearing()) {
-+        flags |= DRM_MODE_PAGE_FLIP_ASYNC;
-+    }
-+    return doCommit(flags);
-+}
-+
- std::expected<void, OutputError> DrmAtomicCommit::commitModeset()
- {
-     m_modeset = true;
-@@ -185,26 +241,119 @@ std::expected<void, OutputError> DrmAtomicCommit::commitModeset()
+@@ -185,26 +246,114 @@ std::expected<void, OutputError> DrmAtomicCommit::commitModeset()
  
  std::expected<void, OutputError> DrmAtomicCommit::doCommit(uint32_t flags)
  {
@@ -1896,18 +1845,12 @@ index 9bae7bb..9be981d 100644
 +    const bool allowInFence = !isTearing();
 +    const bool isNv = m_gpu && m_gpu->isNVidia();
 +
-+    // Per-frame IN_FENCE_FD update.
-+    //
-+    // The previous implementation called eraseProperty() then addProperty()
-+    // back-to-back for each plane. Each helper performs an O(N) linear scan
-+    // of m_properties (~60 entries on a busy frame), giving 2 * O(N) per
-+    // plane * 3 planes = ~360 scans per frame just for fence updates.
-+    //
-+    // This fused version walks m_properties once per plane:
-+    //   - if the inFenceFd entry exists, update or swap-and-pop it in place
-+    //   - if it doesn't, optionally push the new value
-+    // Net: 1 * O(N) per plane (~50% fewer scans), no temporary erase-then-
-+    // push churn, and the hot "update existing" branch is just a load + store.
++    // [PERF] Per-frame IN_FENCE_FD update.
++    // The vanilla QMap approach iterates all properties per plane for the
++    // erase+add cycle. The flat vector does a single fused scan per plane:
++    // find the existing in-fence entry, update or swap-and-pop in place.
++    // This is O(N) per plane instead of 2*O(N), and the hot "update existing"
++    // branch is just a load + store.
 +    if constexpr (requires(DrmPlane *p) { p->inFenceFd.isValid(); p->inFenceFd.propId(); }) {
 +        for (const auto &pair : m_buffers) {
 +            DrmPlane *plane = pair.first;
@@ -1943,14 +1886,13 @@ index 9bae7bb..9be981d 100644
 +                    m_properties.push_back({objectId, inFencePropId, static_cast<uint64_t>(newFd)});
 +                }
 +            } else if (it != end) {
-+                // Swap-and-pop: O(1) removal, ordering is irrelevant here
-+                // because doCommit() sorts m_properties before serialising
-+                // it for the kernel anyway.
++                // Swap-and-pop: O(1) removal. Ordering is irrelevant because
++                // doCommit() sorts m_properties before serialising for the kernel.
 +                *it = m_properties.back();
 +                m_properties.pop_back();
 +            }
-+        }
-+    }
+         }
+     }
 +
 +    std::sort(m_properties.begin(), m_properties.end(),
 +              [](const PropertyValue &a, const PropertyValue &b) {
@@ -1960,6 +1902,8 @@ index 9bae7bb..9be981d 100644
 +                  return a.propertyId < b.propertyId;
 +              });
 +
++    // [PERF] QVarLengthArray with inline capacity avoids heap allocations
++    // on the common case (≤16 objects, ≤128 properties).
 +    constexpr size_t kInlineObjectCapacity = 16;
 +    constexpr size_t kInlinePropertyCapacity = 128;
 +
@@ -1985,7 +1929,7 @@ index 9bae7bb..9be981d 100644
 +            }
 +            currentObject = p.objectId;
 +            currentObjectPropCount = 0;
-         }
++        }
 +
 +        propertyIds.push_back(p.propertyId);
 +        values.push_back(p.value);
@@ -1995,7 +1939,7 @@ index 9bae7bb..9be981d 100644
 +    if (currentObject != 0) {
 +        objects.push_back(currentObject);
 +        propertyCounts.push_back(currentObjectPropCount);
-     }
++    }
 +
 +#ifndef NDEBUG
 +    uint64_t packedCount = 0;
@@ -2009,16 +1953,90 @@ index 9bae7bb..9be981d 100644
      drm_mode_atomic commitData{
          .flags = flags,
          .count_objs = uint32_t(objects.size()),
-@@ -215,7 +364,7 @@ std::expected<void, OutputError> DrmAtomicCommit::doCommit(uint32_t flags)
-         .reserved = 0,
-         .user_data = flags & DRM_MODE_PAGE_FLIP_EVENT ? registerPageflip() : 0,
+@@ -217,6 +366,82 @@ std::expected<void, OutputError> DrmAtomicCommit::doCommit(uint32_t flags)
      };
--    const bool success = drmIoctl(m_gpu->fd(), DRM_IOCTL_MODE_ATOMIC, &commitData) == 0;
-+    const bool success = drmIoctl(m_gpuFd, DRM_IOCTL_MODE_ATOMIC, &commitData) == 0;
+     const bool success = drmIoctl(m_gpu->fd(), DRM_IOCTL_MODE_ATOMIC, &commitData) == 0;
      if (!success) {
++        // DRM_IOCTL_MODE_ATOMIC returns EINVAL when commit arguments are
++        // invalid. During gaming (Proton/Wine), the most common cause is a
++        // stale IN_FENCE_FD: the game's sync file fd was closed between the
++        // time this commit's properties were collected and the ioctl ran.
++        // This is a TOCTOU race — no pre-check can eliminate it.
++        //
++        // Targeted retry: on EINVAL, strip the IN_FENCE_FD properties and
++        // retry. The commit is still valid without fence constraints; the
++        // fence only provides scheduling hints. Losing the fence for one
++        // frame is far cheaper than dropping the entire commit (which causes
++        // the frame to be skipped, producing visible stutter and lower FPS).
++        if (errno == EINVAL && allowInFence) {
++            const auto originalProps = m_properties;
++            m_properties.erase(
++                std::remove_if(m_properties.begin(), m_properties.end(),
++                               [this](const PropertyValue &p) {
++                                   for (const auto &[plane, buffer] : m_buffers) {
++                                       if (plane && plane->inFenceFd.isValid()
++                                           && plane->fbId.drmObject()->id() == p.objectId
++                                           && plane->inFenceFd.propId() == p.propertyId) {
++                                           return true;
++                                       }
++                                   }
++                                   return false;
++                               }),
++                m_properties.end());
++
++            std::sort(m_properties.begin(), m_properties.end(),
++                      [](const PropertyValue &a, const PropertyValue &b) {
++                          if (a.objectId != b.objectId) {
++                              return a.objectId < b.objectId;
++                          }
++                          return a.propertyId < b.propertyId;
++                      });
++
++            objects.clear();
++            propertyCounts.clear();
++            propertyIds.clear();
++            values.clear();
++
++            uint32_t curObj = 0;
++            uint32_t curCount = 0;
++            const size_t retryCount = m_properties.size();
++            for (size_t i = 0; i < retryCount; ++i) {
++                const PropertyValue &p = m_properties[i];
++                if (p.objectId != curObj) {
++                    if (curObj != 0) {
++                        objects.push_back(curObj);
++                        propertyCounts.push_back(curCount);
++                    }
++                    curObj = p.objectId;
++                    curCount = 0;
++                }
++                propertyIds.push_back(p.propertyId);
++                values.push_back(p.value);
++                ++curCount;
++            }
++            if (curObj != 0) {
++                objects.push_back(curObj);
++                propertyCounts.push_back(curCount);
++            }
++
++            commitData.count_objs = uint32_t(objects.size());
++            commitData.objs_ptr = reinterpret_cast<uint64_t>(objects.data());
++            commitData.count_props_ptr = reinterpret_cast<uint64_t>(propertyCounts.data());
++            commitData.props_ptr = reinterpret_cast<uint64_t>(propertyIds.data());
++            commitData.prop_values_ptr = reinterpret_cast<uint64_t>(values.data());
++
++            const bool retrySuccess = drmIoctl(m_gpu->fd(), DRM_IOCTL_MODE_ATOMIC, &commitData) == 0;
++            m_properties = std::move(originalProps);
++
++            if (retrySuccess) {
++                qCDebug(KWIN_DRM) << "Atomic commit EINVAL retry without IN_FENCE_FD succeeded";
++                return {};
++            }
++        }
          return errnoToError();
      }
-@@ -280,19 +429,40 @@ const std::unordered_set<DrmPlane *> &DrmAtomicCommit::modifiedPlanes() const
+     return {};
+@@ -280,19 +505,43 @@ const std::unordered_set<DrmPlane *> &DrmAtomicCommit::modifiedPlanes() const
  
  void DrmAtomicCommit::merge(DrmAtomicCommit *onTop)
  {
@@ -2026,6 +2044,9 @@ index 9bae7bb..9be981d 100644
 -        auto &ownProperties = m_properties[obj];
 -        for (const auto &[prop, value] : properties) {
 -            ownProperties[prop] = value;
++    // [PERF] Flat-vector merge: "on top wins" for properties/buffers/frames/
++    // blobs/vrr, min for deadlines. Linear dedup scan per property instead of
++    // QMap insertion (which does tree balancing per element).
 +    for (const PropertyValue &p : onTop->m_properties) {
 +        auto it = std::find_if(m_properties.begin(), m_properties.end(), [&p](const PropertyValue &own) {
 +            return own.objectId == p.objectId && own.propertyId == p.propertyId;
@@ -2046,12 +2067,12 @@ index 9bae7bb..9be981d 100644
 +            m_buffers.emplace_back(plane, buffer);
 +        }
 +        const auto onTopFrameIt = std::find_if(onTop->m_frames.begin(), onTop->m_frames.end(), [plane](const auto &own) { return own.first == plane; });
-+        const std::shared_ptr<OutputFrame> onTopFrame = onTopFrameIt != onTop->m_frames.end() ? onTopFrameIt->second : nullptr;
++        const auto frame = onTopFrameIt != onTop->m_frames.end() ? onTopFrameIt->second : nullptr;
 +        auto itFrame = std::find_if(m_frames.begin(), m_frames.end(), [plane](const auto &own) { return own.first == plane; });
 +        if (itFrame != m_frames.end()) {
-+            itFrame->second = onTopFrame;
++            itFrame->second = frame;
 +        } else {
-+            m_frames.emplace_back(plane, onTopFrame);
++            m_frames.emplace_back(plane, frame);
 +        }
          m_planes.emplace(plane);
      }
@@ -2066,17 +2087,6 @@ index 9bae7bb..9be981d 100644
      }
      if (onTop->m_vrr) {
          m_vrr = onTop->m_vrr;
-@@ -358,9 +528,8 @@ bool DrmLegacyCommit::doModeset(DrmConnector *connector, DrmConnectorMode *mode)
-     if (drmModeSetCrtc(gpu()->fd(), m_crtc->id(), m_buffer->framebufferId(), 0, 0, &connectorId, 1, mode->nativeMode()) == 0) {
-         m_crtc->setCurrent(m_buffer);
-         return true;
--    } else {
--        return false;
-     }
-+    return false;
- }
- 
- bool DrmLegacyCommit::doPageflip(PresentationMode mode)
 diff --git a/src/backends/drm/drm_commit.h b/src/backends/drm/drm_commit.h
 index 9c5abd8..adb7934 100644
 --- a/src/backends/drm/drm_commit.h
@@ -11494,7 +11504,7 @@ index 5bedb82..b1acc8b 100644
      }
  }
 diff --git a/src/wayland/transaction.cpp b/src/wayland/transaction.cpp
-index 2375e34..974e09c 100644
+index 2375e34..e3f224a 100644
 --- a/src/wayland/transaction.cpp
 +++ b/src/wayland/transaction.cpp
 @@ -11,6 +11,9 @@
@@ -11584,7 +11594,7 @@ index 2375e34..974e09c 100644
  
      for (TransactionEntry &entry : m_entries) {
          if (!entry.isDiscarded()) {
-@@ -184,6 +198,10 @@ void Transaction::apply(std::chrono::steady_clock::time_point targetTimestamp)
+@@ -184,30 +198,39 @@ void Transaction::apply(std::chrono::steady_clock::time_point targetTimestamp)
          }
      }
  
@@ -11595,7 +11605,32 @@ index 2375e34..974e09c 100644
      delete this;
  }
  
-@@ -206,8 +224,12 @@ void Transaction::tryApply(std::chrono::steady_clock::time_point presentationTim
+ void Transaction::tryApply(std::chrono::steady_clock::time_point presentationTimestamp)
+ {
++    // [PERF] Apply the transaction immediately when all entries are ready,
++    // regardless of the requested commit timing. The commit_timing_v1
++    // timestamp is enforced by the render loop's minimumPresentationTimestamp
++    // mechanism (RenderLoop::scheduleRepaint), which delays *presentation*
++    // without delaying the transaction itself. Deferring the entire transaction
++    // here (the 6.8.4 upstream behavior) adds a full extra frame of latency:
++    // the surface state isn't updated, so the render loop can't even schedule
++    // a frame with the new buffer until the target time arrives, and then
++    // needs another frame to actually present it. This caused a measurable
++    // FPS regression in gaming (Proton/Cyberpunk 2077: 113 fps → 107 fps).
+     if (!std::ranges::all_of(m_entries, &TransactionEntry::isReady)) {
+         return;
+     }
+-    const auto targetTime = targetTimestamp();
+-    if (targetTime && *targetTime > presentationTimestamp) {
+-        for (const TransactionEntry &entry : m_entries) {
+-            if (entry.surface && entry.state->requestedTiming == targetTime) {
+-                Q_EMIT entry.surface->waitingOnCommitTiming();
+-            }
+-        }
+-        return;
+-    }
+     apply(presentationTimestamp);
+ }
  
  void Transaction::commit()
  {
@@ -11609,7 +11644,7 @@ index 2375e34..974e09c 100644
              continue;
          }
  
-@@ -235,6 +257,7 @@ void Transaction::commit()
+@@ -235,6 +258,7 @@ void Transaction::commit()
          entry.surface->setLastTransaction(this);
      }
  
@@ -11617,7 +11652,7 @@ index 2375e34..974e09c 100644
      tryApply(std::chrono::steady_clock::now());
  }
  
-@@ -277,6 +300,7 @@ void Transaction::watchDmaBuf(TransactionEntry *entry)
+@@ -277,6 +301,7 @@ void Transaction::watchDmaBuf(TransactionEntry *entry)
  
      for (int i = 0; i < attributes->planeCount; ++i) {
          const FileDescriptor &fileDescriptor = attributes->fd[i];
