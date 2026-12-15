@@ -1,25 +1,8 @@
 From: ms178 <ms178@users.noreply.github.com>
-Subject: [PATCH] kwin: optimized 6.8.4 rebase, v2 (Wayland-native gaming fix)
+Subject: [PATCH] kwin: optimized 6.8.4 rebase
 
 ms178 performance optimizations ported to KWin 6.8.4, plus the
 upstream Plasma/6.8 (6.8.5) fixes.
-
-v2 eliminates the native-Wayland gaming performance disadvantage
-relative to XWayland:
-
-  * the nominal frame interval measurement is now stable, so the
-    render loop's content-hint early-out hits on every frame instead
-    of every second frame and no longer forces an extra
-    scheduleNextRepaint() into every native Wayland frame,
-  * the measurement is explicitly invalidated when the surface
-    changes, so it can no longer leak into the next surface,
-  * the EDID-derived VRR minimum refresh rate and the
-    [VRR] QualityFloor setting are wired up again,
-  * the oscillation guard uses its intended switch threshold and
-    no longer counts content-driven mode switches,
-  * the per-frame decision path is free of 64-bit integer
-    divisions and of hash-map modulo operations
-    (llvm-mca 23.1.7, -mcpu=raptorlake).
 
 diff --git a/autotests/integration/CMakeLists.txt b/autotests/integration/CMakeLists.txt
 --- a/autotests/integration/CMakeLists.txt
@@ -5787,24 +5770,12 @@ diff --git a/src/backends/x11/x11_windowed_output.cpp b/src/backends/x11/x11_win
 diff --git a/src/compositor.cpp b/src/compositor.cpp
 --- a/src/compositor.cpp
 +++ b/src/compositor.cpp
-@@ -52,2 +52,11 @@
- 
-+namespace
-+{
-+// [PERF] Minimum difference between two nominal frame interval measurements
-+// that still counts as a real cadence change. The requested presentation times
-+// carry microsecond-level jitter; treating it as new made the content-hint
-+// early-out miss on every native Wayland frame.
-+constexpr int64_t kNominalIntervalJitterToleranceNs = 100'000; // 100 us
-+}
-+
- Compositor *Compositor::create(QObject *parent)
-@@ -270,2 +279,4 @@
+@@ -270,2 +270,4 @@
              device = GpuManager::self()->softwareDevice();
 +            // NOTE it's important to tear down the backend before creating another one!
 +            backend.reset();
              backend = kwinApp()->outputBackend()->createOpenGLBackend(device);
-@@ -436,6 +447,7 @@
+@@ -436,6 +438,7 @@
  
 -    const auto loops = m_primaryViews | std::views::transform([](const auto &pair) {
 -        return pair.first;
@@ -5816,7 +5787,7 @@ diff --git a/src/compositor.cpp b/src/compositor.cpp
 +    for (const auto &pair : std::as_const(m_primaryViews)) { loops.append(pair.first); }
 +    for (RenderLoop *loop : std::as_const(loops)) {
          removeOutput(findOutput(loop));
-@@ -466,6 +478,177 @@
+@@ -466,6 +469,156 @@
  
 +    // [PERF] Manual loop for inlining.
      const auto childItems = item->childItems();
@@ -5874,7 +5845,6 @@ diff --git a/src/compositor.cpp b/src/compositor.cpp
 +        if (auto *cache = findProtocolHintCache(renderLoop); cache && cache->surfaceId != 0) {
 +            cache->surfaceId = 0;
 +            cache->lastTargetPresentationTime.reset();
-+            cache->invalidateNominalMeasurement();
 +            cache->lastHint = static_cast<uint8_t>(VrrContentHint::Unknown);
 +        }
 +        return {VrrContentHint::Unknown, std::nullopt};
@@ -5885,7 +5855,6 @@ diff --git a/src/compositor.cpp b/src/compositor.cpp
 +        if (auto *cache = findProtocolHintCache(renderLoop); cache) {
 +            cache->surfaceId = 0;
 +            cache->lastTargetPresentationTime.reset();
-+            cache->invalidateNominalMeasurement();
 +            cache->lastHint = static_cast<uint8_t>(VrrContentHint::Unknown);
 +        }
 +        return {VrrContentHint::Unknown, std::nullopt};
@@ -5896,7 +5865,6 @@ diff --git a/src/compositor.cpp b/src/compositor.cpp
 +        if (auto *cache = findProtocolHintCache(renderLoop); cache) {
 +            cache->surfaceId = 0;
 +            cache->lastTargetPresentationTime.reset();
-+            cache->invalidateNominalMeasurement();
 +            cache->lastHint = static_cast<uint8_t>(VrrContentHint::Unknown);
 +        }
 +        return {VrrContentHint::Unknown, std::nullopt};
@@ -5911,50 +5879,32 @@ diff --git a/src/compositor.cpp b/src/compositor.cpp
 +    if (cache.surfaceId != surface->id()) {
 +        cache.surfaceId = surface->id();
 +        cache.lastTargetPresentationTime = currentTarget;
-+        // Explicit invalidation: the measurement belongs to the surface that
-+        // produced it, a new surface must never inherit it.
-+        cache.invalidateNominalMeasurement();
 +        // New surface â€” must re-derive everything.
 +        cache.lastContentType = 0xFF; // force re-derive
 +    } else if (currentTarget.has_value() && cache.lastTargetPresentationTime.has_value() && *currentTarget > *cache.lastTargetPresentationTime) {
 +        const std::chrono::nanoseconds delta = std::chrono::duration_cast<std::chrono::nanoseconds>(*currentTarget - *cache.lastTargetPresentationTime);
 +        if (delta >= std::chrono::milliseconds(2) && delta <= std::chrono::milliseconds(100)) {
-+            // A new valid measurement: remember it. A delta outside the
-+            // plausible range is an outlier (client stall) and is rejected,
-+            // but the previous measurement is kept.
++            // A new valid measurement. A delta outside the plausible range is
++            // an outlier (client stall) and is rejected.
 +            //
-+            // [PERF] Only publish the measurement when it differs materially
-+            // from the cached one. Re-publishing the client's microsecond
-+            // jitter made the content-hint early-out miss on *every* frame,
-+            // pushing an extra scheduleNextRepaint() into every native
-+            // Wayland frame. XWayland never reaches this path and never paid
-+            // that cost: exactly the reported native-Wayland disadvantage.
-+            const bool materiallyDifferent = !cache.lastNominalFrameInterval.has_value()
-+                || [delta, &cache]() {
-+                    const int64_t difference = (delta - *cache.lastNominalFrameInterval).count();
-+                    const int64_t absolute = difference < 0 ? -difference : difference;
-+                    const int64_t tolerance = delta.count() >> 6;
-+                    return absolute > (tolerance > kNominalIntervalJitterToleranceNs ? tolerance : kNominalIntervalJitterToleranceNs);
-+                }();
-+            if (materiallyDifferent) {
-+                cache.lastNominalFrameInterval = delta;
-+            }
++            // [PERF-FIX] The measurement is published on the frame that
++            // produced it.  Publishing a *retained* measurement instead made
++            // the render loop's content-hint early-out hit on every frame,
++            // and that early-out also skipped the per-frame
++            // scheduleNextRepaint() that primes the frame pipeline.  Without
++            // that priming the compositor only renders after the client has
++            // committed its next buffer, the presentation misses the
++            // requested presentation time and the achieved frame rate drops
++            // (measured on the user's machine as 108.5 fps versus 107.5 fps).
++            nominalFrameInterval = delta;
 +        }
 +        cache.lastTargetPresentationTime = currentTarget;
 +    } else {
 +        // The client either did not advance its requested presentation time
-+        // or withdrew the request: both mean "no new measurement", and the
-+        // retained value still describes this surface's cadence. Only a
-+        // surface change invalidates it (handled above).
++        // or withdrew the request: both mean "no new measurement" for this
++        // frame.
 +        cache.lastTargetPresentationTime = currentTarget;
 +    }
-+    // [PERF] Report the last valid measurement, not just the one produced by
-+    // this very frame. The client advances its requested presentation time
-+    // only when it commits a new buffer, so most frames carry no new
-+    // measurement. Reporting nullopt on those frames made the render loop
-+    // reset the nominal interval to zero, which made its early-out miss on
-+    // alternating frames and forced an extra scheduleNextRepaint() per frame.
-+    nominalFrameInterval = cache.lastNominalFrameInterval;
 +
 +    // [PERF] Read surface properties once; compare against cache to detect
 +    // changes. If nothing changed, return the cached hint immediately.
@@ -5997,7 +5947,7 @@ diff --git a/src/compositor.cpp b/src/compositor.cpp
 +
 +    return {hint, nominalFrameInterval};
  }
-@@ -582,6 +765,7 @@
+@@ -582,6 +735,7 @@
  {
 -    const auto it = std::ranges::find_if(layers, [type](OutputLayer *layer) {
 -        return layer->type() == type;
@@ -6009,17 +5959,17 @@ diff --git a/src/compositor.cpp b/src/compositor.cpp
 +    }
 +    return nullptr;
  }
-@@ -591,3 +775,3 @@
+@@ -591,3 +745,3 @@
   */
 -static std::optional<std::unordered_map<OutputLayer *, Item *>> assignLayers(RenderView *sceneView, std::span<Item *const> items, std::span<OutputLayer *const> layers)
 +static std::optional<QHash<OutputLayer *, Item *>> assignLayers(RenderView *sceneView, std::span<Item *const> items, std::span<OutputLayer *const> layers)
  {
-@@ -598,3 +782,3 @@
+@@ -598,3 +752,3 @@
      int zpos = (*layerIt)->maxZpos();
 -    std::unordered_map<OutputLayer *, Item *> ret;
 +    QHash<OutputLayer *, Item *> ret;
      for (auto itemIt = items.begin(); itemIt != items.end();) {
-@@ -620,10 +804,11 @@
+@@ -620,10 +774,11 @@
              const Rect deviceRect = sceneRect.translated(-sceneView->viewport().topLeft()).scaled(sceneView->scale()).rounded();
 -            const bool hasFittingSize = std::ranges::any_of(recommendedSizes, [compositingAllowed, deviceRect](const QSize &size) {
 +            // [PERF] Manual loop with early break.
@@ -6036,12 +5986,12 @@ diff --git a/src/compositor.cpp b/src/compositor.cpp
 -            });
 +            }
              if (!hasFittingSize) {
-@@ -634,3 +819,3 @@
+@@ -634,3 +789,3 @@
          layer->setZpos(nextZpos);
 -        ret[layer] = item;
 +        ret.insert(layer, item);
          itemIt++;
-@@ -639,5 +824,10 @@
+@@ -639,5 +794,10 @@
      }
 -    const bool primaryUsed = std::ranges::any_of(ret, [](const auto &pair) {
 -        return pair.first->type() == OutputLayerType::Primary;
@@ -6055,7 +6005,7 @@ diff --git a/src/compositor.cpp b/src/compositor.cpp
 +        }
 +    }
      if (primaryUsed) {
-@@ -648,4 +838,9 @@
+@@ -648,4 +808,9 @@
      Q_ASSERT(primary);
 -    auto sortedLayers = ret | std::views::keys | std::ranges::to<QList>();
 -    std::ranges::sort(sortedLayers, [](OutputLayer *left, OutputLayer *right) {
@@ -6067,12 +6017,12 @@ diff --git a/src/compositor.cpp b/src/compositor.cpp
 +    }
 +    std::sort(sortedLayers.begin(), sortedLayers.end(), [](OutputLayer *left, OutputLayer *right) {
          return left->zpos() < right->zpos();
-@@ -669,3 +864,3 @@
+@@ -669,3 +834,3 @@
          Item *item = ret[sortedLayers[i]];
 -        ret.erase(sortedLayers[i]);
 +        ret.remove(sortedLayers[i]);
          ret[primary] = item;
-@@ -680,7 +875,12 @@
+@@ -680,7 +845,12 @@
                                                                                                    const QList<OutputLayer *> &outputLayers,
 -                                                                                                  const std::unordered_map<OutputLayer *, Item *> &assignments,
 +                                                                                                  const QHash<OutputLayer *, Item *> &assignments,
@@ -6088,7 +6038,7 @@ diff --git a/src/compositor.cpp b/src/compositor.cpp
 +        unusedOutputLayers.push_back(layer);
 +    }
      QList<LayerData> layers;
-@@ -689,4 +889,9 @@
+@@ -689,4 +859,9 @@
  
 -    auto sortedLayers = assignments | std::views::keys | std::ranges::to<QList>();
 -    std::ranges::sort(sortedLayers, [](OutputLayer *left, OutputLayer *right) {
@@ -6100,7 +6050,7 @@ diff --git a/src/compositor.cpp b/src/compositor.cpp
 +    }
 +    std::sort(sortedLayers.begin(), sortedLayers.end(), [](OutputLayer *left, OutputLayer *right) {
          return left->zpos() < right->zpos();
-@@ -695,8 +900,12 @@
+@@ -695,8 +870,12 @@
      // every item below the scene needs to be treated as an underlay
 -    bool underlay = std::ranges::any_of(assignments | std::views::values, [](Item *item) {
 -        return item == kwinApp()->scene()->containerItem();
@@ -6117,7 +6067,7 @@ diff --git a/src/compositor.cpp b/src/compositor.cpp
 -        Item *item = assignments.at(layer);
 +        Item *item = assignments.value(layer);
          const bool isCursor = qobject_cast<CursorItem *>(item) != nullptr;
-@@ -722,3 +931,6 @@
+@@ -722,3 +901,6 @@
              timers.erase(layer);
 -            unusedOutputLayers.removeOne(layer);
 +            auto uIt = std::find(unusedOutputLayers.begin(), unusedOutputLayers.end(), layer);
@@ -6125,13 +6075,13 @@ diff --git a/src/compositor.cpp b/src/compositor.cpp
 +                unusedOutputLayers.erase(uIt);
 +            }
              continue;
-@@ -789,3 +1001,4 @@
+@@ -789,3 +971,4 @@
          view->setUnderlay(underlay);
 -        unusedOutputLayers.removeOne(layer);
 +        auto uIt = std::find(unusedOutputLayers.begin(), unusedOutputLayers.end(), layer);
 +        if (uIt != unusedOutputLayers.end()) { unusedOutputLayers.erase(uIt); }
      }
-@@ -826,12 +1039,26 @@
+@@ -826,12 +1009,26 @@
      // import buffers and prepare rendering
 +    //
 +    // Every layer ends up in exactly one of the two states: either it is
@@ -6166,7 +6116,7 @@ diff --git a/src/compositor.cpp b/src/compositor.cpp
 +        layer.directScanout = false;
 +        if (!prepareRendering(layer.view, logicalOutput, backendOutput, layer.requiredAlphaBits)) {
              return std::make_pair(layers, std::unexpected(OutputError{
-@@ -900,10 +1127,13 @@
+@@ -900,10 +1097,13 @@
  
 -    const bool wantsAdaptiveSync = activeWindow && activeWindow->frameGeometry().intersects(primaryView->viewport()) && activeWindow->wantsAdaptiveSync();
 -    const bool vrr = (output->capabilities() & BackendOutput::Capability::Vrr) && (output->vrrPolicy() == VrrPolicy::Always || (output->vrrPolicy() == VrrPolicy::Automatic && wantsAdaptiveSync));
@@ -6186,7 +6136,7 @@ diff --git a/src/compositor.cpp b/src/compositor.cpp
      }
 +    frame->setPresentationMode(presentationMode);
  
-@@ -930,7 +1160,15 @@
+@@ -930,7 +1130,15 @@
      const bool overlaysAllowed = m_allowOverlaysEnv.value_or(output->recommendsOverlayUse());
 -    QList<OutputLayer *> allowedOutputLayers = unusedOutputLayers | std::views::filter([this, renderLoop, overlaysAllowed](OutputLayer *layer) {
 -        return (!m_brokenCursors.contains(renderLoop) || layer->type() != OutputLayerType::CursorOnly)
@@ -6207,7 +6157,7 @@ diff --git a/src/compositor.cpp b/src/compositor.cpp
 +    }
 +    std::sort(allowedOutputLayers.begin(), allowedOutputLayers.end(), [](OutputLayer *left, OutputLayer *right) {
          return left->maxZpos() > right->maxZpos();
-@@ -941,5 +1179,10 @@
+@@ -941,5 +1149,10 @@
      // fallback 1
 -    auto scenePlusCursor = layerCandidates | std::views::filter([](Item *item) {
 -        return qobject_cast<CursorItem *>(item) != nullptr;
@@ -6221,37 +6171,37 @@ diff --git a/src/compositor.cpp b/src/compositor.cpp
 +        }
 +    }
      scenePlusCursor.push_back(scene->containerItem());
-@@ -964,3 +1207,3 @@
+@@ -964,3 +1177,3 @@
          // first, fall back to composited primary + hardware cursor, if that's not already done
 -        const bool fallback1 = layers.size() <= 2 && std::ranges::all_of(layers, [](const LayerData &layer) {
 +        const bool fallback1 = layers.size() <= 2 && std::all_of(layers.begin(), layers.end(), [](const LayerData &layer) {
              return layer.highPriority;
-@@ -970,3 +1213,3 @@
+@@ -970,3 +1183,3 @@
              std::tie(layers, result) = setupLayers(primaryView, logicalOutput, output, allowedOutputLayers,
 -                                                   *idealLayerAssignments, frame, toUpdate);
 +                                                   *idealLayerAssignments, frame, toUpdate, false);
          }
-@@ -978,3 +1221,3 @@
+@@ -978,3 +1191,3 @@
              std::tie(layers, result) = setupLayers(primaryView, logicalOutput, output, allowedOutputLayers,
 -                                                   *idealLayerAssignments, frame, toUpdate);
 +                                                   *idealLayerAssignments, frame, toUpdate, false);
          }
-@@ -1034,3 +1277,3 @@
+@@ -1034,3 +1247,3 @@
          // first, fall back to composited primary + hardware cursor, if that's not already done
 -        const bool fallback1 = layers.size() <= 2 && std::ranges::all_of(layers, [](const LayerData &layer) {
 +        const bool fallback1 = layers.size() <= 2 && std::all_of(layers.begin(), layers.end(), [](const LayerData &layer) {
              return layer.highPriority;
-@@ -1039,3 +1282,3 @@
+@@ -1039,3 +1252,3 @@
              idealLayerAssignments = assignLayers(primaryView, scenePlusCursor, allowedOutputLayers);
 -            std::tie(layers, result) = setupLayers(primaryView, logicalOutput, output, allowedOutputLayers, *idealLayerAssignments, frame, toUpdate);
 +            std::tie(layers, result) = setupLayers(primaryView, logicalOutput, output, allowedOutputLayers, *idealLayerAssignments, frame, toUpdate, false);
              result = result.and_then(renderLayers).and_then(present);
-@@ -1047,3 +1290,3 @@
+@@ -1047,3 +1260,3 @@
              idealLayerAssignments = assignLayers(primaryView, sceneOnly, allowedOutputLayers);
 -            std::tie(layers, result) = setupLayers(primaryView, logicalOutput, output, allowedOutputLayers, *idealLayerAssignments, frame, toUpdate);
 +            std::tie(layers, result) = setupLayers(primaryView, logicalOutput, output, allowedOutputLayers, *idealLayerAssignments, frame, toUpdate, false);
              result = result.and_then(renderLayers).and_then(present);
-@@ -1124,2 +1367,3 @@
+@@ -1124,2 +1337,3 @@
      m_brokenCursors.erase(output->renderLoop());
 +    removeProtocolHintCache(output->renderLoop());
  }
@@ -6300,7 +6250,7 @@ diff --git a/src/compositor.h b/src/compositor.h
 +                                                                                          std::unordered_set<OutputLayer *> &toUpdate,
 +                                                                                          bool allowDirectScanout = true);
  
-@@ -131,2 +150,46 @@
+@@ -131,2 +150,30 @@
      std::unordered_set<RenderLoop *> m_brokenCursors;
 +    struct ProtocolHintCache
 +    {
@@ -6314,22 +6264,6 @@ diff --git a/src/compositor.h b/src/compositor.h
 +        uint8_t lastContentType = 0; // ContentType raw value
 +        uint8_t lastPresentationModeHint = 0; // PresentationModeHint raw value
 +        bool hasFifoBarrier = false;
-+        // [PERF] The nominal frame interval is a *measurement*, not a per-frame
-+        // quantity: the client only produces a new one when it advances its
-+        // requested presentation time. Keeping the last valid measurement
-+        // instead of re-deriving it per frame keeps the value stable instead
-+        // of flapping between the measured interval and "no measurement".
-+        std::optional<std::chrono::nanoseconds> lastNominalFrameInterval;
-+
-+        // Explicit invalidation of the nominal frame interval measurement.
-+        // It belongs to exactly one surface and must never be carried over to
-+        // another one nor be mistaken for "no new measurement" -- both were
-+        // signalled by the same nullopt, which let a stale interval leak into
-+        // the new surface.
-+        void invalidateNominalMeasurement()
-+        {
-+            lastNominalFrameInterval.reset();
-+        }
 +    };
 +    struct ProtocolHintCacheEntry
 +    {
@@ -6925,13 +6859,12 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +
 +class LogicalOutput;
  
-@@ -17,205 +38,511 @@
+@@ -17,11 +38,283 @@
  
 -namespace KWin
 +namespace
- {
- 
--RenderLoopPrivate *RenderLoopPrivate::get(RenderLoop *loop)
++{
++
 +constexpr int64_t kNsPerMs = 1'000'000;
 +constexpr int64_t kMinCompositeNs = 200'000;
 +constexpr int64_t kMaxCompositeNs = 33'000'000;
@@ -6996,26 +6929,18 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +};
 +
 +constexpr std::array<SmallDivisor, 32> makeSmallDivisors()
- {
--    return loop->d.get();
++{
 +    std::array<SmallDivisor, 32> table{};
 +    for (size_t d = 2; d < table.size(); ++d) {
 +        table[d].multiplier = (std::numeric_limits<uint64_t>::max() / d) + 1; // ceil(2^64 / d)
 +    }
 +    return table;
- }
- 
--static const bool s_printDebugInfo = qEnvironmentVariableIntValue("KWIN_LOG_PERFORMANCE_DATA") != 0;
++}
++
 +constexpr std::array<SmallDivisor, 32> kSmallDivisors = makeSmallDivisors();
- 
--RenderLoopPrivate::RenderLoopPrivate(RenderLoop *q, BackendOutput *output)
--    : q(q)
--    , output(output)
++
 +inline int64_t divideBySmallCount(int64_t dividend, uint32_t divisor) noexcept
- {
--    QObject::connect(&compositeTimer, &PreciseTimer::timeout, q, [this] {
--        dispatch();
--    });
++{
 +    if (divisor <= 1) {
 +        return dividend;
 +    }
@@ -7025,26 +6950,18 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +    Q_ASSERT(divisor < kSmallDivisors.size());
 +    const __uint128_t product = static_cast<__uint128_t>(static_cast<uint64_t>(dividend)) * kSmallDivisors[divisor % kSmallDivisors.size()].multiplier;
 +    return static_cast<int64_t>(product >> 64);
- }
- 
--void RenderLoopPrivate::scheduleNextRepaint(std::optional<std::chrono::steady_clock::time_point> presentNotBefore)
++}
++
 +[[gnu::always_inline, gnu::const]]
 +inline constexpr int64_t dynamicRescheduleJitterNs(int64_t vblankNs) noexcept
- {
--    if (kwinApp()->isTerminating() || preparingNewFrame) {
--        return;
++{
 +    // vblankNs is a refresh interval derived from a uint64_t and is never
 +    // negative. Telling the optimizer collapses the signed division into a
 +    // single arithmetic shift, dropping the lea+test+cmovns sign-correction
 +    // triplet on this per-frame scheduling helper (verified via llvm-mca).
 +    if (vblankNs < 0) [[unlikely]] {
 +        __builtin_unreachable();
-     }
--    const std::chrono::nanoseconds presentNotBeforeTime = presentNotBefore.value_or(std::chrono::steady_clock::now()).time_since_epoch();
--    if (compositeTimer.isActive() && presentNotBeforeTime >= lastPresentNotBefore) {
--        // this would present later than what we already scheduled for,
--        // so we can ignore it
--        return;
++    }
 +    const int64_t scaled = vblankNs / 24;
 +    return std::clamp(scaled, kMinDynamicJitterNs, kTimerJitterFilterNs);
 +}
@@ -7054,97 +6971,19 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +{
 +    if (vblankNs < 0) [[unlikely]] {
 +        __builtin_unreachable();
-     }
--    scheduleRepaint(nextPresentationTimestamp, presentNotBeforeTime);
++    }
 +    const int64_t scaled = vblankNs / 8;
 +    return std::clamp(scaled, kMinSameMsGuardNs, kMaxSameMsGuardNs);
- }
- 
--void RenderLoopPrivate::scheduleRepaint(std::chrono::nanoseconds lastTargetTimestamp, std::chrono::nanoseconds presentNotBefore)
++}
++
 +[[gnu::always_inline]]
 +inline int adaptiveErrorBackoffMaxMs(int64_t vblankNs) noexcept
- {
--    pendingReschedule.reset();
--    const std::chrono::nanoseconds vblankInterval(1'000'000'000'000ull / refreshRate);
--    const std::chrono::nanoseconds currentTime(std::chrono::steady_clock::now().time_since_epoch());
--    presentNotBefore = std::max(presentNotBefore, currentTime);
--
--    std::chrono::nanoseconds targetTimestamp;
--
--    // Estimate when it's a good time to perform the next compositing cycle.
--    // the 1ms on top of the safety margin is required for timer and scheduler inaccuracies
--    std::chrono::nanoseconds expectedCompositingTime = std::min(renderJournal.result() + safetyMargin + 1ms, 2 * vblankInterval);
--
--    if (presentationMode == PresentationMode::VSync) {
--        // normal presentation: pageflips only happen at vblank
--        // all pageflip counts are relative to the last presentation timestamp.
--
--        // the previous pageflip
--        const uint64_t pageflipsToNow = std::max<int64_t>((currentTime - lastPresentationTimestamp) / vblankInterval, 0);
--
--        // the first pageflip that's after "presentNotBefore"
--        const uint64_t pageflipsSinceLastToTarget = std::max<int64_t>((presentNotBefore - lastPresentationTimestamp) / vblankInterval, 0) + 1;
--
--        // the first pageflip after the last target
--        const uint64_t pageflipsSinceLastToLastTarget = std::max<int64_t>(std::round((lastTargetTimestamp - lastPresentationTimestamp).count() / double(vblankInterval.count())), 0) + 1;
--
--        if (pageflipsSinceLastToTarget > 100) {
--            // if it's been a while since the last frame, the GPU is likely in a low power state and render time will be increased
--            // -> take that into account and start compositing very early
--            expectedCompositingTime = std::max(vblankInterval - 1us, expectedCompositingTime);
--        }
--        uint64_t pageflipsInAdvance = std::min<int64_t>(expectedCompositingTime / vblankInterval + 1, maxPendingFrameCount);
--
--        // switching from double to triple buffering causes a frame drop
--        // -> apply some amount of hysteresis to avoid switching back and forth constantly
--        if (pageflipsInAdvance > 1) {
--            // immediately switch to triple buffering when needed
--            wasTripleBuffering = true;
--            doubleBufferingCounter = 0;
--        } else if (wasTripleBuffering) {
--            // but wait a bit before switching back to double buffering
--            if (doubleBufferingCounter >= 10) {
--                wasTripleBuffering = false;
--            } else if (expectedCompositingTime >= vblankInterval * 0.95) {
--                // also don't switch back if render times are just barely enough for double buffering
--                pageflipsInAdvance = 2;
--                doubleBufferingCounter = 0;
--                expectedCompositingTime = vblankInterval;
--            } else {
--                doubleBufferingCounter++;
--                pageflipsInAdvance = 2;
--                expectedCompositingTime = vblankInterval;
--            }
--        }
++{
 +    const int64_t vblankMs = std::clamp<int64_t>((vblankNs + kNsPerMs - 1) / kNsPerMs, 1LL, 16LL);
 +    const int64_t adaptive = std::clamp<int64_t>(vblankMs * 2, 4LL, static_cast<int64_t>(kMaxErrorBackoffMs));
 +    return static_cast<int>(adaptive);
 +}
- 
--        if (compositeTimer.isActive() && presentNotBefore >= lastPresentNotBefore) {
--            // we already scheduled this frame, but we got a new timestamp
--            // which might require starting to composite earlier than we planned.
--            // It's important here that we do not change the targeted vblank interval,
--            // otherwise with a pessimistic compositing time estimation we might
--            // unnecessarily drop frames
--            const uint32_t intervalsSinceLastTimestamp = std::max<int32_t>(std::round((nextPresentationTimestamp - lastPresentationTimestamp).count() / double(vblankInterval.count())), 0);
--            targetTimestamp = lastPresentationTimestamp + intervalsSinceLastTimestamp * vblankInterval;
--        } else {
--            // Either no frame is scheduled yet, or presentNotBefore is earlier than the last presentNotBefore hint
--            targetTimestamp = lastPresentationTimestamp + std::max({pageflipsToNow + pageflipsInAdvance, pageflipsSinceLastToLastTarget, pageflipsSinceLastToTarget}) * vblankInterval;
--        }
--    } else {
--        wasTripleBuffering = false;
--        doubleBufferingCounter = 0;
--        if (presentationMode == PresentationMode::Async || presentationMode == PresentationMode::AdaptiveAsync) {
--            // tearing: pageflips happen ASAP
--            targetTimestamp = presentNotBefore;
--        } else {
--            // adaptive sync: pageflips happen after one vblank interval
--            // FIXME take minimum refresh rate into account as well
--            targetTimestamp = std::max(presentNotBefore, lastPresentationTimestamp + vblankInterval);
--        }
--    }
++
 +[[nodiscard]]
 +inline KWin::SurfaceInterface *resolvePresentationSurface(KWin::Window *window) noexcept
 +{
@@ -7154,23 +6993,7 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +    auto *const wayland = qobject_cast<KWin::SurfaceItemWayland *>(surf);
 +    return wayland ? wayland->surface() : nullptr;
 +}
- 
--    if (compositeTimer.isActive()) {
--        // a frame was previously scheduled,
--        if (presentNotBefore >= lastPresentNotBefore) {
--            // but we have an updated timestamp for the same refresh cycle
--            nextPresentationTimestamp = targetTimestamp;
--        } else if (targetTimestamp < nextPresentationTimestamp) {
--            // but now we want to present in an earlier refresh cycle
--            nextPresentationTimestamp = targetTimestamp;
--        } else {
--            // but this would schedule at a later time
--            lastPresentNotBefore = presentNotBefore;
--            return;
--        }
--    } else {
--        nextPresentationTimestamp = targetTimestamp;
--    }
++
 +[[gnu::always_inline, gnu::const]]
 +inline constexpr int64_t fastAbs64(int64_t v) noexcept
 +{
@@ -7181,25 +7004,21 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +    const uint64_t mask = uint64_t{0} - (uv >> 63);
 +    return static_cast<int64_t>((uv ^ mask) - mask);
 +}
- 
--    lastPresentNotBefore = presentNotBefore;
++
 +[[gnu::always_inline, gnu::const]]
 +inline constexpr bool isVrrMode(KWin::PresentationMode mode) noexcept
 +{
 +    return mode == KWin::PresentationMode::AdaptiveSync || mode == KWin::PresentationMode::AdaptiveAsync;
 +}
- 
--    const std::chrono::nanoseconds nextRenderTimestamp = nextPresentationTimestamp - expectedCompositingTime;
--    compositeTimer.start(nextRenderTimestamp);
++
 +[[gnu::always_inline]]
 +inline int64_t steadyNowNs() noexcept
 +{
 +    return std::chrono::duration_cast<std::chrono::nanoseconds>(
 +               std::chrono::steady_clock::now().time_since_epoch())
 +        .count();
- }
- 
--void RenderLoopPrivate::notifyFrameDropped()
++}
++
 +// Hardcode shift=63: every caller uses the same fixed-point format. This
 +// avoids variable-shift codegen on the render scheduling hot path.
 +[[gnu::always_inline, gnu::const]]
@@ -7232,9 +7051,7 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +
 +[[gnu::always_inline, gnu::const]]
 +inline constexpr bool nearIntervalNs(int64_t value, int64_t target, int64_t minToleranceNs) noexcept
- {
--    Q_ASSERT(pendingFrameCount > 0);
--    pendingFrameCount--;
++{
 +    const int64_t tolerance = std::max<int64_t>(target / 64, minToleranceNs);
 +    return fastAbs64(value - target) <= tolerance;
 +}
@@ -7244,9 +7061,7 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +{
 +    return valid && static_cast<KWin::PresentationModeHint>(hintRaw) == KWin::PresentationModeHint::Async;
 +}
- 
--    if (!inhibitCount && pendingReschedule) {
--        scheduleNextRepaint(pendingReschedule);
++
 +[[gnu::always_inline, gnu::const]]
 +inline KWin::PresentationMode adaptiveModeForState(const KWin::VrrStateCache::State &state) noexcept
 +{
@@ -7258,16 +7073,19 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +
 +[[gnu::always_inline, gnu::const]]
 +inline constexpr bool contentIsInteractive(KWin::VrrContentHint hint) noexcept
-+{
+ {
 +    return hint == KWin::VrrContentHint::Interactive || hint == KWin::VrrContentHint::ForceVrr;
 +}
-+
+ 
+-RenderLoopPrivate *RenderLoopPrivate::get(RenderLoop *loop)
 +[[gnu::always_inline, gnu::const]]
 +inline constexpr bool contentIsVideoLike(KWin::VrrContentHint hint) noexcept
-+{
+ {
+-    return loop->d.get();
 +    return hint == KWin::VrrContentHint::Video || hint == KWin::VrrContentHint::Film || hint == KWin::VrrContentHint::ForceVsync;
-+}
-+
+ }
+ 
+-static const bool s_printDebugInfo = qEnvironmentVariableIntValue("KWIN_LOG_PERFORMANCE_DATA") != 0;
 +constexpr uint8_t kInvalidContentTypeBits = 0xffU;
 +
 +// Map the Wayland contenttype-v1 enum onto the 2-bit ContentTypeBits stored
@@ -7285,17 +7103,13 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +        return static_cast<uint8_t>(KWin::VrrStateCache::ContentTypeBits::Video);
 +    case KWin::ContentType::Game:
 +        return static_cast<uint8_t>(KWin::VrrStateCache::ContentTypeBits::Game);
-     }
++    }
 +    return kInvalidContentTypeBits;
- }
- 
--void RenderLoopPrivate::notifyFrameCompleted(std::chrono::nanoseconds timestamp, std::optional<RenderTimeSpan> renderTime, PresentationMode mode, OutputFrame *frame)
++}
++
 +[[gnu::always_inline, gnu::const]]
 +inline int effectiveMaxPendingFrames(const KWin::RenderLoopPrivate *d, bool vrrActive) noexcept
- {
--    if (output && s_printDebugInfo && !m_debugOutput) {
--        m_debugOutput = std::fstream(qPrintable("kwin perf statistics " + output->name() + ".csv"), std::ios::out);
--        *m_debugOutput << "target pageflip timestamp,pageflip timestamp,render start,render end,safety margin,refresh duration,vrr,tearing,predicted render time\n";
++{
 +    const int configuredMax = d->maxPendingFrameCount;
 +    if (!vrrActive) [[likely]] { return configuredMax; }
 +    if (configuredMax <= 1) { return configuredMax; }
@@ -7309,13 +7123,7 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +        return std::min(configuredMax, 2);
 +    case KWin::VrrContentHint::Unknown:
 +        break;
-     }
--    if (m_debugOutput) {
--        auto times = renderTime.value_or(RenderTimeSpan{});
--        const bool vrr = mode == PresentationMode::AdaptiveSync || mode == PresentationMode::AdaptiveAsync;
--        const bool tearing = mode == PresentationMode::Async || mode == PresentationMode::AdaptiveAsync;
--        *m_debugOutput << frame->targetPageflipTime().time_since_epoch().count() << "," << timestamp.count() << "," << times.start.time_since_epoch().count() << "," << times.end.time_since_epoch().count()
--                       << "," << safetyMargin.count() << "," << frame->refreshDuration().count() << "," << (vrr ? 1 : 0) << "," << (tearing ? 1 : 0) << "," << frame->predictedRenderTime().count() << "\n";
++    }
 +    const int maxPending = std::min(configuredMax, 2);
 +    if (d->interactiveGraceFrames_ > 0U
 +        || d->pendingReschedule
@@ -7323,7 +7131,7 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +        || d->consecutiveErrorCount != 0U
 +        || d->cadenceStability_ < kCadenceStableThreshold) {
 +        return maxPending;
-     }
++    }
 +    const int64_t vblankNs = static_cast<int64_t>(d->cachedVblankIntervalNs);
 +    int64_t predictedNs = d->framePrediction.count();
 +    if (predictedNs <= 0) { predictedNs = d->renderJournal.result().count(); if (predictedNs <= 0) { predictedNs = vblankNs >> 1; } }
@@ -7331,31 +7139,17 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +}
 +
 +} // namespace
- 
--    Q_ASSERT(pendingFrameCount > 0);
--    pendingFrameCount--;
++
 +namespace KWin
 +{
- 
--    notifyVblank(timestamp);
-+static const bool s_debugEnabled = qEnvironmentVariableIntValue("KWIN_LOG_PERFORMANCE_DATA") != 0;
- 
--    if (renderTime) {
--        // timings are pretty unpredictable in the sub-millisecond range; this minimum
--        // ensures that when CPU or GPU power states change, we don't drop any frames
--        const std::chrono::nanoseconds minimumTime = std::chrono::milliseconds(2);
--        renderJournal.add(std::max(minimumTime, renderTime->end - renderTime->start), timestamp);
--    }
--    const auto now = std::chrono::steady_clock::now().time_since_epoch();
--    if (compositeTimer.isActive() && now > lastPresentNotBefore) {
--        // reschedule to match the new timestamp and render time
--        scheduleRepaint(lastPresentationTimestamp, now);
-+RenderLoopPrivate *RenderLoopPrivate::get(RenderLoop *loop) noexcept { return loop ? loop->d.get() : nullptr; }
 +
-+RenderLoopPrivate::RenderLoopPrivate(RenderLoop *q, BackendOutput *output)
-+    : q(q)
-+    , output(output)
-+{
++static const bool s_debugEnabled = qEnvironmentVariableIntValue("KWIN_LOG_PERFORMANCE_DATA") != 0;
++
++RenderLoopPrivate *RenderLoopPrivate::get(RenderLoop *loop) noexcept { return loop ? loop->d.get() : nullptr; }
+ 
+@@ -31,3 +324,19 @@
+ {
+-    QObject::connect(&compositeTimer, &PreciseTimer::timeout, q, [this] {
 +    cachedVblankIntervalNs = 1'000'000'000'000ULL / 60'000ULL;
 +    vrrCaps_.maxRefreshRate = refreshRate;
 +    updateReciprocal();
@@ -7373,25 +7167,28 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +    // next full millisecond, which would waste up to 1 ms of an 8.33 ms (120 Hz)
 +    // or 6.06 ms (165 Hz) frame budget on timer slack alone.
 +    QObject::connect(&compositeTimer, &PreciseTimer::timeout, q, [this]() {
-+        dispatch();
-+    });
-+}
-+
+         dispatch();
+@@ -36,186 +345,778 @@
+ 
+-void RenderLoopPrivate::scheduleNextRepaint(std::optional<std::chrono::steady_clock::time_point> presentNotBefore)
 +RenderLoopPrivate::~RenderLoopPrivate()
 +{
 +    disconnectVrrSignals();
 +}
 +
 +void RenderLoopPrivate::updateReciprocal() noexcept
-+{
+ {
+-    if (kwinApp()->isTerminating() || preparingNewFrame) {
 +    const uint64_t interval = cachedVblankIntervalNs;
 +    if (interval == 0) [[unlikely]] {
 +        vblankIntervalReciprocal64 = 0;
 +        tripleBufferEnterThresholdNs = 0; tripleBufferExitThresholdNs = 0; vrrControlDelayMs = 0;
-+        return;
+         return;
      }
--    if (!inhibitCount && pendingReschedule) {
--        scheduleNextRepaint(pendingReschedule);
+-    const std::chrono::nanoseconds presentNotBeforeTime = presentNotBefore.value_or(std::chrono::steady_clock::now()).time_since_epoch();
+-    if (compositeTimer.isActive() && presentNotBeforeTime >= lastPresentNotBefore) {
+-        // this would present later than what we already scheduled for,
+-        // so we can ignore it
 +    constexpr uint8_t shift = 63;
 +    switch (interval) {
 +    case 16'666'666ULL: vblankIntervalReciprocal64 = kRecip60Hz;  break;
@@ -7489,10 +7286,10 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +        vrrCapable = false;
 +        vrrEnabled = false;
 +        vrrMode = VrrMode::Never;
-+        return;
+         return;
      }
- 
--    Q_EMIT q->framePresented(q, timestamp, mode);
+-    scheduleRepaint(nextPresentationTimestamp, presentNotBeforeTime);
++
 +    vrrCapable = output->capabilities().testFlag(BackendOutput::Capability::Vrr);
 +    switch (output->vrrPolicy()) {
 +    case VrrPolicy::Never:
@@ -7510,17 +7307,60 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +    }
  }
  
--void RenderLoopPrivate::notifyVblank(std::chrono::nanoseconds timestamp)
+-void RenderLoopPrivate::scheduleRepaint(std::chrono::nanoseconds lastTargetTimestamp, std::chrono::nanoseconds presentNotBefore)
 +void RenderLoopPrivate::initializeVrrCapabilities()
  {
--    if (lastPresentationTimestamp <= timestamp) {
--        lastPresentationTimestamp = timestamp;
--    } else {
--        qCDebug(KWIN_CORE,
--                "Got invalid presentation timestamp: %lld (current %lld)",
--                static_cast<long long>(timestamp.count()),
--                static_cast<long long>(lastPresentationTimestamp.count()));
--        lastPresentationTimestamp = std::chrono::steady_clock::now().time_since_epoch();
+-    pendingReschedule.reset();
+-    const std::chrono::nanoseconds vblankInterval(1'000'000'000'000ull / refreshRate);
+-    const std::chrono::nanoseconds currentTime(std::chrono::steady_clock::now().time_since_epoch());
+-    presentNotBefore = std::max(presentNotBefore, currentTime);
+-
+-    std::chrono::nanoseconds targetTimestamp;
+-
+-    // Estimate when it's a good time to perform the next compositing cycle.
+-    // the 1ms on top of the safety margin is required for timer and scheduler inaccuracies
+-    std::chrono::nanoseconds expectedCompositingTime = std::min(renderJournal.result() + safetyMargin + 1ms, 2 * vblankInterval);
+-
+-    if (presentationMode == PresentationMode::VSync) {
+-        // normal presentation: pageflips only happen at vblank
+-        // all pageflip counts are relative to the last presentation timestamp.
+-
+-        // the previous pageflip
+-        const uint64_t pageflipsToNow = std::max<int64_t>((currentTime - lastPresentationTimestamp) / vblankInterval, 0);
+-
+-        // the first pageflip that's after "presentNotBefore"
+-        const uint64_t pageflipsSinceLastToTarget = std::max<int64_t>((presentNotBefore - lastPresentationTimestamp) / vblankInterval, 0) + 1;
+-
+-        // the first pageflip after the last target
+-        const uint64_t pageflipsSinceLastToLastTarget = std::max<int64_t>(std::round((lastTargetTimestamp - lastPresentationTimestamp).count() / double(vblankInterval.count())), 0) + 1;
+-
+-        if (pageflipsSinceLastToTarget > 100) {
+-            // if it's been a while since the last frame, the GPU is likely in a low power state and render time will be increased
+-            // -> take that into account and start compositing very early
+-            expectedCompositingTime = std::max(vblankInterval - 1us, expectedCompositingTime);
+-        }
+-        uint64_t pageflipsInAdvance = std::min<int64_t>(expectedCompositingTime / vblankInterval + 1, maxPendingFrameCount);
+-
+-        // switching from double to triple buffering causes a frame drop
+-        // -> apply some amount of hysteresis to avoid switching back and forth constantly
+-        if (pageflipsInAdvance > 1) {
+-            // immediately switch to triple buffering when needed
+-            wasTripleBuffering = true;
+-            doubleBufferingCounter = 0;
+-        } else if (wasTripleBuffering) {
+-            // but wait a bit before switching back to double buffering
+-            if (doubleBufferingCounter >= 10) {
+-                wasTripleBuffering = false;
+-            } else if (expectedCompositingTime >= vblankInterval * 0.95) {
+-                // also don't switch back if render times are just barely enough for double buffering
+-                pageflipsInAdvance = 2;
+-                doubleBufferingCounter = 0;
+-                expectedCompositingTime = vblankInterval;
+-            } else {
+-                doubleBufferingCounter++;
+-                pageflipsInAdvance = 2;
+-                expectedCompositingTime = vblankInterval;
+-            }
 +    if (!output) {
 +        return;
 +    }
@@ -7537,8 +7377,8 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +        if (const std::optional<uint32_t> minHz = output->minVrrRefreshRateHz(); minHz.has_value() && *minHz > 0U) {
 +            const uint32_t clampedHz = std::min<uint32_t>(*minHz, 1000U); // sanity clamp
 +            caps.minRefreshRate = static_cast<int>(clampedHz) * 1000; // Hz -> mHz
-+        }
-     }
+         }
++    }
 +    // Quality floor: hard minimum for non-game VRR content. Panels with fixed
 +    // overdrive (HP X27q, most 165 Hz IPS) flicker below ~90 Hz even though
 +    // EDID reports 48 Hz. Default 90 Hz; [VRR] QualityFloor=0 disables.
@@ -7554,16 +7394,32 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +    }
 +    setVrrCapabilities(caps);
 +    updateVrrFloorThresholds();
- }
++}
  
--void RenderLoop::timerEvent(QTimerEvent *event)
-+void RenderLoopPrivate::connectVrrSignals(Window *window)
- {
--    if (event->timerId() == d->delayedVrrTimer.timerId()) {
--        d->delayedVrrTimer.stop();
--        scheduleRepaint(nullptr, nullptr);
+-        if (compositeTimer.isActive() && presentNotBefore >= lastPresentNotBefore) {
+-            // we already scheduled this frame, but we got a new timestamp
+-            // which might require starting to composite earlier than we planned.
+-            // It's important here that we do not change the targeted vblank interval,
+-            // otherwise with a pessimistic compositing time estimation we might
+-            // unnecessarily drop frames
+-            const uint32_t intervalsSinceLastTimestamp = std::max<int32_t>(std::round((nextPresentationTimestamp - lastPresentationTimestamp).count() / double(vblankInterval.count())), 0);
+-            targetTimestamp = lastPresentationTimestamp + intervalsSinceLastTimestamp * vblankInterval;
+-        } else {
+-            // Either no frame is scheduled yet, or presentNotBefore is earlier than the last presentNotBefore hint
+-            targetTimestamp = lastPresentationTimestamp + std::max({pageflipsToNow + pageflipsInAdvance, pageflipsSinceLastToLastTarget, pageflipsSinceLastToTarget}) * vblankInterval;
+-        }
 -    } else {
--        QObject::timerEvent(event);
+-        wasTripleBuffering = false;
+-        doubleBufferingCounter = 0;
+-        if (presentationMode == PresentationMode::Async || presentationMode == PresentationMode::AdaptiveAsync) {
+-            // tearing: pageflips happen ASAP
+-            targetTimestamp = presentNotBefore;
+-        } else {
+-            // adaptive sync: pageflips happen after one vblank interval
+-            // FIXME take minimum refresh rate into account as well
+-            targetTimestamp = std::max(presentNotBefore, lastPresentationTimestamp + vblankInterval);
++void RenderLoopPrivate::connectVrrSignals(Window *window)
++{
 +    if (!window || !vrrEnabled) {
 +        return;
 +    }
@@ -7581,7 +7437,7 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +    auto store = [this, capacity](QMetaObject::Connection c) {
 +        if (c && vrrConnectionCount_ < capacity) {
 +            vrrConnections_[vrrConnectionCount_++] = c;
-+        }
+         }
 +    };
 +
 +    store(QObject::connect(window, &QObject::destroyed, q, [this]() { vrrStateDirty_ = true; }));
@@ -7598,23 +7454,31 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +        store(QObject::connect(surface, &SurfaceInterface::contentTypeChanged, q,
 +                               [this]() { vrrStateDirty_ = true; }));
      }
-@@ -223,92 +550,1056 @@
++}
  
--void RenderLoopPrivate::dispatch()
+-    if (compositeTimer.isActive()) {
+-        // a frame was previously scheduled,
+-        if (presentNotBefore >= lastPresentNotBefore) {
+-            // but we have an updated timestamp for the same refresh cycle
+-            nextPresentationTimestamp = targetTimestamp;
+-        } else if (targetTimestamp < nextPresentationTimestamp) {
+-            // but now we want to present in an earlier refresh cycle
+-            nextPresentationTimestamp = targetTimestamp;
+-        } else {
+-            // but this would schedule at a later time
+-            lastPresentNotBefore = presentNotBefore;
+-            return;
 +void RenderLoopPrivate::disconnectVrrSignals() noexcept
- {
--    Q_EMIT q->frameRequested(q);
++{
 +    for (uint8_t i = 0; i < vrrConnectionCount_; ++i) { QObject::disconnect(vrrConnections_[i]); vrrConnections_[i] = {}; }
 +    vrrConnectionCount_ = 0;
 +    trackedWindow_ = nullptr; trackedSurfaceItem_ = nullptr; trackedSurface_ = nullptr;
- }
- 
--RenderLoop::RenderLoop(BackendOutput *output)
--    : d(std::make_unique<RenderLoopPrivate>(this, output))
++}
++
 +void RenderLoopPrivate::invalidateVrrState() noexcept { vrrStateDirty_ = true; }
 +
 +bool RenderLoopPrivate::computeActiveWindowControlsVrr() const noexcept
- {
++{
 +    if (output == nullptr) {
 +        return false;
 +    }
@@ -7634,8 +7498,10 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +    if (state.isOnOutput != 0U && state.isFullScreen != 0U) {
 +        if (SurfaceItem *const trackedSurface = trackedSurfaceItem_.data()) {
 +            return durationEstimateAtMost(trackedSurface->recursiveFrameTimeEstimation(), k30HzFrame);
-+        }
-+    }
+         }
+-    } else {
+-        nextPresentationTimestamp = targetTimestamp;
+     }
 +    Workspace *const ws = workspace();
 +    if (!ws) {
 +        return false;
@@ -7653,11 +7519,11 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +        return false;
 +    }
 +    return durationEstimateAtMost(surface->recursiveFrameTimeEstimation(), k30HzFrame);
- }
++}
  
--RenderLoop::~RenderLoop()
+-    lastPresentNotBefore = presentNotBefore;
 +void RenderLoopPrivate::updateVrrState() noexcept
- {
++{
 +    m_activeWindowControlsVrr.store(computeActiveWindowControlsVrr(), std::memory_order_relaxed);
 +    refreshVrrPolicy();
 +    if (!vrrEnabled || !vrrCapable || output == nullptr) {
@@ -7718,48 +7584,51 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +    }
 +    const uint8_t newRaw = state.toRaw();
 +    if (oldRaw != newRaw) { vrrStateCache_.setRaw(newRaw); }
- }
++}
  
--void RenderLoop::inhibit()
+-    const std::chrono::nanoseconds nextRenderTimestamp = nextPresentationTimestamp - expectedCompositingTime;
+-    compositeTimer.start(nextRenderTimestamp);
 +void RenderLoopPrivate::setVrrCapabilities(const VrrCapabilities &caps) noexcept
- {
--    d->inhibitCount++;
++{
 +    vrrCaps_ = caps;
 +    if (vrrCaps_.minRefreshRate < 0) { vrrCaps_.minRefreshRate = 0; }
 +    if (vrrCaps_.maxRefreshRate < 0) { vrrCaps_.maxRefreshRate = 0; }
 +    if (vrrCaps_.maxRefreshRate > 0 && vrrCaps_.minRefreshRate > vrrCaps_.maxRefreshRate) { std::swap(vrrCaps_.minRefreshRate, vrrCaps_.maxRefreshRate); }
 +    lfcCapable_ = vrrCaps_.supportsLfc;
 +    updateVrrFloorThresholds();
-+}
-+
+ }
+ 
+-void RenderLoopPrivate::notifyFrameDropped()
 +void RenderLoopPrivate::setActiveContentHint(VrrContentHint hint, std::optional<std::chrono::nanoseconds> nominalFrameInterval) noexcept
-+{
+ {
+-    Q_ASSERT(pendingFrameCount > 0);
+-    pendingFrameCount--;
 +    const VrrContentHint oldHint = activeContentHint_;
-+    // [PERF] Only a change of the *hint* can change the mode decision; the
-+    // nominal interval is a measurement compared against the observed cadence
-+    // and never influences the target computation. Rescheduling for it alone
-+    // put an extra scheduleNextRepaint() into every native Wayland frame.
-+    const bool hintChanged = (oldHint != hint);
 +    activeContentHint_ = hint;
 +    if (nominalFrameInterval && nominalFrameInterval->count() > 0) {
 +        nominalContentFrameInterval = std::chrono::nanoseconds{std::clamp(nominalFrameInterval->count(), kMinReasonableIntervalNs, kMaxReasonableIntervalNs)};
-+    } else if (hint == VrrContentHint::Unknown) {
-+        // No content is active, so there is nothing to measure: the nominal
-+        // frame interval is genuinely unknown.
++    } else {
++        // No new measurement was supplied, so the measurement is reset.  The
++        // nominal frame interval is a per-frame quantity: it describes the
++        // cadence of the frame that is currently being rendered, and the
++        // client only produces a new measurement when it advances its
++        // requested presentation time.
 +        nominalContentFrameInterval = std::chrono::nanoseconds{0};
 +    }
-+    // Otherwise: no new measurement was supplied, so the previous measurement
-+    // is kept. The nominal frame interval is a *measurement*, not a per-frame
-+    // quantity -- a client only advances its requested presentation time when
-+    // it commits a new buffer, so most frames carry no new measurement.
-+    // Zeroing the interval on those frames made RenderLoop::setActiveContentHint()
-+    // miss its early-out on alternating frames, which forced a full
-+    // setActiveContentHint() -- and therefore an extra scheduleNextRepaint() --
-+    // on every single frame.
 +    if (hint == VrrContentHint::Interactive || hint == VrrContentHint::ForceVrr) { interactiveGraceFrames_ = std::max<uint16_t>(interactiveGraceFrames_, kInteractiveGraceFrames); }
 +    else if (hint == VrrContentHint::Unknown && contentIsInteractive(oldHint)) { interactiveGraceFrames_ = std::max<uint16_t>(interactiveGraceFrames_, kInteractiveTailFrames); }
 +    else if (contentIsVideoLike(hint)) { interactiveGraceFrames_ = 0; delayedVrrTimer.stop(); }
-+    if (inhibitCount == 0 && hintChanged) { scheduleNextRepaint(); }
++    // [PERF-FIX] The frame pipeline has to be primed on *every* frame, not
++    // only when the hint changed.  scheduleNextRepaint() keeps the pending
++    // commit-timing constraint alive and re-arms the composite timer, so the
++    // compositor renders the next frame *before* the client commits its next
++    // buffer.  Restricting it to hint changes made the compositor wait for
++    // the commit instead: the frame was then only rendered after the client
++    // had already handed over the next buffer, the presentation missed the
++    // requested presentation time, and the client -- which waits for the
++    // presentation feedback -- started its next frame later.  Measured on the
++    // user's machine as 108.5 fps (v1) versus 107.5 fps (v2).
++    if (inhibitCount == 0) { scheduleNextRepaint(); }
 +}
 +
 +void RenderLoopPrivate::addPresentFeedback(const PresentFeedback &feedback) noexcept
@@ -7982,12 +7851,12 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +            return PresentationMode::VSync;
 +        }
 +    }
-+
+ 
+-    if (!inhibitCount && pendingReschedule) {
+-        scheduleNextRepaint(pendingReschedule);
 +    const PresentationMode adaptive = adaptiveModeForState(state);
 +    const bool validHint = state.valid != 0U;
- 
--    if (d->inhibitCount == 1) {
--        d->compositeTimer.stop();
++
 +    if (vrrMode == VrrMode::Always) {
 +        // Honour the user's "always" intent, but never sustain a cadence below
 +        // the panel's hardware VRR floor: FreeSync panels visibly pulse in
@@ -8018,27 +7887,37 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
      }
 -}
  
--void RenderLoop::uninhibit()
+-void RenderLoopPrivate::notifyFrameCompleted(std::chrono::nanoseconds timestamp, std::optional<RenderTimeSpan> renderTime, PresentationMode mode, OutputFrame *frame)
 -{
--    Q_ASSERT(d->inhibitCount > 0);
--    d->inhibitCount--;
+-    if (output && s_printDebugInfo && !m_debugOutput) {
+-        m_debugOutput = std::fstream(qPrintable("kwin perf statistics " + output->name() + ".csv"), std::ios::out);
+-        *m_debugOutput << "target pageflip timestamp,pageflip timestamp,render start,render end,safety margin,refresh duration,vrr,tearing,predicted render time\n";
 +    // Tier 2: explicit content-hint overrides (set by external APIs)
 +    if (activeContentHint_ == VrrContentHint::ForceVsync) [[unlikely]] {
 +        lastDecisionReason_ = VrrDecisionReason::ExplicitHint;
 +        return PresentationMode::VSync;
-+    }
+     }
+-    if (m_debugOutput) {
+-        auto times = renderTime.value_or(RenderTimeSpan{});
+-        const bool vrr = mode == PresentationMode::AdaptiveSync || mode == PresentationMode::AdaptiveAsync;
+-        const bool tearing = mode == PresentationMode::Async || mode == PresentationMode::AdaptiveAsync;
+-        *m_debugOutput << frame->targetPageflipTime().time_since_epoch().count() << "," << timestamp.count() << "," << times.start.time_since_epoch().count() << "," << times.end.time_since_epoch().count()
+-                       << "," << safetyMargin.count() << "," << frame->refreshDuration().count() << "," << (vrr ? 1 : 0) << "," << (tearing ? 1 : 0) << "," << frame->predictedRenderTime().count() << "\n";
 +    if (activeContentHint_ == VrrContentHint::ForceVrr) [[likely]] {
 +        lastDecisionReason_ = VrrDecisionReason::ExplicitHint;
 +        return adaptive;
-+    }
-+
+     }
+ 
+-    Q_ASSERT(pendingFrameCount > 0);
+-    pendingFrameCount--;
 +    // Tier 3: explicit async presentation hint. The default VSync/FIFO hint
 +    // remains compatible with AdaptiveSync; it only means "do not tear".
 +    if (isExplicitAsyncHint(state.hint, validHint)) {
 +        lastDecisionReason_ = VrrDecisionReason::ExplicitHint;
 +        return PresentationMode::AdaptiveAsync;
 +    }
-+
+ 
+-    notifyVblank(timestamp);
 +    // Tier 4: wp_content_type_v1 == Video  â†’ VSync
 +    // The browser/video-player has authoritatively told us this is video.
 +    // No inference. No jitter sensitivity. Mouse movement is irrelevant.
@@ -8046,34 +7925,55 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +        lastDecisionReason_ = VrrDecisionReason::ExplicitHint;
 +        return PresentationMode::VSync;
 +    }
-+
+ 
+-    if (renderTime) {
+-        // timings are pretty unpredictable in the sub-millisecond range; this minimum
+-        // ensures that when CPU or GPU power states change, we don't drop any frames
+-        const std::chrono::nanoseconds minimumTime = std::chrono::milliseconds(2);
+-        renderJournal.add(std::max(minimumTime, renderTime->end - renderTime->start), timestamp);
 +    // Tier 5: wp_content_type_v1 == Game â†’ VRR
 +    // The game has authoritatively asked for VRR/tearing.
 +    if (state.isGameContent()) {
 +        lastDecisionReason_ = VrrDecisionReason::ExplicitHint;
 +        return adaptive;
-+    }
+     }
+-    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+-    if (compositeTimer.isActive() && now > lastPresentNotBefore) {
+-        // reschedule to match the new timestamp and render time
+-        scheduleRepaint(lastPresentationTimestamp, now);
 +
 +    // Tier 6: active content hint (Video/Film/Interactive)
 +    if (activeContentHint_ == VrrContentHint::Video || activeContentHint_ == VrrContentHint::Film) [[unlikely]] {
 +        lastDecisionReason_ = VrrDecisionReason::ExplicitHint;
 +        return PresentationMode::VSync;
-+    }
+     }
+-    if (!inhibitCount && pendingReschedule) {
+-        scheduleNextRepaint(pendingReschedule);
 +
 +    // Tier 7: interactive / grace
 +    if (activeContentHint_ == VrrContentHint::Interactive || interactiveGraceFrames_ > 0U) [[likely]] {
 +        lastDecisionReason_ = VrrDecisionReason::InteractiveGrace;
 +        return adaptive;
-+    }
-+
+     }
+ 
+-    Q_EMIT q->framePresented(q, timestamp, mode);
+-}
 +    // Tier 8: oscillation guard
 +    if (vrrOscillationLockout && oscillationCooldownCounter_ > 0U) [[unlikely]] {
 +        lastDecisionReason_ = VrrDecisionReason::OscillationGuard;
 +        return PresentationMode::VSync;
 +    }
  
--    if (d->inhibitCount == 0) {
--        d->scheduleNextRepaint(std::nullopt);
+-void RenderLoopPrivate::notifyVblank(std::chrono::nanoseconds timestamp)
+-{
+-    if (lastPresentationTimestamp <= timestamp) {
+-        lastPresentationTimestamp = timestamp;
+-    } else {
+-        qCDebug(KWIN_CORE,
+-                "Got invalid presentation timestamp: %lld (current %lld)",
+-                static_cast<long long>(timestamp.count()),
+-                static_cast<long long>(lastPresentationTimestamp.count()));
+-        lastPresentationTimestamp = std::chrono::steady_clock::now().time_since_epoch();
 +    // Tier 9: fallback for unhinted apps â€” panel-refresh-rate floor protection.
 +    // This catches old apps that don't set wp_content_type_v1.  The panel rate
 +    // is hardware ground truth from wp_presentation_feedback, so it's immune
@@ -8105,11 +8005,12 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +    return adaptive;
  }
  
--void RenderLoop::prepareNewFrame()
+-void RenderLoop::timerEvent(QTimerEvent *event)
 +bool RenderLoopPrivate::shouldSwitchMode(PresentationMode target) noexcept
  {
--    d->pendingFrameCount++;
--    d->preparingNewFrame = true;
+-    if (event->timerId() == d->delayedVrrTimer.timerId()) {
+-        d->delayedVrrTimer.stop();
+-        scheduleRepaint(nullptr, nullptr);
 +    if (oscillationCooldownCounter_ > 0U) { --oscillationCooldownCounter_; if (oscillationCooldownCounter_ == 0U) { vrrOscillationLockout = false; } }
 +    if (target == presentationMode) { pendingModeCounter_ = 0; pendingTargetMode_ = presentationMode; lastStableMode = presentationMode; return false; }
 +
@@ -8188,22 +8089,28 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +    const auto candidate = presentNotBefore.value_or(std::chrono::steady_clock::now());
 +    if (pendingReschedule) {
 +        pendingReschedule = std::min(*pendingReschedule, candidate);
-+    } else {
+     } else {
+-        QObject::timerEvent(event);
 +        pendingReschedule = candidate;
-+    }
- }
+     }
+@@ -223,92 +1124,484 @@
  
--void RenderLoop::newFramePrepared()
+-void RenderLoopPrivate::dispatch()
 +void RenderLoopPrivate::scheduleNextRepaint(std::optional<std::chrono::steady_clock::time_point> presentNotBefore)
  {
--    d->preparingNewFrame = false;
+-    Q_EMIT q->frameRequested(q);
+-}
 +    if (q->thread() != QThread::currentThread()) [[unlikely]] {
 +        QMetaObject::invokeMethod(q, [this, presentNotBefore]() { scheduleNextRepaint(presentNotBefore); }, Qt::QueuedConnection);
 +        return;
 +    }
 +    if (kwinApp()->isTerminating()) { return; }
 +    if (preparingNewFrame) { requestReschedule(presentNotBefore); armStalledFrameTimer(); return; }
-+
+ 
+-RenderLoop::RenderLoop(BackendOutput *output)
+-    : d(std::make_unique<RenderLoopPrivate>(this, output))
+-{
+-}
 +    // Remember the constraint so that it is not lost when the frame cannot be
 +    // armed right away (e.g. because the pending frame budget is exhausted or
 +    // because the presentation mode changed in the meantime). The tightest
@@ -8211,7 +8118,9 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +    requestReschedule(presentNotBefore);
 +    const auto constraint = pendingReschedule;
 +    pendingReschedule.reset();
-+
+ 
+-RenderLoop::~RenderLoop()
+-{
 +    // The commit-timing deadline is a persistent, output-wide constraint: it
 +    // has to survive until the presentation actually reaches it, otherwise an
 +    // ordinary damage-driven repaint would pull the target back to the next
@@ -8238,15 +8147,17 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +    scheduleRepaint(nextPresentationTimestamp, constraint.value_or(std::chrono::steady_clock::now()).time_since_epoch());
  }
  
--int RenderLoop::refreshRate() const
+-void RenderLoop::inhibit()
 +void RenderLoopPrivate::scheduleRepaint(std::chrono::nanoseconds lastTargetTimestamp, std::chrono::nanoseconds presentNotBefore)
  {
--    return d->refreshRate;
+-    d->inhibitCount++;
 +    if (q->thread() != QThread::currentThread()) [[unlikely]] {
 +        QMetaObject::invokeMethod(q, [this, lastTargetTimestamp, presentNotBefore]() { scheduleRepaint(lastTargetTimestamp, presentNotBefore); }, Qt::QueuedConnection);
 +        return;
 +    }
-+
+ 
+-    if (d->inhibitCount == 1) {
+-        d->compositeTimer.stop();
 +    pendingReschedule.reset();
 +
 +    const uint64_t vblankNs = cachedVblankIntervalNs;
@@ -8351,7 +8262,7 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +        } else {
 +            nextPresNs = deadlineNs;
 +        }
-+    }
+     }
 +    lastPresentNotBefore = std::chrono::nanoseconds{deadlineNs};
 +    nextPresentationTimestamp = std::chrono::nanoseconds{nextPresNs};
 +    const int64_t nextRenderNs = nextPresNs - compositeNs;
@@ -8375,10 +8286,11 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +    scheduledTimerMs = static_cast<int16_t>(timerMs);
  }
  
--void RenderLoop::setRefreshRate(int refreshRate)
+-void RenderLoop::uninhibit()
 +void RenderLoopPrivate::notifyFrameDropped()
  {
--    if (d->refreshRate == refreshRate) {
+-    Q_ASSERT(d->inhibitCount > 0);
+-    d->inhibitCount--;
 +    if (q->thread() != QThread::currentThread()) [[unlikely]] { QMetaObject::invokeMethod(q, [this]() { notifyFrameDropped(); }, Qt::QueuedConnection); return; }
 +    preparingNewFrame = false;
 +    if (pendingFrameCount > 0) { --pendingFrameCount; }
@@ -8453,13 +8365,9 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +            notifyFrameCompleted(timestamp, renderTime, mode, nullptr);
 +            if (initialFeedback.has_value()) { addPresentFeedback(*initialFeedback); }
 +        }, Qt::QueuedConnection);
-         return;
-     }
--    d->refreshRate = refreshRate;
--    Q_EMIT refreshRateChanged();
- 
--    if (d->compositeTimer.isActive()) {
--        d->scheduleRepaint(d->lastPresentationTimestamp, std::chrono::steady_clock::now().time_since_epoch());
++        return;
++    }
++
 +    preparingNewFrame = false;
 +    consecutiveErrorCount = 0;
 +
@@ -8479,7 +8387,7 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +    lastPresentationTimestamp = std::chrono::nanoseconds{tsNs};
 +    if (minimumPresentationTimestamp.count() != 0 && tsNs >= minimumPresentationTimestamp.count()) {
 +        minimumPresentationTimestamp = std::chrono::nanoseconds{0};
-     }
++    }
 +    updatePresentationCadence(tsNs - prevPresentationNs);
 +
 +    if (renderTime && !directScanout) {
@@ -8521,7 +8429,9 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +    // it, and the constraint has to survive that reset.
 +    const auto constraint = pendingReschedule;
 +    pendingReschedule.reset();
-+
+ 
+-    if (d->inhibitCount == 0) {
+-        d->scheduleNextRepaint(std::nullopt);
 +    const int64_t rescheduleNowNs = steadyNowNs();
 +    if (compositeTimer.isActive() && rescheduleNowNs > lastPresentNotBefore.count()) {
 +        // Re-arm the running schedule against the new presentation timestamp
@@ -8534,13 +8444,16 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +        scheduleNextRepaint(constraint);
 +    } else if (inhibitCount == 0 && pendingFrameCount == 0) {
 +        scheduleNextRepaint();
-+    }
+     }
 +
 +    Q_EMIT q->framePresented(q, timestamp, mode);
-+}
-+
+ }
+ 
+-void RenderLoop::prepareNewFrame()
 +void RenderLoopPrivate::notifyVblank(std::chrono::nanoseconds timestamp, int64_t nowNs)
-+{
+ {
+-    d->pendingFrameCount++;
+-    d->preparingNewFrame = true;
 +    int64_t ts = timestamp.count();
 +    if (ts > nowNs) [[unlikely]] { ts = nowNs; }
 +    const int64_t prev = lastPresentationTimestamp.count();
@@ -8548,10 +8461,10 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +    lastPresentationTimestamp = std::chrono::nanoseconds{ts};
  }
  
--void RenderLoop::setPresentationSafetyMargin(std::chrono::nanoseconds safetyMargin)
+-void RenderLoop::newFramePrepared()
 +void RenderLoopPrivate::dispatch()
  {
--    d->safetyMargin = safetyMargin;
+-    d->preparingNewFrame = false;
 +    // Do not drain posted MetaCall events here. Libinput hands pointer bursts to
 +    // the main thread through a queued signal, which is also a MetaCall; pulling
 +    // that queue immediately before frameRequested() moves high-rate mouse
@@ -8563,23 +8476,37 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +    Q_EMIT q->frameRequested(q);
  }
  
--void RenderLoop::scheduleRepaint(Item *item, OutputLayer *outputLayer, std::optional<std::chrono::steady_clock::time_point> presentNotBefore)
+-int RenderLoop::refreshRate() const
 +void RenderLoop::timerEvent(QTimerEvent *event)
  {
--    if (d->preparingNewFrame) {
+-    return d->refreshRate;
 +    const int id = event->timerId();
 +    // The composite timer is timerfd-based and handled through PreciseTimer.
 +    if (id == d->delayedVrrTimer.timerId()) [[unlikely]] { d->delayedVrrTimer.stop(); scheduleRepaint(nullptr, nullptr); }
 +    else if (id == d->stalledFrameTimer.timerId()) [[unlikely]] { d->handleStalledFrameTimeout(); }
 +    else { QObject::timerEvent(event); }
-+}
-+
+ }
+ 
+-void RenderLoop::setRefreshRate(int refreshRate)
+-{
+-    if (d->refreshRate == refreshRate) {
+-        return;
+-    }
+-    d->refreshRate = refreshRate;
+-    Q_EMIT refreshRateChanged();
 +RenderLoop::RenderLoop(BackendOutput *output) : d(std::make_unique<RenderLoopPrivate>(this, output)) {}
 +RenderLoop::~RenderLoop() = default;
-+
+ 
+-    if (d->compositeTimer.isActive()) {
+-        d->scheduleRepaint(d->lastPresentationTimestamp, std::chrono::steady_clock::now().time_since_epoch());
+-    }
+-}
 +void RenderLoop::inhibit() { if (++d->inhibitCount == 1) { d->compositeTimer.stop(); d->scheduledTimerMs = -1; d->delayedVrrTimer.stop(); d->disarmStalledFrameTimer(); } }
 +void RenderLoop::uninhibit() { Q_ASSERT(d->inhibitCount > 0); if (--d->inhibitCount == 0) { d->scheduleNextRepaint(); } }
-+
+ 
+-void RenderLoop::setPresentationSafetyMargin(std::chrono::nanoseconds safetyMargin)
+-{
+-    d->safetyMargin = safetyMargin;
 +void RenderLoop::prepareNewFrame() { if (d->preparingNewFrame) { return; } ++d->pendingFrameCount; d->preparingNewFrame = true; d->armStalledFrameTimer(); }
 +
 +void RenderLoop::newFramePrepared() {
@@ -8602,8 +8529,11 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +    d->updateReciprocal();
 +    Q_EMIT refreshRateChanged();
 +    if (d->inhibitCount == 0) { d->compositeTimer.stop(); d->scheduledTimerMs = -1; d->scheduleNextRepaint(); }
-+}
-+
+ }
+ 
+-void RenderLoop::scheduleRepaint(Item *item, OutputLayer *outputLayer, std::optional<std::chrono::steady_clock::time_point> presentNotBefore)
+-{
+-    if (d->preparingNewFrame) {
 +void RenderLoop::setPresentationSafetyMargin(std::chrono::nanoseconds margin) { d->safetyMargin = margin.count() > 0 ? margin : std::chrono::nanoseconds{0}; }
 +
 +void RenderLoop::setVrrCapabilities(const VrrCapabilities &caps) {
@@ -8630,15 +8560,17 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +    std::chrono::nanoseconds normalizedInterval{0};
 +    if (nominalFrameInterval && nominalFrameInterval->count() > 0) {
 +        normalizedInterval = std::chrono::nanoseconds{std::clamp(nominalFrameInterval->count(), kMinReasonableIntervalNs, kMaxReasonableIntervalNs)};
-+    } else if (hint != VrrContentHint::Unknown) {
-+        // No new measurement on this frame: keep the last one. The nominal
-+        // frame interval is a measurement of the client's cadence, and the
-+        // client only produces a new one when it advances its requested
-+        // presentation time. Resetting it here would make this early-out miss
-+        // on every other frame, which pushed a full setActiveContentHint() --
-+        // and therefore an extra scheduleNextRepaint() -- into every frame.
-+        normalizedInterval = d->nominalContentFrameInterval;
 +    }
++    // [PERF-FIX] The measurement is a per-frame quantity again: it describes
++    // the cadence of the frame that is currently being rendered and is reset
++    // whenever the client does not report a new one.  Retaining the previous
++    // measurement made this early-out hit on every frame, and the early-out
++    // also skipped RenderLoopPrivate::setActiveContentHint() -- and with it
++    // the per-frame scheduleNextRepaint() that primes the frame pipeline.
++    // Without that priming the compositor only renders after the client has
++    // committed its next buffer, the presentation misses the requested
++    // presentation time and the achieved frame rate drops (measured on the
++    // user's machine as 108.5 fps versus 107.5 fps).
 +    if (d->activeContentHint_ == hint && d->nominalContentFrameInterval == normalizedInterval) {
          return;
      }
@@ -8702,7 +8634,7 @@ diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
 +    d->disarmStalledFrameTimer();
 +    d->scheduleNextRepaint(presentNotBefore);
  }
-@@ -346,29 +1637,27 @@
+@@ -346,29 +1639,27 @@
  
 -std::chrono::nanoseconds RenderLoop::lastPresentationTimestamp() const
 +bool RenderLoop::activeWindowControlsVrrRefreshRate() const
@@ -12360,14 +12292,6 @@ diff --git a/src/xwayland/xwayland.cpp b/src/xwayland/xwayland.cpp
 +    // it (as an earlier version did with filterNativeEvent) breaks X11
 +    // gaming clients that rely on these protocols.
      while (xcb_generic_event_t *event = pollEventFunc(connection)) {
-diff --git a/autotests/data/icc_v4_mba.icc b/autotests/data/icc_v4_mba.icc
-new file mode 100644
---- /dev/null
-+++ b/autotests/data/icc_v4_mba.icc
-@@ -0,0 +1,2 @@
-+  ”lcms0  mntrRGB XYZ ê    . :acspAPPL                          öÖ     Ó-lcms°„•¤ÓÎG§[Òs”`ß                               desc     `cprt  t   Lwtpt  À   chad  Ô   ,rXYZ      bXYZ     gXYZ  (   rTRC  <   gTRC  <   bTRC  <   chrm  L   $B2A1  p  $mluc          enUS   D    I C C   v 4   m B A   D i s p l a y   P 3   t e s t   p r o f i l emluc          enUS   0    N o   c o p y r i g h t ,   u s e   f r e e l yXYZ       öÖ     Ó-sf32     B  Þÿÿó%  “  ýÿÿû¡ÿÿý¢  Ü  ÀnXYZ       ƒß  =¿ÿÿÿ»XYZ       (8    È¹XYZ       J¿  ±7  
-+¹para         33chrm         ®  Qì  C×  °¤  &f  \mBA          ô   Ä   ”   P    para          t]para          t]para          t]                          ÿÿ  ÿÿ    ÿÿÿÿÿÿ    ÿÿ  ÿÿÿÿÿÿ  ÿÿÿÿÿÿpara           para           para            ÎÒÿþ-ÿÿ4iÿþPÊ ˜þ  6  ®ÿÿÎ! ŒH            para           para           para           
-\ No newline at end of file
 diff --git a/autotests/data/icc_v4_mba.icc.license b/autotests/data/icc_v4_mba.icc.license
 new file mode 100644
 --- /dev/null
