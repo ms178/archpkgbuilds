@@ -1,0 +1,133 @@
+# linux-cgroup-always-ms178 -- pacman scriptlet
+#
+# All paths go through ${_R}, which is empty in production.  Exporting
+# LCA_ROOT=<dir> lets the migration logic be exercised against a scratch tree.
+_R="${LCA_ROOT:-}"
+
+# Remove files that earlier revisions (or the retired upstream installer)
+# dropped into /etc.  Never glob the three user/*.slice.d directories: only
+# files that are provably ours-and-legacy are removed, and the current drop-ins
+# live in /usr/lib (v0.2 deleted its own /etc/systemd/user/app.slice.d file here
+# because the glob "*linux-cgroup-always*.conf" matched it).
+_cleanup_legacy_dropins() {
+  local d f
+  for d in system/user-.slice.d system/user@.service.d \
+           user/dmemcg-booster-user.service.d user/plasma-foreground-booster.service.d \
+           user.conf.d; do
+    for f in "${_R}/etc/systemd/${d}/"*linux-cgroup-always*.conf; do
+      [[ -e ${f} ]] || continue
+      rm -f -- "${f}"
+    done
+  done
+  for f in "${_R}"/etc/systemd/system/user-[0-9]*.slice.d/*linux-cgroup-always*.conf; do
+    [[ -e ${f} ]] || continue
+    rm -f -- "${f}"
+  done
+  # A leftover /etc copy with the same file name masks the packaged drop-in.
+  for f in "${_R}"/etc/systemd/user/{app,background,session}.slice.d/60-linux-cgroup-always-*.conf; do
+    [[ -e ${f} ]] || continue
+    echo "warning: ${f} masks the packaged drop-in of the same name; remove it unless intended."
+  done
+  return 0
+}
+
+# Upstream retired the "pool" feature (term-N base cgroups, cgconfig,
+# set-owner-cgroup-procs-<UID>.service) on 2026-11-12.  Its installer is not
+# pacman-owned, so nothing else removes the leftovers; the unit for UID 0 fails
+# at every boot (user-0.slice does not exist) and hits its start limit.
+_cleanup_pool_leftovers() {
+  local unit name conf
+  for unit in "${_R}"/etc/systemd/system/set-owner-cgroup-procs-*.service; do
+    [[ -f ${unit} ]] || continue
+    name=${unit##*/}
+    if ! grep -qsF 'Set ownership to user for the common ancestor cgroup.procs' -- "${unit}"; then
+      echo "note: leaving ${name} alone (not recognised as a linux-cgroup-always pool unit)"
+      continue
+    fi
+    if [[ -z ${_R} && -d /run/systemd/system ]]; then
+      systemctl disable --now "${name}" >/dev/null 2>&1 || true
+      systemctl reset-failed "${name}" >/dev/null 2>&1 || true
+    fi
+    rm -f -- "${_R}"/etc/systemd/system/*.wants/"${name}"
+    rm -rf -- "${_R}/etc/systemd/system/${name}.d"
+    rm -f -- "${unit}"
+    echo "removed stale pool unit ${name}"
+  done
+
+  conf="${_R}/etc/cgconfig.conf"
+  if [[ -f ${conf} ]] && grep -qE '^group user\.slice/user-[0-9]+\.slice/term-[0-9]+' "${conf}"; then
+    if command -v perl >/dev/null 2>&1; then
+      cp -p -- "${conf}" "${conf}.linux-cgroup-always.bak"
+      perl -0777 -i -pe 's!^group user\.slice/user-\d+\.slice/term-\d+\s*\{.*?^\}\n\n?!!smg' -- "${conf}"
+      echo "removed pool groups from ${conf} (backup: ${conf##*/}.linux-cgroup-always.bak)"
+      if ! grep -qE '^\s*group\s' "${conf}"; then
+        echo "note: ${conf} defines no groups any more. If nothing else uses libcgroup:"
+        echo "      systemctl disable --now cgconfig.service"
+      fi
+    else
+      echo "note: perl not found; remove the 'group user.slice/user-*.slice/term-*' blocks from ${conf} by hand."
+    fi
+  fi
+  return 0
+}
+
+# daemon-reload the system manager and every running user manager.  The old
+# script used `runuser ... systemctl --user` without XDG_RUNTIME_DIR, which
+# fails silently, and relied on $SUDO_USER being set.
+_reload_managers() {
+  [[ -z ${_R} && -d /run/systemd/system ]] || return 0
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  local rt uid user
+  for rt in /run/user/[0-9]*; do
+    [[ -S ${rt}/bus ]] || continue
+    uid=${rt##*/}
+    user=$(id -nu "${uid}" 2>/dev/null) || continue
+    runuser -u "${user}" -- env XDG_RUNTIME_DIR="${rt}" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=${rt}/bus" \
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+  done
+  return 0
+}
+
+_oomd_notice() {
+  [[ -z ${_R} && -d /run/systemd/system ]] || return 0
+  if ! systemctl is-enabled --quiet systemd-oomd.service 2>/dev/null; then
+    echo "note: systemd-oomd.service is not enabled, so the ManagedOOM* settings in the"
+    echo "      app/background slice drop-ins have no effect (systemctl enable --now systemd-oomd)."
+  fi
+  return 0
+}
+
+post_install() {
+  _cleanup_legacy_dropins
+  _cleanup_pool_leftovers
+  _reload_managers
+  cat <<'EOS'
+==> linux-cgroup-always-ms178 v2 installed.
+Terminals: every shell gets its own scope in app-terminals.slice and may use ALL
+CPU threads (v1 pinned shells to the P-cores). Add near the top of config.fish:
+  attach_shell_to_unique_cgroup
+User-manager slice weights (/usr/lib/systemd/user/*.slice.d/): nothing is boosted,
+bulk work yields:  app 100 | session 100 | app-terminals 50 | background 25
+Hybrid CPUs: a user generator keeps background.slice on the E-cores while the
+session starts (StartupAllowedCPUs=). cpuset + io are delegated to user@.service.
+In any terminal:
+  cgterm_doctor            what applies to this shell and what does not
+  cgterm_run [-g|-b|-a] CMD   run one command in its own scope:
+                              -g game (P-cores, w300)  -b background (E-cores, w25)
+  cgterm_build / cgterm_game / cgterm_default / cgterm_info
+Knobs: CGTERM_DISABLE=1, CGTERM_DEBUG=1, CGTERM_DEFAULT_CPUS=all|performance|<list>,
+       CGTERM_EXTRA_TERMINALS=name1,name2
+CPU weights are honoured by EEVDF and by the ms178 scx_lavd build (stock scx_lavd
+ignores them). Log out and back in once so the user manager picks everything up.
+EOS
+  _oomd_notice
+}
+
+post_upgrade() {
+  post_install
+}
+
+post_remove() {
+  _reload_managers
+}
