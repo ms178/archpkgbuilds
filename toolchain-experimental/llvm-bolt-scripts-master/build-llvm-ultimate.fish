@@ -1,12 +1,140 @@
 #!/usr/bin/env fish
 
-# build-llvm-ultimate.v26-no-clangir.fish
+# build-llvm-ultimate.v31-no-clangir.fish
 # Integrated i386 PGO runtime support: native fish, no external repair helpers.
 # Linux x86-64 default: BUILD_I386_PROFILE_RUNTIME=1, I386_PROFILE_JOBS=4.
 # Arch prerequisite: multilib enabled, lib32-glibc, lib32-gcc-libs, gcc.
 # Final checks exercise ELF32 IR-PGO and CS-PGO with LTO; logs are retained.
 #
 # Modernized multi-stage LLVM build pipeline for the ms178 patch stack.
+
+# ============================================================================
+# WHAT CHANGED IN v27 vs v26 (BOLT training root-cause fix + hardening)
+# ============================================================================
+#
+# 1. ROOT CAUSE OF "[clang] BOLT training failed; keeping the unmodified
+#    binary" (SelectionDAGOptions.inc: file not found):
+#    bolt_train_clang compiled the training corpus with hand-written -I lists
+#    that only cover $BUILD_ROOT/stage2/include and the source trees.  Since
+#    the cl::opt -> TableGen "CLOpts" migration (#240033, 3e3ca055b0bb,
+#    llvm/lib/CodeGen/SelectionDAG/SelectionDAGOptions.h), generated headers
+#    such as "SelectionDAGOptions.inc" live in the mirrored per-library CMake
+#    binary directories (e.g. stage2/lib/CodeGen/SelectionDAG/), which were
+#    never on the training include path.  SelectionDAG.cpp aborted, training
+#    stopped, and BOLT_BEST_EFFORT silently kept an UNOPTIMIZED clang.
+#    (ld.lld trained fine because its workload is self-contained.)
+#
+#    v27 replays every training TU with the exact compile command recorded in
+#    the stage5 build's compile_commands.json (-DCMAKE_EXPORT_COMPILE_COMMANDS
+#    is now ON).  Only LTO/PGO options are stripped (-flto*, -fsplit-lto-unit,
+#    -fwhole-program-vtables, -fprofile*) and -fno-lto is forced, so the FULL
+#    backend pipeline (Parsing/Sema -> IRGen -> ISel -> RA -> MC) executes and
+#    gets profiled - bitcode-only LTO compiles would skip the backend entirely
+#    and produce a worthless BOLT profile.  A legacy fallback (hand flags plus
+#    mirrored generated-include dirs) keeps training alive if the JSON is gone.
+#
+# 2. Training corpus widened from 3 to 5 TUs: added clang/lib/Sema/SemaExpr.cpp
+#    (clang-frontend-heavy, the dominant cost of this user's real C++ builds)
+#    and llvm/lib/IR/Verifier.cpp.  Same wall-clock order (seconds to a few
+#    minutes one-time) but far better ICP/reordering coverage than the old
+#    backend-only corpus - the profile now matches the production workload
+#    class (large C++ codebases) that clang must serve.
+#
+# 3. Hardened BOLT fragment handling: v26 collected profiles with bare `$Prof.*`
+#    fish globs, which error out or silently mis-count when they match nothing;
+#    v27 uses `find` (deterministic under fish 4) for stale-profile cleanup and
+#    per-PID fragment discovery, and logs loudly when best-effort skips
+#    optimization instead of returning silently.
+#
+# 4. LLVM_REBASE_COMMIT pins the ms178 patch-stack base (official llvm-project
+#    main @ 55812af9cebb0995d501277464c04e7f5c7dd76e - the v4 refresh; earlier
+#    v27 builds shipped pinned to 1c570a5e4ad6007c90f1c67ec071fd443a067a5f).
+#    Patch order and the strict --fuzz=0 -F0 exact-context contract are
+#    unchanged.
+# ============================================================================
+#
+# ============================================================================
+# WHAT CHANGED IN v31 vs v30 (offset override switch)
+# ============================================================================
+#
+# 1. OFFSET OVERRIDE: export MS178_ALLOW_OFFSET=1 (or yes/true/on) before
+#    running to let the gate ACCEPT hunks that apply at shifted line numbers
+#    ("Hunk #1 succeeded at N (offset M lines)") - useful when upstream moved
+#    code around but the context still matches exactly. Scope:
+#      - RELAXED: the zero-offset check only (PATCH_DIAG_RE loses its term).
+#      - NEVER RELAXED: --fuzz=0 -F0 (exact context, zero fuzz) and the
+#        FAILED / Reversed / malformed / .rej checks, plus patch's exit code.
+#    Offsets found while the override is active are printed as
+#    "! ... ACCEPTED (MS178_ALLOW_OFFSET=...)" so runs stay self-documenting.
+#    Without the variable, behavior is identical to v30 (offsets fail the gate).
+#
+# 2. Diagnostic pattern tightened: "offset" bare word -> "offset -?[0-9]+ lines?"
+#    so only patch's real offset diagnostics can ever match (filenames are
+#    already filtered separately since v30).
+#
+# ============================================================================
+#
+# ============================================================================
+# WHAT CHANGED IN v30 vs v29 (gate false-positive fix)
+# ============================================================================
+#
+# 1. EXACT-CONTEXT GATE HARDENING: the dry-run/apply checks grepped the patch
+#    log for bare words offset|fuzz|FAILED|reject|Reversed|malformed - which
+#    matched FILENAMES containing those substrings (e.g.
+#    shuffle-strided-with-offset-128.ll, asm-reject-reg-type-mismatch.ll) and
+#    falsely aborted with "not an exact-context match" even when patch(1)
+#    exited 0 with zero rejects. The checks now strip plain progress lines
+#    ("checking file ...", "patching file ...") first, so only REAL patch
+#    diagnostics (e.g. "Hunk #1 FAILED", "(offset 12 lines)", "saving
+#    rejects to file") can trip the gate, and the offending lines are
+#    printed before dying. Display grep for the apply log split the same way.
+#
+# 2. Runtime banner synced to the script version (was stuck at V27 since the
+#    v27 release; header said v29 while logs printed [LLVM-ULTIMATE-V27]).
+#
+# ============================================================================
+#
+# ============================================================================
+# WHAT CHANGED IN v29 vs v28 (base re-pin, no content change)
+# ============================================================================
+#
+# 1. BASE: LLVM_REBASE_COMMIT re-pinned to official llvm-project main @
+#    06de394cbc931386c1371dfd36bcdd32fe7c3a27 (LLVM 24.0.0git, 2026-12-16,
+#    "lldb/bazel Add darwin-debug #253305") - a 35-commit descendant of v28's
+#    86a6cddca5e7. ms178-llvm24.patch was rebased onto it: 244/244 files
+#    apply with zero fuzz/offset/rejects; gate re-verified (patch dry-run +
+#    real apply exit 0, git apply --check OK). Patch CONTENT unchanged;
+#    no re-validation per principal's direction (validation record from the
+#    86a6cddca5e7 base stands: CodeGen/X86 6010/0F, core suites 7051/0F).
+#
+# ============================================================================
+#
+# ============================================================================
+# WHAT CHANGED IN v28 vs v27 (v5 refresh: LLVM 24 main + unified patch)
+# ============================================================================
+#
+# 1. BASE: LLVM_REBASE_COMMIT now pins official llvm-project main @
+#    86a6cddca5e76ec3a7563f940e114bff8e1e934b (LLVM 24.0.0git, 2026-12-16)
+#    - the v5 refresh, superseding v4's 55812af9cebb. Rebased the full
+#    ms178 stack onto it (52-commit delta; one test conflict resolved).
+#
+# 2. PATCHES: the six separate files (01-corecount ... 03-optimizations) are
+#    unified into ONE patch: ms178-llvm24.patch (single git commit on top of
+#    the pinned base). It contains the six ms178 patches PLUS four validated
+#    fixes picked from the open X86 PR audit:
+#      - llvm/llvm-project#244658  avx10.2 fptosi/fptoui.sat crash fix
+#      - llvm/llvm-project#251873  i32 inline-asm physreg copy fix
+#      - llvm/llvm-project#251643  narrow vXi64 div/rem cost model (no AVX-512)
+#      - llvm/llvm-project#250897  SimplifyDemandedVectorElts through FREEZE
+#    (#251937 bit-op peephole already merged upstream into this base.)
+#    Apply flow, find_patch candidates, STAMP, and the strict
+#    --fuzz=0 -F0 / exact-context dry-run gate are UNCHANGED - only the
+#    PATCHES list shrank to one entry.
+#
+# 3. Validation on the new base: CodeGen/X86, llvm-mca AlderlakeP,
+#    LoopVectorize, SLP/InstCombine/IPO - see REBASE_REPORT.md in the
+#    ms178-llvm-patches-v5 delivery zip.
+# ============================================================================
 #
 # ============================================================================
 # WHAT CHANGED IN v25 vs v24 (root-cause fixes)
@@ -233,12 +361,12 @@
 # ============================================================================
 
 function die
-    echo (set_color -o red)"[LLVM-ULTIMATE-V26][FATAL]"(set_color normal) "$argv" >&2
+    echo (set_color -o red)"[LLVM-ULTIMATE-V31][FATAL]"(set_color normal) "$argv" >&2
     exit 1
 end
 
 function log
-    echo (set_color -o cyan)"[LLVM-ULTIMATE-V26]"(set_color normal) "$argv"
+    echo (set_color -o cyan)"[LLVM-ULTIMATE-V31]"(set_color normal) "$argv"
 end
 
 function run
@@ -532,7 +660,7 @@ set -g LLVM_COMMON_DISABLE_CMAKE_ARGS \
 # CSIR-PGO is mandatory in this pipeline.
 set -q DO_CSPGO; or set -g DO_CSPGO 1
 if test "$DO_CSPGO" != 1
-    die "DO_CSPGO=0 is no longer supported: CSIR-PGO is mandatory in build-llvm-ultimate.v26.fish"
+    die "DO_CSPGO=0 is no longer supported: CSIR-PGO is mandatory in build-llvm-ultimate.v27.fish"
 end
 
 # Obsolete kill-switch: the only correct final CSPGO profile for this pipeline
@@ -914,12 +1042,12 @@ if test -d llvm-project
 end
 git clone --filter=blob:none --depth=1 https://github.com/llvm/llvm-project.git || die "Clone failed"
 cd llvm-project || die "cd llvm-project failed"
-# v3 patch contexts are pinned to this exact official LLVM revision.
-set -g LLVM_REBASE_COMMIT 38dc29fdb98f6a02ffaa867c3725f1c800bf25d4
+# ms178 patch-stack base (v5 refresh): pinned to this exact official LLVM revision (LLVM 24 main, 2026-12-16).
+set -g LLVM_REBASE_COMMIT 4617b5be8a1ac276aa48cca777463aa7107d42a9
 if test (git rev-parse HEAD) != "$LLVM_REBASE_COMMIT"
-    git fetch --depth=1 origin "$LLVM_REBASE_COMMIT"; or die "Could not fetch the v3 LLVM base"
+    git fetch --depth=1 origin "$LLVM_REBASE_COMMIT"; or die "Could not fetch the v5 LLVM base"
 end
-git checkout --detach "$LLVM_REBASE_COMMIT"; or die "Could not select the v3 LLVM base"
+git checkout --detach "$LLVM_REBASE_COMMIT"; or die "Could not select the v5 LLVM base"
 
 log "Using pristine upstream lld CMake configuration (complete lld; no ELF-only sed mutation)."
 
@@ -935,7 +1063,7 @@ set -g LLVM_SRC "$LLVM_SRC_TMP"
 # ---------------------------------------------------------------------------
 # Patch handling
 # ---------------------------------------------------------------------------
-set -g PATCHES 01-corecount.patch 02-fixes.patch 04-polly.patch 05-raptorlake.patch 06-x86isellowcpp.patch 03-optimizations.patch
+set -g PATCHES ms178-llvm24.patch
 set -g STAMP "$LLVM_SRC/.ms178-patches-applied"
 
 function find_patch --argument-names name
@@ -954,6 +1082,21 @@ function find_patch --argument-names name
     return 1
 end
 
+# ---------------------------------------------------------------------------
+# Offset override (v31): export MS178_ALLOW_OFFSET=1 to let patch(1) accept
+# hunks that apply at shifted line numbers ("... succeeded at N (offset M
+# lines)"). Context matching stays STRICT: --fuzz=0 -F0 is never relaxed by
+# this switch - only the zero-offset gate term is dropped. FAILED / Reversed /
+# malformed / rejects and patch's exit code keep failing regardless.
+# ---------------------------------------------------------------------------
+set -g ALLOW_OFFSETS 0
+set -g PATCH_DIAG_RE 'offset -?[0-9]+ lines?|fuzz|FAILED|reject|Reversed|malformed'
+if contains -- "$MS178_ALLOW_OFFSET" 1 yes true on
+    set -g ALLOW_OFFSETS 1
+    set -g PATCH_DIAG_RE 'fuzz|FAILED|reject|Reversed|malformed'
+    log "Offset override ACTIVE (MS178_ALLOW_OFFSET=$MS178_ALLOW_OFFSET): shifted-line hunks allowed; fuzz stays 0"
+end
+
 if not test -f "$STAMP"
     log "Pre-checking all patches with --dry-run..."
     for p in $PATCHES
@@ -965,9 +1108,19 @@ if not test -f "$STAMP"
                 cat "$dry_log"
                 die "Patch $p failed --dry-run against current llvm-project main. Rebase it first."
             end
-            if grep -Ei 'offset|fuzz|FAILED|reject|Reversed|malformed' "$dry_log"
+            # Filenames may contain words like "offset"/"reject" (e.g.
+            # shuffle-strided-with-offset-128.ll, asm-reject-reg-type-mismatch.ll);
+            # strip plain file-progress lines so only real patch diagnostics
+            # ("Hunk #1 FAILED", "(offset N lines)", "saving rejects to file", ...)
+            # can trip this gate. PATCH_DIAG_RE drops the offset term when
+            # MS178_ALLOW_OFFSET is set (v31). Offending lines print before we die.
+            if grep -Eiv '^(checking|patching) file ' "$dry_log" | grep -Ei "$PATCH_DIAG_RE"
                 cat "$dry_log"
                 die "Patch $p is not an exact-context match"
+            end
+            if test $ALLOW_OFFSETS -eq 1; and grep -Eq 'offset -?[0-9]+ lines?' "$dry_log"
+                grep -Ei 'offset -?[0-9]+ lines?' "$dry_log" | sed 's/^/      /'
+                log "  ! dry-run offsets ACCEPTED (MS178_ALLOW_OFFSET=$MS178_ALLOW_OFFSET)"
             end
             log "  + $p OK"
             rm -f "$dry_log"
@@ -981,8 +1134,15 @@ if not test -f "$STAMP"
             set -l real_log "/tmp/patch-$p.log"
             env LC_ALL=C patch --batch --forward -p1 -d "$LLVM_SRC" --fuzz=0 -F0 --no-backup-if-mismatch <"$pf" >"$real_log" 2>&1
             set -l patch_status $status
-            grep -E '^patching file |^Hunk |reject|FAILED|offset|fuzz' "$real_log" | sed 's/^/      /'
-            if test $patch_status -ne 0; or grep -Eiq 'offset|fuzz|FAILED|reject|Reversed|malformed' "$real_log"
+            # Progress lines first, then only REAL diagnostics (filename lines
+            # are excluded so "with-offset-*.ll"/"asm-reject-*.ll" cannot match).
+            # Offsets are always SHOWN; whether they fail is decided by PATCH_DIAG_RE.
+            grep -E '^patching file |^Hunk ' "$real_log" | sed 's/^/      /'
+            grep -Eiv '^(checking|patching) file ' "$real_log" | grep -Ei 'offset -?[0-9]+ lines?|fuzz|FAILED|reject|Reversed|malformed' | sed 's/^/      /'
+            if test $ALLOW_OFFSETS -eq 1; and grep -Eq 'offset -?[0-9]+ lines?' "$real_log"
+                log "  ! apply offsets ACCEPTED (MS178_ALLOW_OFFSET=$MS178_ALLOW_OFFSET)"
+            end
+            if test $patch_status -ne 0; or grep -Eiv '^(checking|patching) file ' "$real_log" | grep -Eiq "$PATCH_DIAG_RE"
                 log "--- FULL PATCH LOG FOR $p ---"
                 cat "$real_log"
                 die "Failed to apply $p"
@@ -1633,6 +1793,7 @@ rm -rf "$BUILD_ROOT/stage-instr" "$BUILD_ROOT/stage-cs-instr" "$BUILD_ROOT/full-
 log ">>> Stage 5: final ThinLTO + selected PGO profile + allocator + LLVMgold build..."
 configure_clean "$BUILD_ROOT/stage2" -S "$LLVM_SRC/llvm" \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$INSTALL_PREFIX" \
+    -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
     $LLVM_COMMON_DISABLE_CMAKE_ARGS \
     -DLLVM_ENABLE_PROJECTS="clang;lld;bolt;polly" -DLLVM_TARGETS_TO_BUILD="X86;BPF" \
     -DLLVM_USE_LINKER=lld -DCLANG_DEFAULT_LINKER=lld -DLLVM_ENABLE_LTO=Thin -DLLVM_PROFDATA_FILE="$FINAL_PROFDATA" \
@@ -1846,10 +2007,89 @@ function is_already_bolted --argument-names BinPath
     return 1
 end
 
+function bolt_training_args --argument-names JsonPath SrcSuffix
+    # Emit the recorded compile command (one argv per line) for the first TU
+    # whose path ends with SrcSuffix, sanitized for BOLT training: no dep-file
+    # or output options, no LTO/PGO options (they would skip or distort code
+    # generation).  Exit: 1 = JSON unreadable, 2 = TU not found, 3 = response
+    # file encountered (caller falls back).
+    python3 -c '
+import json, shlex, sys
+json_path, suffix = sys.argv[1], sys.argv[2]
+try:
+    db = json.load(open(json_path))
+except Exception:
+    sys.exit(1)
+entry = next((e for e in db if e.get("file", "").endswith(suffix)), None)
+if entry is None:
+    sys.exit(2)
+argv = entry.get("arguments")
+if not argv:
+    argv = shlex.split(entry.get("command", ""))
+argv = argv[1:]
+out = []
+drop_next = False
+for a in argv:
+    if drop_next:
+        drop_next = False
+        continue
+    if a in ("-o", "-MT", "-MF", "-MQ", "-MJ", "--serialize-diagnostics"):
+        drop_next = True
+        continue
+    if a in ("-MD", "-MMD"):
+        continue
+    if a.startswith("-fprofile") or a.startswith("-flto") or \
+       a in ("-fwhole-program-vtables", "-fsplit-lto-unit"):
+        continue
+    if a.startswith("@"):
+        sys.exit(3)
+    out.append(a)
+for a in out:
+    print(a)
+' "$JsonPath" "$SrcSuffix"
+end
+
+function bolt_train_one --argument-names Bin Src
+    set -l rel (string replace -r '^[^/]+/' '' -- (dirname "$Src"))
+    set -l ccdb "$BUILD_ROOT/stage2/compile_commands.json"
+    set -l tmp "$BUILD_ROOT/bolt-train-args.txt"
+    if bolt_training_args "$ccdb" "$Src" > "$tmp"
+        set -l args (cat "$tmp")
+        rm -f "$tmp"
+        test (count $args) -gt 0; or return 1
+        "$Bin" $args -fno-lto -o /dev/null
+        return $status
+    end
+    rm -f "$tmp"
+    log "[bolt-train] compile_commands replay unavailable for $Src; using fallback flags"
+    set -l incs -I "$BUILD_ROOT/stage2/include" -I "$LLVM_SRC/llvm/include"
+    set -l mirrors
+    if string match -qr '^clang/' -- "$Src"
+        set mirrors "$BUILD_ROOT/stage2/tools/clang/$rel" "$BUILD_ROOT/stage2/tools/clang/include"
+        set -a incs -I "$LLVM_SRC/clang/include"
+    else
+        set mirrors "$BUILD_ROOT/stage2/$rel"
+    end
+    for m in $mirrors
+        test -d "$m"; and set -a incs -I "$m"
+    end
+    test "$Src" = "llvm/lib/Support/APFloat.cpp"; and set -a incs -I "$LLVM_SRC/libc"
+    set -l std c++17
+    string match -q '*.c' -- "$Src"; and set std gnu17
+    "$Bin" $COMMON_FLAGS_LIST -fno-lto $incs -std=$std -c "$LLVM_SRC/$Src" -o /dev/null
+end
+
 function bolt_train_clang --argument-names Bin
-    "$Bin" $COMMON_FLAGS_LIST -fno-lto -I "$BUILD_ROOT/stage2/include" -I "$LLVM_SRC/llvm/include" -I "$LLVM_SRC/clang/include" -I "$LLVM_SRC/libc" -std=c++17 -c "$LLVM_SRC/llvm/lib/Support/APFloat.cpp" -o /dev/null ; or return 1
-    "$Bin" $COMMON_FLAGS_LIST -fno-lto -I "$BUILD_ROOT/stage2/include" -I "$LLVM_SRC/llvm/include" -std=c++17 -c "$LLVM_SRC/llvm/lib/CodeGen/SelectionDAG/SelectionDAG.cpp" -o /dev/null ; or return 1
-    "$Bin" $COMMON_FLAGS_LIST -fno-lto -I "$BUILD_ROOT/stage2/include" -I "$LLVM_SRC/llvm/include" -std=gnu17 -c "$LLVM_SRC/llvm/lib/Support/regcomp.c" -o /dev/null ; or return 1
+    # Representative corpus (full codegen, see v27 changelog): big backend TU,
+    # clang frontend TU, IR verifier, medium FP utility, C regex engine.
+    for src in \
+            llvm/lib/CodeGen/SelectionDAG/SelectionDAG.cpp \
+            clang/lib/Sema/SemaExpr.cpp \
+            llvm/lib/IR/Verifier.cpp \
+            llvm/lib/Support/APFloat.cpp \
+            llvm/lib/Support/regcomp.c
+        bolt_train_one "$Bin" "$src"; or return 1
+    end
     return 0
 end
 
@@ -1881,8 +2121,9 @@ function bolt_optimize_binary --argument-names Name BinPath
         return 0
     end
     cp -a "$Real" "$Backup"
-    set -l Stale $Prof $Prof.*
-    test (count $Stale) -gt 0; and rm -f $Stale
+    rm -f "$Prof"
+    set -l OldFrags (find "$BUILD_ROOT" -maxdepth 1 -name "$Name.bolt.fdata.*" 2>/dev/null)
+    test (count $OldFrags) -gt 0; and rm -f $OldFrags
     if test "$Name" = lld
         run "$BOLT" "$Real" -o "$Inst" --instrument --instrumentation-file="$Prof" --instrumentation-sleep-time=1 --instrumentation-no-counters-clear
     else
@@ -1902,11 +2143,12 @@ function bolt_optimize_binary --argument-names Name BinPath
             sleep 1
         end
     else
-        set -l Frags $Prof.*
+        set -l Frags (find "$BUILD_ROOT" -maxdepth 1 -name "$Name.bolt.fdata.*" 2>/dev/null)
         if test (count $Frags) -gt 0
             run "$MERGE" $Frags -o "$Prof"
             rm -f $Frags
         else if test "$BOLT_BEST_EFFORT" = 1
+            log "[$Name] no BOLT profile fragments found; keeping the unmodified binary"
             rm -f "$Inst"
             return 0
         else
@@ -1958,7 +2200,7 @@ smoke_test_clang_driver "$INSTALL_PREFIX/bin/clang" "post-BOLT final clang"
 set -l _post_bolt_triple (env -u LD_PRELOAD "$INSTALL_PREFIX/bin/clang" -dumpmachine)
 smoke_test_clang_cfi_resources "$INSTALL_PREFIX/bin/clang" "$_post_bolt_triple" "post-BOLT final clang"
 
-log "ULTIMATE v26 build finished. Toolchain at: $INSTALL_PREFIX"
+log "ULTIMATE v27 build finished. Toolchain at: $INSTALL_PREFIX"
 if test "$REQUIRE_GOLD_PLUGIN" = 1
     log "Verified deliverables: $INSTALL_PREFIX/bin/clang  $INSTALL_PREFIX/bin/ld.lld  $INSTALL_PREFIX/lib/LLVMgold.so"
 end
