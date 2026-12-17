@@ -6425,10 +6425,10 @@ index 3cb522348..5d9759d44 100644
      struct zwp_pointer_gesture_pinch_v1 *wp_pointer_gesture_pinch;
 diff --git a/hw/xwayland/xwayland-latency.c b/hw/xwayland/xwayland-latency.c
 new file mode 100644
-index 000000000..5ce436c85
+index 000000000..12f6604fd
 --- /dev/null
 +++ b/hw/xwayland/xwayland-latency.c
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,188 @@
 +/*
 + * Copyright © 2026 Red Hat / ms178 performance layer
 + *
@@ -6447,6 +6447,7 @@ index 000000000..5ce436c85
 +#include <dix-config.h>
 +#endif
 +
++#include <inttypes.h>
 +#include <stdlib.h>
 +#include <time.h>
 +
@@ -6474,22 +6475,31 @@ index 000000000..5ce436c85
 +xwl_latency_screen_init(struct xwl_screen *xwl_screen)
 +{
 +    xwl_screen->latency_disabled = !!getenv("XWAYLAND_NO_INPUT_TIMESTAMPS");
-+    xwl_screen->now_ns = raw_monotonic_ns();
 +}
 +
 +void
 +xwl_latency_screen_fini(struct xwl_screen *xwl_screen)
 +{
++    /* The one place the input-timestamp feature becomes visible: how many hardware
++     * timestamps arrived, and what they measured. input_timestamps > 0 with
++     * samples == 0 means timestamps arrived but no frame was presented after them.
++     * Both zero means the compositor does not advertise the interface, which is
++     * normal (KWin 6.8 does not) and is not a failure of this layer. */
++    /* Same reasoning as xwl_pacing_screen_fini(): one line at close is what makes the
++     * input-timestamp feature verifiable from a log, and "input_timestamps>0, samples=0"
++     * is the difference between "the compositor does not advertise this" and "it does and
++     * nothing consumed it" -- a distinction that only the server can report. */
++    ErrorF("xwayland-latency: input_timestamps=%" PRIu64
++               " input_to_present samples=%" PRIu64 " ema=%" PRIu64 "ns max=%" PRIu64 "ns\n",
++               xwl_screen->n_input_timestamps,
++               xwl_screen->presentation.n_input_to_present,
++               xwl_screen->presentation.input_to_present_ns,
++               xwl_screen->presentation.input_to_present_max_ns);
++
 +    if (xwl_screen->input_timestamps_manager) {
 +        zwp_input_timestamps_manager_v1_destroy(xwl_screen->input_timestamps_manager);
 +        xwl_screen->input_timestamps_manager = NULL;
 +    }
-+}
-+
-+void
-+xwl_latency_tick(struct xwl_screen *xwl_screen)
-+{
-+    xwl_screen->now_ns = raw_monotonic_ns();
 +}
 +
 +uint64_t
@@ -6498,11 +6508,6 @@ index 000000000..5ce436c85
 +    return raw_monotonic_ns();
 +}
 +
-+uint64_t
-+xwl_latency_now_ns(const struct xwl_screen *xwl_screen)
-+{
-+    return xwl_screen->now_ns;
-+}
 +
 +static void
 +input_timestamps_handle_timestamp(void *data,
@@ -6511,10 +6516,18 @@ index 000000000..5ce436c85
 +                                  uint32_t tv_nsec)
 +{
 +    struct xwl_seat *xwl_seat = data;
++    struct xwl_screen *xwl_screen = xwl_seat->xwl_screen;
 +    uint64_t sec = ((uint64_t) tv_sec_hi << 32) | (uint64_t) tv_sec_lo;
++    uint64_t ns = sec * NSEC_PER_SEC + (uint64_t) tv_nsec;
 +
 +    (void) obj;
-+    xwl_seat->input_timestamp_ns = sec * NSEC_PER_SEC + (uint64_t) tv_nsec;
++    xwl_seat->input_timestamp_ns = ns;
++    /* Screen-level mirror of the same instant. The consumer of an input timestamp is
++     * the frame that gets presented afterwards, and that frame belongs to the screen,
++     * not to the seat that happened to receive the event -- a second mouse or a
++     * touchpad would otherwise never be counted. */
++    xwl_screen->last_input_ns = ns;
++    xwl_screen->n_input_timestamps++;
 +}
 +
 +static const struct zwp_input_timestamps_v1_listener input_timestamps_listener = {
@@ -6592,9 +6605,21 @@ index 000000000..5ce436c85
 +    xwl_seat->input_timestamp_ns = 0;
 +    return ns;
 +}
++
++/* Newest unconsumed hardware input time for the whole screen, 0 if none. Take-once:
++ * a burst of motion followed by one present must produce ONE input-to-photon sample,
++ * not one per event, or the average degenerates into "however fast the mouse moved". */
++uint64_t
++xwl_latency_take_input_ns(struct xwl_screen *xwl_screen)
++{
++    uint64_t ns = xwl_screen->last_input_ns;
++
++    xwl_screen->last_input_ns = 0;
++    return ns;
++}
 diff --git a/hw/xwayland/xwayland-latency.h b/hw/xwayland/xwayland-latency.h
 new file mode 100644
-index 000000000..8a4282532
+index 000000000..f3b156deb
 --- /dev/null
 +++ b/hw/xwayland/xwayland-latency.h
 @@ -0,0 +1,76 @@
@@ -6638,26 +6663,20 @@ index 000000000..8a4282532
 + * the value is recorded and consumed by the next X event delivery for that
 + * seat; a seat that has never been told falls back to the loop clock.
 + *
-+ * This module also owns the per-event-loop-iteration cached CLOCK_MONOTONIC.
-+ * Taking the clock once per iteration instead of once per frame, per commit and
-+ * per present event is a couple of vDSO calls saved on the hottest path in
-+ * Xwayland, and it makes all the timestamps within one iteration consistent
-+ * with each other, which individually-taken ones are not.
++ * Caching the clock once per event-loop iteration was tried and removed: a stamp
++ * taken at the top of a pass is already stale by the time the commit that needs it
++ * is queued (under an uncapped client the server spends milliseconds inside one
++ * pass), so both per-commit sites take the clock themselves -- see the comment at
++ * xwl_pacing_model_deadline(). Nothing else read the cached value, so the tick was
++ * one vDSO call per loop iteration bought for nobody.
 + */
 +
 +void xwl_latency_screen_init(struct xwl_screen *xwl_screen);
 +void xwl_latency_screen_fini(struct xwl_screen *xwl_screen);
 +
-+/* Refresh the cached clock; call at the top of each event-loop iteration and
-+ * after any point where the loop may have blocked. */
-+void xwl_latency_tick(struct xwl_screen *xwl_screen);
-+
-+/* Read the cached clock. Never returns 0 after the first tick. */
-+uint64_t xwl_latency_now_ns(const struct xwl_screen *xwl_screen);
-+
-+/* Same clock but read fresh: for the one timestamp per frame that has to be
-+ * exact (the commit stamp the queue-latency model is measured against), not for
-+ * every caller that merely needs "roughly now". */
++/* The monotonic clock, read fresh at the point of use. Every timestamp this layer
++ * produces (commit stamp, deadline, input age) has to be the instant it describes, so
++ * there is exactly one clock reader here on purpose. */
 +uint64_t xwl_latency_now_accurate_ns(void);
 +
 +/* wl_keyboard / wl_pointer / wl_touch came and went; (re)bind the timestamp
@@ -6672,6 +6691,12 @@ index 000000000..8a4282532
 +/* Consume the seat's timestamp: the value moves into the event being delivered
 + * and the slot is cleared, so a later event cannot reuse a stale time. */
 +uint64_t xwl_latency_seat_take_input_ns(struct xwl_seat *xwl_seat);
++
++/* Same, screen-wide: consumed by the presented handler to turn "the user moved" and
++ * "light left the panel" into one measured interval. Returns 0 when the compositor
++ * does not advertise zwp_input_timestamps_manager_v1, which is the common case, and
++ * the caller then records nothing. */
++uint64_t xwl_latency_take_input_ns(struct xwl_screen *xwl_screen);
 +
 +#endif /* XWL_LATENCY_H */
 diff --git a/hw/xwayland/xwayland-output.c b/hw/xwayland/xwayland-output.c
@@ -6907,10 +6932,10 @@ index 674a2c228..0810a21f1 100644
      update_screen_size(xwl_screen, pSize->width, pSize->height);
 diff --git a/hw/xwayland/xwayland-pacing.c b/hw/xwayland/xwayland-pacing.c
 new file mode 100644
-index 000000000..b9f0ff6f3
+index 000000000..c6b93d6b6
 --- /dev/null
 +++ b/hw/xwayland/xwayland-pacing.c
-@@ -0,0 +1,350 @@
+@@ -0,0 +1,314 @@
 +/*
 + * Copyright © 2026 Red Hat / ms178 performance layer
 + *
@@ -6994,10 +7019,15 @@ index 000000000..b9f0ff6f3
 +    n_barriers = xwl_screen->n_pacing_barriers;
 +    n_waits = xwl_screen->n_pacing_waits;
 +
-+    if (getenv("XWAYLAND_PRESENTATION_DEBUG"))
-+        ErrorF("xwayland-pacing: deadlines=%" PRIu64 " dropped=%" PRIu64
-+               " barriers=%" PRIu64 " waits=%" PRIu64 "\n",
-+               n_deadlines, n_dropped, n_barriers, n_waits);
++    /* Unconditional on purpose. This is a single line at screen close, not per-frame
++     * chatter, and it is the only field-visible evidence that the pacing layer did
++     * anything: XWAYLAND_PRESENTATION_DEBUG also turns on the noisy present trace, so
++     * requiring it here meant a bug report could never contain these numbers. The
++     * validation harness reads this line to compare server-side totals against what the
++     * compositor recorded. */
++    ErrorF("xwayland-pacing: deadlines=%" PRIu64 " dropped=%" PRIu64
++           " barriers=%" PRIu64 " waits=%" PRIu64 "\n",
++           n_deadlines, n_dropped, n_barriers, n_waits);
 +
 +    if (xwl_screen->commit_timing_manager) {
 +        wp_commit_timing_manager_v1_destroy(xwl_screen->commit_timing_manager);
@@ -7053,53 +7083,9 @@ index 000000000..b9f0ff6f3
 +        pacing->fifo = NULL;
 +    }
 +    pacing->deadline_ns = 0;
-+    pacing->min_interval_ns = 0;
 +    pacing->barrier_pending = false;
 +    pacing->wait_pending = false;
 +
-+}
-+
-+void
-+xwl_pacing_set_deadline(struct xwl_window *xwl_window, uint64_t monotonic_ns)
-+{
-+    struct xwl_pacing *pacing = &xwl_window->pacing;
-+    struct timespec ts;
-+    uint64_t now;
-+
-+    if (!pacing->commit_timer)
-+        return;
-+
-+    clock_gettime(CLOCK_MONOTONIC, &ts);
-+    now = (uint64_t) ts.tv_sec * NSEC_PER_SEC + (uint64_t) ts.tv_nsec;
-+    if (monotonic_ns < now || monotonic_ns - now > XWL_PACING_HORIZON_NS)
-+        return;
-+
-+    pacing->deadline_ns = monotonic_ns;
-+    xwl_window->xwl_screen->n_pacing_deadlines++;
-+}
-+
-+void
-+xwl_pacing_set_minimum_interval(struct xwl_window *xwl_window, uint64_t interval_ns)
-+{
-+    struct xwl_pacing *pacing = &xwl_window->pacing;
-+    struct xwl_screen *xwl_screen = xwl_window->xwl_screen;
-+
-+    if (!pacing->fifo)
-+        return;
-+
-+    /* Nothing to do when the requested hold is shorter than one refresh: the
-+     * compositor already guarantees that. */
-+    if (interval_ns == 0 ||
-+        (xwl_screen->presentation.refresh_ns &&
-+         interval_ns <= xwl_screen->presentation.refresh_ns))
-+        return;
-+
-+    pacing->min_interval_ns = interval_ns;
-+    /* Only the barrier goes on this commit; the matching wait_barrier has to
-+     * land on the *next* one, otherwise the constraint applies to the frame it
-+     * is supposed to hold instead of the frame behind it. */
-+    pacing->barrier_pending = true;
-+    pacing->wait_after_barrier = true;
 +}
 +
 +/*
@@ -7129,6 +7115,10 @@ index 000000000..b9f0ff6f3
 +    if (refresh == 0)
 +        return 0;
 +
++    /* Same reason as the funnel: a stale `now` makes `due = now + refresh` land in the
++     * past, and an expired deadline is worse than none -- the compositor latches
++     * immediately and the timestamp did nothing but cost a request. Observed as
++     * lead_min = -36 ms with the per-iteration stamp. */
 +    now = xwl_latency_now_accurate_ns();
 +    due = xwl_presentation_next_vblank_ns(xwl_screen, now, 1);
 +    if (due == 0)
@@ -7247,9 +7237,8 @@ index 000000000..b9f0ff6f3
 +
 +        if (pacing->wait_pending) {
 +            wp_fifo_v1_wait_barrier(pacing->fifo);
-+        xwl_screen->n_pacing_waits++;
++            xwl_screen->n_pacing_waits++;
 +            pacing->wait_pending = false;
-+            pacing->min_interval_ns = 0;
 +            emitted_wait = true;
 +        }
 +        if (pacing->barrier_pending && !emitted_wait) {
@@ -7263,10 +7252,10 @@ index 000000000..b9f0ff6f3
 +}
 diff --git a/hw/xwayland/xwayland-pacing.h b/hw/xwayland/xwayland-pacing.h
 new file mode 100644
-index 000000000..37c4de3a8
+index 000000000..f5455f5bc
 --- /dev/null
 +++ b/hw/xwayland/xwayland-pacing.h
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,84 @@
 +/*
 + * Copyright © 2026 Red Hat / ms178 performance layer
 + *
@@ -7323,7 +7312,6 @@ index 000000000..37c4de3a8
 +    struct wp_fifo_v1         *fifo;
 +
 +    uint64_t deadline_ns;       /* CLOCK_MONOTONIC; 0 = no constraint pending */
-+    uint64_t min_interval_ns;   /* 0 = no fifo constraint wanted */
 +
 +    bool barrier_pending;       /* place set_barrier on this commit */
 +    bool wait_after_barrier;    /* queue wait_barrier for the following commit */
@@ -7342,12 +7330,9 @@ index 000000000..37c4de3a8
 +void xwl_pacing_window_fini(struct xwl_window *xwl_window);
 +
 +/* Request presentation no earlier than monotonic_ns. */
-+void xwl_pacing_set_deadline(struct xwl_window *xwl_window, uint64_t monotonic_ns);
 +
 +/* Ask the compositor to keep the *current* frame on screen for at least
 + * interval_ns; implemented with the fifo barrier pair. */
-+void xwl_pacing_set_minimum_interval(struct xwl_window *xwl_window,
-+                                     uint64_t interval_ns);
 +
 +/* Emit any pending constraints. Called immediately before wl_surface_commit().
 + * content is TRUE when the commit carries a newly attached buffer: a timestamp on
@@ -7391,7 +7376,7 @@ index 036b532ef..9dd53a789 100644
                                        xwl_buffer_release_cb func, void *data);
  void xwl_pixmap_del_buffer_release_cb(PixmapPtr pixmap);
 diff --git a/hw/xwayland/xwayland-present.c b/hw/xwayland/xwayland-present.c
-index f349f711b..568be209a 100644
+index f349f711b..f4f53c234 100644
 --- a/hw/xwayland/xwayland-present.c
 +++ b/hw/xwayland/xwayland-present.c
 @@ -39,6 +39,10 @@
@@ -7422,7 +7407,56 @@ index f349f711b..568be209a 100644
  xwl_present_flip_try_ready(struct xwl_present_window *xwl_present_window)
  {
      present_vblank_ptr vblank;
-@@ -471,13 +476,16 @@ xwl_present_cleanup(WindowPtr window)
+@@ -360,14 +365,27 @@ xwl_present_toplvl_pixmap_window(WindowPtr window)
+     return w;
+ }
+ 
++/*
++ * Stop presenting flips for a window: release the latched flip and every idle
++ * vblank, and -- when asked to -- hand the queue back to the pipeline.
++ *
++ * retry_pending MUST be FALSE while the window is being destroyed. The timer reset
++ * can fire an armed timer callback synchronously (a timer older than a second is
++ * expired deliberately, precisely so a stuck compositor cannot park a flip forever),
++ * and xwl_present_flip_try_ready() will then execute a queued flip against a window
++ * whose surface, privates and present state are halfway gone. Cleanup only needs the
++ * resources released. The hazard is created by the cleanup call itself; every other
++ * caller below is a live window that must keep running.
++ */
+ static void
+-xwl_present_flips_stop(WindowPtr window)
++xwl_present_flips_stop(WindowPtr window, Bool retry_pending)
+ {
+     struct xwl_present_window *xwl_present_window = xwl_present_window_priv(window);
+     present_vblank_ptr vblank, tmp;
+ 
+     /* Change back to the fast refresh rate */
+-    xwl_present_reset_timer(xwl_present_window);
++    if (retry_pending)
++        xwl_present_reset_timer(xwl_present_window);
+ 
+     /* Free any left over idle vblanks */
+     xorg_list_for_each_entry_safe(vblank, tmp, &xwl_present_window->idle_queue, event_queue)
+@@ -386,7 +404,8 @@ xwl_present_flips_stop(WindowPtr window)
+         xwl_present_window->flip_active = NULL;
+     }
+ 
+-    xwl_present_flip_try_ready(xwl_present_window);
++    if (retry_pending)
++        xwl_present_flip_try_ready(xwl_present_window);
+ }
+ 
+ static void
+@@ -434,7 +453,7 @@ xwl_present_flip_notify_vblank(present_vblank_ptr vblank, uint64_t ust, uint64_t
+     present_vblank_notify(vblank, PresentCompleteKindPixmap, mode, ust, crtc_msc);
+ 
+     if (vblank->abort_flip)
+-        xwl_present_flips_stop(window);
++        xwl_present_flips_stop(window, TRUE);
+ 
+     xwl_present_flip_try_ready(xwl_present_window);
+ }
+@@ -471,13 +490,19 @@ xwl_present_cleanup(WindowPtr window)
      if (!xwl_present_window)
          return;
  
@@ -7435,12 +7469,15 @@ index f349f711b..568be209a 100644
          xwl_present_window->sync_callback = NULL;
      }
  
-+    xwl_present_flips_stop(window);
++    /* FALSE: this window is going away. Freeing the flip and the idle vblanks is the
++     * point of the call; restarting the pipeline is not, and doing that here is what
++     * turns a closed window into a use-after-free of present and pacing state. */
++    xwl_present_flips_stop(window, FALSE);
 +
      if (window_priv) {
          /* Clear remaining events */
          xorg_list_for_each_entry_safe(event, tmp, &window_priv->vblank, vblank.window_list)
-@@ -533,8 +541,32 @@ xwl_present_msc_bump(struct xwl_present_window *xwl_present_window)
+@@ -533,8 +558,32 @@ xwl_present_msc_bump(struct xwl_present_window *xwl_present_window)
      present_vblank_ptr flip_pending = xwl_present_get_pending_flip(xwl_present_window);
      uint64_t msc = ++xwl_present_window->msc;
      present_vblank_ptr vblank, tmp;
@@ -7474,7 +7511,7 @@ index f349f711b..568be209a 100644
  
      xwl_present_window->timer_armed = 0;
  
-@@ -556,6 +588,8 @@ xwl_present_timer_callback(OsTimerPtr timer,
+@@ -556,6 +605,8 @@ xwl_present_timer_callback(OsTimerPtr timer,
                             CARD32 time,
                             void *arg)
  {
@@ -7483,7 +7520,7 @@ index f349f711b..568be209a 100644
      struct xwl_present_window *xwl_present_window = arg;
  
      /* If we were expecting a frame callback for this window, it didn't arrive
-@@ -587,6 +621,8 @@ xwl_present_sync_callback(void *data,
+@@ -587,6 +638,8 @@ xwl_present_sync_callback(void *data,
                 struct wl_callback *callback,
                 uint32_t time)
  {
@@ -7492,7 +7529,7 @@ index f349f711b..568be209a 100644
      present_vblank_ptr vblank = data;
      struct xwl_present_window *xwl_present_window = xwl_present_window_get_priv(vblank->window);
  
-@@ -604,6 +640,7 @@ static RRCrtcPtr
+@@ -604,6 +657,7 @@ static RRCrtcPtr
  xwl_present_get_crtc(present_screen_priv_ptr screen_priv,
                       WindowPtr present_window)
  {
@@ -7500,7 +7537,7 @@ index f349f711b..568be209a 100644
      struct xwl_present_window *xwl_present_window = xwl_present_window_get_priv(present_window);
      rrScrPrivPtr rr_private;
  
-@@ -629,6 +666,8 @@ xwl_present_queue_vblank(ScreenPtr screen,
+@@ -629,6 +683,8 @@ xwl_present_queue_vblank(ScreenPtr screen,
                           uint64_t event_id,
                           uint64_t msc)
  {
@@ -7509,7 +7546,7 @@ index f349f711b..568be209a 100644
      struct xwl_present_window *xwl_present_window = xwl_present_window_get_priv(present_window);
      struct xwl_window *xwl_window = xwl_window_from_window(present_window);
      struct xwl_present_event *event = xwl_present_event_from_id(present_window, event_id);
-@@ -668,6 +707,11 @@ xwl_present_abort_vblank(ScreenPtr screen,
+@@ -668,6 +724,11 @@ xwl_present_abort_vblank(ScreenPtr screen,
                           uint64_t event_id,
                           uint64_t msc)
  {
@@ -7521,7 +7558,7 @@ index f349f711b..568be209a 100644
      static Bool called;
  
      if (called)
-@@ -735,6 +779,7 @@ xwl_present_check_flip(RRCrtcPtr crtc,
+@@ -735,6 +796,7 @@ xwl_present_check_flip(RRCrtcPtr crtc,
                         int16_t y_off,
                         PresentFlipReason *reason)
  {
@@ -7529,7 +7566,16 @@ index f349f711b..568be209a 100644
      WindowPtr toplvl_window = xwl_present_toplvl_pixmap_window(present_window);
      struct xwl_window *xwl_window = xwl_window_from_window(present_window);
      ScreenPtr screen = pixmap->drawable.pScreen;
-@@ -855,10 +900,11 @@ xwl_present_check_flip_window (WindowPtr window)
+@@ -835,7 +897,7 @@ xwl_present_check_flip_window (WindowPtr window)
+     } else if (flip_active) {
+         if (!xwl_present_check_flip(flip_active->crtc, flip_active->window, flip_active->pixmap,
+                                     flip_active->sync_flip, flip_active->valid, 0, 0, NULL))
+-            xwl_present_flips_stop(window);
++            xwl_present_flips_stop(window, TRUE);
+     }
+ 
+     /* Now check any queued vblanks */
+@@ -855,10 +917,11 @@ xwl_present_check_flip_window (WindowPtr window)
  static void
  xwl_present_clear_window_flip(WindowPtr window)
  {
@@ -7542,7 +7588,7 @@ index f349f711b..568be209a 100644
  xwl_present_flip(present_vblank_ptr vblank, RegionPtr damage)
  {
      WindowPtr present_window = vblank->window;
-@@ -934,7 +980,8 @@ xwl_present_flip(present_vblank_ptr vblank, RegionPtr damage)
+@@ -934,7 +997,8 @@ xwl_present_flip(present_vblank_ptr vblank, RegionPtr damage)
  
      if (xwl_window->tearing_control) {
          uint32_t hint;
@@ -7552,38 +7598,31 @@ index f349f711b..568be209a 100644
              hint = WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC;
          else
              hint = WP_TEARING_CONTROL_V1_PRESENTATION_HINT_VSYNC;
-@@ -942,9 +989,36 @@ xwl_present_flip(present_vblank_ptr vblank, RegionPtr damage)
+@@ -942,9 +1006,28 @@ xwl_present_flip(present_vblank_ptr vblank, RegionPtr damage)
          wp_tearing_control_v1_set_presentation_hint(xwl_window->tearing_control, hint);
      }
  
 -    wl_surface_commit(xwl_window->surface);
-+    /* Compositor-side pacing. Upstream holds the buffer back and only commits
-+     * once its own timer says the vblank has arrived, which costs a wake-up
-+     * (jitter: tens of microseconds on a busy P-core) and, if the wake-up lands
-+     * just after a latching deadline, a whole frame. wp_commit_timer_v1 lets the
-+     * opposite happen: commit now, with a "not before" stamp, so the update is
-+     * already queued and latched on the first deadline at or after the frame
-+     * Present asked for. wp_fifo_v1's barrier pair then guarantees the frame is
-+     * held for the refresh cycles the client expects, without anyone sleeping. */
-+    if (vblank->exec_msc > xwl_present_window->msc) {
-+        struct xwl_screen *xwl_screen = xwl_window->xwl_screen;
-+        uint64_t refresh = xwl_presentation_refresh_ns(xwl_screen);
-+        uint64_t now = xwl_latency_now_accurate_ns();
-+        uint64_t frames = vblank->exec_msc - xwl_present_window->msc;
-+
-+        if (refresh && frames && frames <= 8) {
-+            uint64_t deadline = xwl_presentation_next_vblank_ns(xwl_screen, now, frames);
-+
-+            if (deadline > now)
-+                xwl_pacing_set_deadline(xwl_window, deadline);
-+            if (vblank->sync_flip)
-+                xwl_pacing_set_minimum_interval(xwl_window, refresh * frames);
-+        }
-+    }
-+
-+    xwl_window_commit(xwl_window);
- 
+-
 -    if (!vblank->sync_flip) {
++    /* Compositor-side pacing is applied by xwl_window_commit() ->
++     * xwl_pacing_pre_commit(), from the presentation model (refresh period plus the
++     * measured queue latency).
++     *
++     * A block used to sit here stamping a wp_commit_timer deadline straight from
++     * vblank->exec_msc when that was still ahead of msc. It was unreachable: this
++     * function runs once the flip is due, and xwl_present_get_exec_msc() returns
++     * target_msc - 1 for a synchronous presentation, so exec_msc <= msc by the time we
++     * get here. Measured rather than argued -- paced floods at divisor/remainder 2 and
++     * 4 (the second aims 1..4 vblanks ahead) produced 123 paced commits and 122
++     * completions while the Present-derived counter stayed at exactly zero.
++     *
++     * Turning the original idea into reality would mean latching the buffer *before* its
++     * vblank and letting the compositor hold it, which changes what Present semantics
++     * promise the client (a frame must not appear earlier than the client asked). Not
++     * done in this layer; the model-derived deadline covers the same traffic. */
++    xwl_window_commit(xwl_window);
++
 +    /* XWAYLAND_NO_PRESENT_SYNC drops the per-flip round trip; the compositor
 +     * still drives the frame callback, only Present's MSC feedback gets less
 +     * precise.  Opt-in. */
@@ -7591,7 +7630,7 @@ index f349f711b..568be209a 100644
          xwl_present_window->sync_callback =
              wl_display_sync(xwl_window->xwl_screen->display);
          wl_callback_add_listener(xwl_present_window->sync_callback,
-@@ -952,7 +1026,9 @@ xwl_present_flip(present_vblank_ptr vblank, RegionPtr damage)
+@@ -952,7 +1035,9 @@ xwl_present_flip(present_vblank_ptr vblank, RegionPtr damage)
                                   &event->vblank);
      }
  
@@ -7602,7 +7641,7 @@ index f349f711b..568be209a 100644
      return TRUE;
  }
  
-@@ -960,6 +1036,7 @@ xwl_present_flip(present_vblank_ptr vblank, RegionPtr damage)
+@@ -960,6 +1045,7 @@ xwl_present_flip(present_vblank_ptr vblank, RegionPtr damage)
  static void
  xwl_present_acquire_fence_avail(int fd, int xevents, void *data)
  {
@@ -7610,7 +7649,16 @@ index f349f711b..568be209a 100644
      present_vblank_ptr vblank = data;
  
      SetNotifyFd(fd, NULL, 0, NULL);
-@@ -1295,6 +1372,12 @@ xwl_present_maybe_redirect_window(WindowPtr window)
+@@ -1159,7 +1245,7 @@ retry:
+         if (flip_pending)
+             flip_pending->abort_flip = TRUE;
+         else if (xwl_present_window->flip_active)
+-            xwl_present_flips_stop(window);
++            xwl_present_flips_stop(window, TRUE);
+ 
+         present_execute_copy(vblank, crtc_msc);
+         assert(!vblank->queued);
+@@ -1295,6 +1381,12 @@ xwl_present_maybe_redirect_window(WindowPtr window)
      struct xwl_present_window *xwl_present_window = xwl_present_window_get_priv(window);
      struct xwl_window *xwl_window = xwl_window_from_window(window);
  
@@ -7623,7 +7671,7 @@ index f349f711b..568be209a 100644
      if (xwl_present_window->redirect_failed)
          return FALSE;
  
-@@ -1323,6 +1406,8 @@ xwl_present_maybe_redirect_window(WindowPtr window)
+@@ -1323,6 +1415,8 @@ xwl_present_maybe_redirect_window(WindowPtr window)
  static CARD32
  unredirect_window(OsTimerPtr timer, CARD32 time, void *arg)
  {
@@ -7634,10 +7682,10 @@ index f349f711b..568be209a 100644
  
 diff --git a/hw/xwayland/xwayland-presentation.c b/hw/xwayland/xwayland-presentation.c
 new file mode 100644
-index 000000000..15d2212ce
+index 000000000..74a38a723
 --- /dev/null
 +++ b/hw/xwayland/xwayland-presentation.c
-@@ -0,0 +1,433 @@
+@@ -0,0 +1,466 @@
 +/*
 + * Copyright © 2026 Red Hat / ms178 performance layer
 + *
@@ -7664,6 +7712,7 @@ index 000000000..15d2212ce
 +
 +#include "os.h"
 +#include "xwayland-output.h"
++#include "xwayland-latency.h"
 +#include "xwayland-screen.h"
 +#include "xwayland-window.h"
 +
@@ -7812,8 +7861,18 @@ index 000000000..15d2212ce
 +     * same quantity and it is measurable regardless, so keep an EMA of it: without
 +     * this the whole pacing model goes dark exactly on the adaptive-sync hardware
 +     * where it matters most. Only count gaps between different frames. */
++    /* Only compare against the previous present when the compositor says this frame
++     * was synchronised to the SAME output. On a mixed-Hz desk the spacing between a
++     * 165 Hz present and a 60 Hz present is not a refresh period at all, and this EMA
++     * is the fallback the pacing model trusts when presented.refresh is 0 -- so one
++     * cross-output sample can pace the whole screen against a phantom period.
++     * slot->output/pres->sync_output are NULL when the compositor sends no
++     * sync_output, which keeps single-output sessions (and compositors that omit the
++     * event) behaving exactly as before. */
 +    if (pres->last_presented_ns && presented_ns > pres->last_presented_ns &&
-+        seq != pres->last_seq) {
++        seq != pres->last_seq &&
++        (slot->output == NULL || pres->sync_output == NULL ||
++         slot->output == pres->sync_output)) {
 +        uint64_t gap = presented_ns - pres->last_presented_ns;
 +
 +        if (gap >= GAP_MIN_NS && gap <= GAP_MAX_NS &&
@@ -7821,6 +7880,28 @@ index 000000000..15d2212ce
 +            pres->observed_gap_ns = pres->observed_gap_ns
 +                                    ? XWL_EMA(pres->observed_gap_ns, gap)
 +                                    : gap;
++    }
++
++    /* Consume the hardware input timestamp for this frame. Deliberately placed after
++     * the queue-latency sample and before the counters are published, so the input
++     * interval is measured against the same presented_ns that the rest of the model
++     * just consumed. */
++    {
++        uint64_t in_ns = xwl_latency_take_input_ns(xwl_screen);
++
++        if (in_ns && presented_ns > in_ns) {
++            uint64_t d = presented_ns - in_ns;
++
++            if (d <= LATENCY_MAX_NS) {
++                pres->input_to_present_ns =
++                    pres->input_to_present_ns
++                    ? XWL_EMA(pres->input_to_present_ns, d)
++                    : d;
++                if (d > pres->input_to_present_max_ns)
++                    pres->input_to_present_max_ns = d;
++                pres->n_input_to_present++;
++            }
++        }
 +    }
 +
 +    if (presented_ns > pres->last_presented_ns)
@@ -8073,10 +8154,10 @@ index 000000000..15d2212ce
 +}
 diff --git a/hw/xwayland/xwayland-presentation.h b/hw/xwayland/xwayland-presentation.h
 new file mode 100644
-index 000000000..d8b336743
+index 000000000..06ff0611c
 --- /dev/null
 +++ b/hw/xwayland/xwayland-presentation.h
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,110 @@
 +/*
 + * Copyright © 2026 Red Hat / ms178 performance layer
 + *
@@ -8136,6 +8217,13 @@ index 000000000..d8b336743
 +    uint64_t refresh_ns;              /* EMA of presented.refresh */
 +    uint64_t observed_gap_ns;         /* EMA of the spacing between presents */
 +    uint64_t queue_latency_ns;        /* EMA of (presented - commit) */
++    /* EMA / worst case / count of (presented - newest hardware input event). This is
++     * the mouse-to-photon number, only obtainable when the compositor advertises
++     * zwp_input_timestamps_manager_v1; zero samples means it did not, which is normal
++     * (KWin 6.8 does not) and must not be read as a failure. */
++    uint64_t input_to_present_ns;
++    uint64_t input_to_present_max_ns;
++    uint64_t n_input_to_present;
 +
 +    /* Flag set of the most recent presented event. */
 +    bool vsync;
@@ -8181,7 +8269,7 @@ index 000000000..d8b336743
 +
 +#endif /* XWL_PRESENTATION_H */
 diff --git a/hw/xwayland/xwayland-screen.c b/hw/xwayland/xwayland-screen.c
-index 12a4fead0..0e8ca0b42 100644
+index 12a4fead0..04f89848d 100644
 --- a/hw/xwayland/xwayland-screen.c
 +++ b/hw/xwayland/xwayland-screen.c
 @@ -29,6 +29,11 @@
@@ -8365,14 +8453,10 @@ index 12a4fead0..0e8ca0b42 100644
      xwl_give_up("libdecor error (%d): %s\n", error, message);
  }
  
-@@ -702,6 +765,21 @@ xwl_dispatch_events (struct xwl_screen *xwl_screen)
+@@ -702,6 +765,17 @@ xwl_dispatch_events (struct xwl_screen *xwl_screen)
      if (xwl_screen->wait_flush)
          goto pollout;
  
-+    /* One cached clock read per loop iteration instead of one per commit, per
-+     * present event and per damage call. */
-+    xwl_latency_tick(xwl_screen);
-+
 +    /* Everything the commits of this iteration queued goes out in a single
 +     * write() here, which is the last moment it can be done without risking a
 +     * deadlock: past wl_display_prepare_read() we are about to block. */
@@ -8387,7 +8471,7 @@ index 12a4fead0..0e8ca0b42 100644
      while (xwl_screen->prepare_read == 0 &&
             wl_display_prepare_read(xwl_screen->display) == -1) {
          ret = wl_display_dispatch_pending(xwl_screen->display);
-@@ -729,6 +807,8 @@ pollout:
+@@ -729,6 +803,8 @@ pollout:
  static void
  socket_handler(int fd, int ready, void *data)
  {
@@ -8396,7 +8480,7 @@ index 12a4fead0..0e8ca0b42 100644
      struct xwl_screen *xwl_screen = data;
  
  #ifdef XWL_HAS_LIBDECOR
-@@ -743,11 +823,14 @@ socket_handler(int fd, int ready, void *data)
+@@ -743,11 +819,14 @@ socket_handler(int fd, int ready, void *data)
  static void
  wakeup_handler(void *data, int err)
  {
@@ -8411,7 +8495,7 @@ index 12a4fead0..0e8ca0b42 100644
      struct xwl_screen *xwl_screen = data;
  
      xwl_screen_post_damage(xwl_screen);
-@@ -773,16 +856,30 @@ xwl_sync_events (struct xwl_screen *xwl_screen)
+@@ -773,16 +852,30 @@ xwl_sync_events (struct xwl_screen *xwl_screen)
      xwl_read_events (xwl_screen);
  }
  
@@ -8446,7 +8530,70 @@ index 12a4fead0..0e8ca0b42 100644
  void
  xwl_screen_roundtrip(struct xwl_screen *xwl_screen)
  {
-@@ -973,6 +1070,86 @@ xwl_screen_validate_options(int argc, char **argv)
+@@ -912,6 +1005,48 @@ xwl_screen_update_global_surface_scale(struct xwl_screen *xwl_screen)
+     return (xwl_screen->global_surface_scale != old_scale);
+ }
+ 
++/*
++ * Parse a -geometry argument: "WxH" with an optional "+X+Y" / "-X-Y" offset tail.
++ *
++ * Upstream did an unchecked sscanf(argv[i + 1], "%ix%i", ...): no bounds check, so
++ * "-geometry" as the last argument handed NULL to sscanf, and no conversion-count
++ * check, so "-geometry 800x" used an uninitialised height. An earlier, over-strict
++ * fix in this patch rejected any trailing offset, which broke the traditional
++ * "800x600+0+0" form that launchers really pass -- a regression against upstream.
++ * So: require a complete WxH pair, accept an offset suffix and ignore it (Xwayland
++ * has no root-window placement to apply it to), reject the malformed forms. Both the
++ * early validator and the option parser call this, so they cannot disagree about what
++ * -geometry accepts.
++ */
++static Bool
++xwl_parse_geometry(const char *s, int *width, int *height)
++{
++    int consumed = 0;
++    const char *rest;
++    char *end;
++
++    if (s == NULL || *s == '\0')
++        return FALSE;
++    if (sscanf(s, "%ix%i%n", width, height, &consumed) != 2 || consumed <= 0)
++        return FALSE;
++
++    rest = s + consumed;
++    while (*rest == '+' || *rest == '-') {
++        (void) strtol(rest, &end, 10);
++        if (end == rest)
++            return FALSE;
++        rest = end;
++    }
++    if (*rest != '\0')
++        return FALSE;
++
++    /* 32767 is the largest dimension/coordinate X permits; <= 0 is what a failed
++     * conversion used to leave behind and propagate into the screen size. */
++    if (*width <= 0 || *width > 32767 || *height <= 0 || *height > 32767)
++        return FALSE;
++    return TRUE;
++}
++
+ Bool
+ xwl_screen_validate_options(int argc, char **argv)
+ {
+@@ -925,8 +1060,11 @@ xwl_screen_validate_options(int argc, char **argv)
+ 
+     for (i = 1; i < argc; i++) {
+         if (strcmp(argv[i], "-geometry") == 0) {
+-            sscanf(argv[i + 1], "%ix%i", &width, &height);
+-            if (width == 0 || height == 0) {
++            if (i + 1 >= argc || argv[i + 1] == NULL) {
++                ErrorF("missing argument for -geometry\n");
++                return FALSE;
++            }
++            if (!xwl_parse_geometry(argv[i + 1], &width, &height)) {
+                 ErrorF("Invalid argument, '-geometry %s'\n", argv[i + 1]);
+                 return FALSE;
+             }
+@@ -973,6 +1111,86 @@ xwl_screen_validate_options(int argc, char **argv)
      return TRUE;
  }
  
@@ -8533,7 +8680,7 @@ index 12a4fead0..0e8ca0b42 100644
  Bool
  xwl_screen_init(ScreenPtr pScreen, int argc, char **argv)
  {
-@@ -1005,6 +1182,17 @@ xwl_screen_init(ScreenPtr pScreen, int argc, char **argv)
+@@ -1005,6 +1223,17 @@ xwl_screen_init(ScreenPtr pScreen, int argc, char **argv)
      dixSetPrivate(&pScreen->devPrivates, &xwl_screen_private_key, xwl_screen);
      xwl_screen->screen = pScreen;
  
@@ -8551,7 +8698,18 @@ index 12a4fead0..0e8ca0b42 100644
  #ifdef XWL_HAS_EI
      if (!xwayland_ei_init())
          return FALSE;
-@@ -1050,7 +1238,26 @@ xwl_screen_init(ScreenPtr pScreen, int argc, char **argv)
+@@ -1036,6 +1265,10 @@ xwl_screen_init(ScreenPtr pScreen, int argc, char **argv)
+         }
+ #ifdef XWL_HAS_GLAMOR
+         else if (strcmp(argv[i], "-glamor") == 0) {
++            if (i + 1 >= argc || argv[i + 1] == NULL) {
++                ErrorF("missing argument for -egl\n");
++                return FALSE;
++            }
+             if (strncmp(argv[i + 1], "es", 2) == 0)
+                 xwl_screen->glamor = XWL_GLAMOR_GLES;
+             else if (strncmp(argv[i + 1], "gl", 2) == 0)
+@@ -1050,7 +1283,16 @@ xwl_screen_init(ScreenPtr pScreen, int argc, char **argv)
              xwl_screen->force_xrandr_emulation = 1;
          }
          else if (strcmp(argv[i], "-geometry") == 0) {
@@ -8560,17 +8718,7 @@ index 12a4fead0..0e8ca0b42 100644
 +                ErrorF("missing argument for -geometry\n");
 +                return FALSE;
 +            }
-+            /* Upstream accepted a partial sscanf() match, so "-geometry 800x"
-+             * silently left xwl_height uninitialised (CWE-457) and the caller
-+             * propagated garbage into the screen size. Require an exact
-+             * WxH pair and reject the degenerate 0 values explicitly. */
-+            int _geom_consumed = 0;
-+            if (sscanf(argv[i + 1], "%ix%i%n",
-+                       &xwl_width, &xwl_height, &_geom_consumed) != 2 ||
-+                _geom_consumed <= 0 ||
-+                argv[i + 1][_geom_consumed] != '\0' ||
-+                xwl_width <= 0 || xwl_width > 32767 ||
-+                xwl_height <= 0 || xwl_height > 32767) {
++            if (!xwl_parse_geometry(argv[i + 1], &xwl_width, &xwl_height)) {
 +                ErrorF("invalid argument for -geometry %s\n", argv[i + 1]);
 +                xwl_width = 0;
 +                xwl_height = 0;
@@ -8579,8 +8727,19 @@ index 12a4fead0..0e8ca0b42 100644
              use_fixed_size = 1;
              xwl_screen->has_geometry = 1;
          }
+@@ -1059,6 +1301,10 @@ xwl_screen_init(ScreenPtr pScreen, int argc, char **argv)
+             xwl_screen->fullscreen = 1;
+         }
+         else if (strcmp(argv[i], "-output") == 0) {
++            if (i + 1 >= argc || argv[i + 1] == NULL) {
++                ErrorF("missing argument for -output\n");
++                return FALSE;
++            }
+             xwl_screen->output_name = argv[i + 1];
+         }
+         else if (strcmp(argv[i], "-host-grab") == 0) {
 diff --git a/hw/xwayland/xwayland-screen.h b/hw/xwayland/xwayland-screen.h
-index 5c4fa414c..218cd6766 100644
+index 5c4fa414c..9abb6c638 100644
 --- a/hw/xwayland/xwayland-screen.h
 +++ b/hw/xwayland/xwayland-screen.h
 @@ -41,12 +41,26 @@
@@ -8610,7 +8769,7 @@ index 5c4fa414c..218cd6766 100644
      double width;
      double height;
      int depth;
-@@ -163,6 +177,42 @@ struct xwl_screen {
+@@ -163,6 +177,49 @@ struct xwl_screen {
      const char *output_name;
  
      uint32_t present_capabilities;
@@ -8642,18 +8801,25 @@ index 5c4fa414c..218cd6766 100644
 +    uint64_t n_pacing_dropped;
 +    uint64_t n_pacing_barriers;
 +    uint64_t n_pacing_waits;
++    /* Subset of n_pacing_deadlines that came from a client's Present target_msc, i.e.
++     * from the Mesa/Proton path. Without the split, a session where only damage
++     * traffic ran and a session where Present pacing never fired look identical in the
++     * report -- and the Present path is the one that cannot be exercised by xmap. */
 +    bool latency_disabled;              /* XWAYLAND_NO_INPUT_TIMESTAMPS */
 +
-+    /* Cached CLOCK_MONOTONIC, refreshed once per event-loop iteration so the
-+     * hot paths do not each pay for a vDSO read. */
-+    uint64_t now_ns;
++    /* Hardware input timestamps (zwp_input_timestamps_v1), screen-wide mirror.
++     * last_input_ns is consumed by the presented handler; n_input_timestamps is the
++     * raw arrival count, so "the compositor sent timestamps and we used them" can be
++     * told apart from "we received them and threw them away". */
++    uint64_t last_input_ns;
++    uint64_t n_input_timestamps;
 +
 +    /* Deferred wl_display_flush() state. */
 +    struct xwl_batching batching;
  };
  
  /* Apps which use randr/vidmode to change the mode when going fullscreen,
-@@ -175,7 +225,9 @@ struct xwl_client {
+@@ -175,7 +232,9 @@ struct xwl_client {
  };
  
  struct xwl_client *xwl_client_get(ClientPtr client);
@@ -8664,7 +8830,7 @@ index 5c4fa414c..218cd6766 100644
  Bool xwl_screen_has_viewport_support(struct xwl_screen *xwl_screen);
  Bool xwl_screen_has_resolution_change_emulation(struct xwl_screen *xwl_screen);
  void xwl_screen_check_resolution_change_emulation(struct xwl_screen *xwl_screen);
-@@ -189,6 +241,9 @@ Bool xwl_screen_verify_command_line(int argc, char **argv);
+@@ -189,6 +248,9 @@ Bool xwl_screen_verify_command_line(int argc, char **argv);
  Bool xwl_screen_init(ScreenPtr pScreen, int argc, char **argv);
  void xwl_sync_events (struct xwl_screen *xwl_screen);
  void xwl_screen_roundtrip (struct xwl_screen *xwl_screen);
@@ -8818,7 +8984,7 @@ index 246bf075b..8b66356fd 100644
      struct xwl_window_buffer *xwl_window_buffer, *tmp;
  
 diff --git a/hw/xwayland/xwayland-window.c b/hw/xwayland/xwayland-window.c
-index c3cc56c69..45132427f 100644
+index c3cc56c69..f70ff304a 100644
 --- a/hw/xwayland/xwayland-window.c
 +++ b/hw/xwayland/xwayland-window.c
 @@ -48,6 +48,9 @@
@@ -8848,7 +9014,7 @@ index c3cc56c69..45132427f 100644
  }
  
  static Bool
-@@ -363,11 +369,39 @@ unregister_damage(WindowPtr window)
+@@ -363,11 +369,45 @@ unregister_damage(WindowPtr window)
      dixSetPrivate(&window->devPrivates, &xwl_damage_private_key, NULL);
  }
  
@@ -8873,6 +9039,12 @@ index c3cc56c69..45132427f 100644
 +     * state-only commit costs an object, a round trip and a compositor reply for
 +     * nothing, and on a compositor that answers late it also eats a pool slot. */
 +    if (content)
++        /* Must be the actual commit instant, not the loop's tick stamp: commit_ns is
++         * the base of the queue-latency EMA, and a stamp that is stale by however long
++         * the server spent in this iteration inflates that estimate. Measured: using the
++         * cached tick made the auto-pin trigger on ordinary 60 Hz traffic that has no
++         * backlog at all, which is precisely the false positive the hysteresis exists to
++         * avoid. */
 +        xwl_presentation_request(xwl_screen, xwl_window,
 +                                 xwl_latency_now_accurate_ns());
 +
@@ -8889,7 +9061,7 @@ index c3cc56c69..45132427f 100644
  }
  
  static Bool
-@@ -787,10 +821,8 @@ send_surface_id_event_serial(struct xwl_window *xwl_window)
+@@ -787,10 +827,8 @@ send_surface_id_event_serial(struct xwl_window *xwl_window)
      send_window_client_message(xwl_window, type_atom, serial);
      xwayland_surface_v1_set_serial(xwl_window->xwayland_surface,
          serial_lo(serial), serial_hi(serial));
@@ -8902,7 +9074,7 @@ index c3cc56c69..45132427f 100644
  }
  
  static void
-@@ -805,8 +837,10 @@ send_surface_id_event_legacy(struct xwl_window *xwl_window)
+@@ -805,8 +843,10 @@ send_surface_id_event_legacy(struct xwl_window *xwl_window)
  
      surface_id = wl_proxy_get_id((struct wl_proxy *) xwl_window->surface);
  
@@ -8915,7 +9087,7 @@ index c3cc56c69..45132427f 100644
  
      send_window_client_message(xwl_window, type_atom, (uint64_t)surface_id);
  }
-@@ -1027,13 +1061,15 @@ handle_libdecor_configure(struct libdecor_frame *frame,
+@@ -1027,13 +1067,15 @@ handle_libdecor_configure(struct libdecor_frame *frame,
          xwl_window_attach_buffer(xwl_window);
      }
  
@@ -8932,7 +9104,7 @@ index c3cc56c69..45132427f 100644
      DebugF("Terminating on compositor request");
      GiveUp(0);
  }
-@@ -1042,8 +1078,9 @@ static void
+@@ -1042,8 +1084,9 @@ static void
  handle_libdecor_commit(struct libdecor_frame *frame,
                         void *data)
  {
@@ -8943,7 +9115,7 @@ index c3cc56c69..45132427f 100644
  }
  
  static void
-@@ -1051,6 +1088,9 @@ handle_libdecor_dismiss_popup(struct libdecor_frame *frame,
+@@ -1051,6 +1094,9 @@ handle_libdecor_dismiss_popup(struct libdecor_frame *frame,
                                const char *seat_name,
                                void *data)
  {
@@ -8953,7 +9125,7 @@ index c3cc56c69..45132427f 100644
  }
  
  static struct libdecor_frame_interface libdecor_frame_iface = {
-@@ -1058,6 +1098,9 @@ static struct libdecor_frame_interface libdecor_frame_iface = {
+@@ -1058,6 +1104,9 @@ static struct libdecor_frame_interface libdecor_frame_iface = {
      handle_libdecor_close,
      handle_libdecor_commit,
      handle_libdecor_dismiss_popup,
@@ -8963,7 +9135,7 @@ index c3cc56c69..45132427f 100644
  };
  #endif
  
-@@ -1079,7 +1122,7 @@ xdg_surface_handle_configure(void *data,
+@@ -1079,7 +1128,7 @@ xdg_surface_handle_configure(void *data,
          xwl_window_attach_buffer(xwl_window);
      }
  
@@ -8972,7 +9144,7 @@ index c3cc56c69..45132427f 100644
  }
  
  static const struct xdg_surface_listener xdg_surface_listener = {
-@@ -1179,6 +1222,7 @@ xwl_window_surface_enter(void *data,
+@@ -1179,6 +1228,7 @@ xwl_window_surface_enter(void *data,
                           struct wl_surface *wl_surface,
                           struct wl_output *wl_output)
  {
@@ -8980,7 +9152,7 @@ index c3cc56c69..45132427f 100644
      struct xwl_window *xwl_window = data;
      struct xwl_screen *xwl_screen = xwl_window->xwl_screen;
      struct xwl_output *xwl_output = xwl_output_from_wl_output(xwl_screen, wl_output);
-@@ -1201,6 +1245,7 @@ xwl_window_surface_leave(void *data,
+@@ -1201,6 +1251,7 @@ xwl_window_surface_leave(void *data,
                           struct wl_surface *wl_surface,
                           struct wl_output *wl_output)
  {
@@ -8988,7 +9160,7 @@ index c3cc56c69..45132427f 100644
      struct xwl_window *xwl_window = data;
      struct xwl_screen *xwl_screen = xwl_window->xwl_screen;
      struct xwl_output *xwl_output = xwl_output_from_wl_output(xwl_screen, wl_output);
-@@ -1216,7 +1261,9 @@ xwl_window_surface_leave(void *data,
+@@ -1216,7 +1267,9 @@ xwl_window_surface_leave(void *data,
  
  static const struct wl_surface_listener surface_listener = {
      xwl_window_surface_enter,
@@ -8999,7 +9171,7 @@ index c3cc56c69..45132427f 100644
  };
  
  static void
-@@ -1226,6 +1273,7 @@ xdg_toplevel_handle_configure(void *data,
+@@ -1226,6 +1279,7 @@ xdg_toplevel_handle_configure(void *data,
                                int32_t height,
                                struct wl_array *states)
  {
@@ -9007,7 +9179,7 @@ index c3cc56c69..45132427f 100644
      struct xwl_window *xwl_window = data;
      struct xwl_screen *xwl_screen = xwl_window->xwl_screen;
      uint32_t *p;
-@@ -1268,6 +1316,8 @@ static void
+@@ -1268,6 +1322,8 @@ static void
  xdg_toplevel_handle_close(void *data,
                            struct xdg_toplevel *xdg_toplevel)
  {
@@ -9016,7 +9188,7 @@ index c3cc56c69..45132427f 100644
      DebugF("Terminating on compositor request");
      GiveUp(0);
  }
-@@ -1275,6 +1325,8 @@ xdg_toplevel_handle_close(void *data,
+@@ -1275,6 +1331,8 @@ xdg_toplevel_handle_close(void *data,
  static const struct xdg_toplevel_listener xdg_toplevel_listener = {
      xdg_toplevel_handle_configure,
      xdg_toplevel_handle_close,
@@ -9025,7 +9197,7 @@ index c3cc56c69..45132427f 100644
  };
  
  static void
-@@ -1314,6 +1366,7 @@ wp_fractional_scale_preferred_scale(void *data,
+@@ -1314,6 +1372,7 @@ wp_fractional_scale_preferred_scale(void *data,
                                      struct wp_fractional_scale_v1 *fractional_scale,
                                      uint32_t scale_numerator)
  {
@@ -9033,7 +9205,7 @@ index c3cc56c69..45132427f 100644
      struct xwl_window *xwl_window = data;
      struct xwl_screen *xwl_screen = xwl_window->xwl_screen;
      double previous_scale = xwl_window_get_fractional_scale_factor(xwl_window);
-@@ -1358,7 +1411,7 @@ xwl_create_root_surface(struct xwl_window *xwl_window)
+@@ -1358,7 +1417,7 @@ xwl_create_root_surface(struct xwl_window *xwl_window)
  
          xwl_window->xdg_toplevel =
              xdg_surface_get_toplevel(xwl_window->xdg_surface);
@@ -9042,7 +9214,7 @@ index c3cc56c69..45132427f 100644
              ErrorF("Failed creating xdg_toplevel\n");
              goto err_surf;
          }
-@@ -1374,6 +1427,10 @@ xwl_create_root_surface(struct xwl_window *xwl_window)
+@@ -1374,6 +1433,10 @@ xwl_create_root_surface(struct xwl_window *xwl_window)
      wl_surface_add_listener(xwl_window->surface,
                              &surface_listener, xwl_window);
  
@@ -9053,7 +9225,7 @@ index c3cc56c69..45132427f 100644
      if (xwl_screen_should_use_fractional_scale(xwl_screen)) {
          xwl_window->fractional_scale =
              wp_fractional_scale_manager_v1_get_fractional_scale(xwl_screen->fractional_scale_manager,
-@@ -1384,7 +1441,7 @@ xwl_create_root_surface(struct xwl_window *xwl_window)
+@@ -1384,7 +1447,7 @@ xwl_create_root_surface(struct xwl_window *xwl_window)
  
      xwl_window_rootful_update_title(xwl_window);
      xwl_window_rootful_set_app_id(xwl_window);
@@ -9062,7 +9234,7 @@ index c3cc56c69..45132427f 100644
      xwl_window->awaiting_initial_configure_event = TRUE;
  
      region = wl_compositor_create_region(xwl_screen->compositor);
-@@ -1673,6 +1730,8 @@ xwl_window_surface_do_destroy(struct xwl_wl_surface *xwl_wl_surface)
+@@ -1673,6 +1736,8 @@ xwl_window_surface_do_destroy(struct xwl_wl_surface *xwl_wl_surface)
  static CARD32
  xwl_surface_destroy_callback(OsTimerPtr timer, CARD32 now, void *arg)
  {
@@ -9071,7 +9243,7 @@ index c3cc56c69..45132427f 100644
      struct xwl_wl_surface *xwl_wl_surface = arg;
  
      xwl_window_surface_do_destroy(xwl_wl_surface);
-@@ -1732,6 +1791,12 @@ xwl_window_dispose(struct xwl_window *xwl_window)
+@@ -1732,6 +1797,12 @@ xwl_window_dispose(struct xwl_window *xwl_window)
      WindowPtr window = xwl_window->toplevel;
      ScreenPtr screen = xwl_screen->screen;
  
@@ -9084,7 +9256,7 @@ index c3cc56c69..45132427f 100644
      compUnredirectWindow(serverClient, window, CompositeRedirectManual);
  
      xorg_list_for_each_entry(xwl_seat, &xwl_screen->seat_list, link) {
-@@ -2005,6 +2070,8 @@ frame_callback(void *data,
+@@ -2005,6 +2076,8 @@ frame_callback(void *data,
                 struct wl_callback *callback,
                 uint32_t time)
  {
@@ -9093,7 +9265,7 @@ index c3cc56c69..45132427f 100644
      struct xwl_window *xwl_window = data;
  
      wl_callback_destroy (xwl_window->frame_callback);
-@@ -2068,7 +2135,7 @@ xwl_destroy_window(WindowPtr window)
+@@ -2068,7 +2141,7 @@ xwl_destroy_window(WindowPtr window)
      return ret;
  }
  
@@ -9102,7 +9274,7 @@ index c3cc56c69..45132427f 100644
  xwl_window_attach_buffer(struct xwl_window *xwl_window)
  {
      struct xwl_screen *xwl_screen = xwl_window->xwl_screen;
-@@ -2082,7 +2149,7 @@ xwl_window_attach_buffer(struct xwl_window *xwl_window)
+@@ -2082,7 +2155,7 @@ xwl_window_attach_buffer(struct xwl_window *xwl_window)
      pixmap = xwl_window_swap_pixmap(xwl_window, TRUE);
      buffer = xwl_pixmap_get_wl_buffer(pixmap);
  
@@ -9111,7 +9283,7 @@ index c3cc56c69..45132427f 100644
          ErrorF("Error getting buffer\n");
          return FALSE;
      }
-@@ -2094,31 +2161,37 @@ xwl_window_attach_buffer(struct xwl_window *xwl_window)
+@@ -2094,31 +2167,37 @@ xwl_window_attach_buffer(struct xwl_window *xwl_window)
       * abort in libwayland-client.
       */
      region = xwl_window_get_damage_region(xwl_window);
@@ -9157,7 +9329,7 @@ index c3cc56c69..45132427f 100644
          return;
  
      xwl_window_create_frame_callback(xwl_window);
-@@ -2133,25 +2206,35 @@ xwl_window_set_input_region(struct xwl_window *xwl_window,
+@@ -2133,25 +2212,35 @@ xwl_window_set_input_region(struct xwl_window *xwl_window,
      BoxPtr box;
      int i;
  
