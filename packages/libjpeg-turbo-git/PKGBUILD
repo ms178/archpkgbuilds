@@ -33,10 +33,20 @@
 #    only ever APPENDS the PGO/BOLT-specific flags.  It does not inject
 #    -march=native (your makepkg.conf already decides that) and does not
 #    override your optimisation level.
+#
+#  * ABI CONTRACT IS ENFORCED, not assumed (new in this revision).  This package
+#    replaces the system libjpeg-turbo, so it MUST keep providing the exact
+#    SONAMEs / symbol version nodes that every binary in the distro was linked
+#    against:  libjpeg.so.8 with LIBJPEG_8.0 version nodes, libturbojpeg.so.0.
+#    upstream never removed jpeg8 emulation, but if the option is ever dropped
+#    (bad flag, upstream rename, cmake cache residue) the build now FAILS LOUDLY
+#    instead of installing a libjpeg.so.62 that breaks every 'libjpeg.so.8'
+#    consumer on the system.  Checks run at configure time (twice: fresh and
+#    final), after BOLT, and at package time.
 
 _pkgname=libjpeg-turbo
 pkgname=${_pkgname}-git
-pkgver=3.2.0.r16.52da6095
+pkgver=3.2.2.r2.a09e1684
 pkgrel=1
 pkgdesc="JPEG image codec with accelerated baseline compression and decompression (git, CS-PGO + LTO + BOLT)"
 url="https://libjpeg-turbo.org/"
@@ -67,6 +77,7 @@ provides=(
 )
 
 conflicts=('libjpeg-turbo')
+replaces=('libjpeg-turbo')
 
 source=(
   "git+https://github.com/libjpeg-turbo/libjpeg-turbo.git"
@@ -81,8 +92,63 @@ sha256sums=('SKIP' 'SKIP')
 #             explicitly and safely in package() instead.
 options=('!lto' '!debug' '!strip')
 
+# =============================================================================
+# ABI contract (what the rest of the system was linked against)
+# =============================================================================
+# Arch's libjpeg-turbo (and hence every dependent package) links against:
+#   libjpeg.so.8       (WITH_JPEG8=1; JPEG_LIB_VERSION=80; LIBJPEG_8.0 nodes)
+#   libturbojpeg.so.0 (TURBOJPEG_SO_VERSION 0.5.0)
+# If upstream ever changes the emulation default or an option is mistyped,
+# _assert_abi() stops the build BEFORE a broken library is installed.
+_abi_expected=(
+  'libjpeg.so.8'
+  'libturbojpeg.so.0'
+)
+# Symbol-version contract for the libjpeg.so.8 emulation ABI.  What actually
+# matters for consumers is that the exported jpeg_* FUNCTIONS are bound to the
+# LIBJPEG_8.0 version node (they appear as 'symbol@@LIBJPEG_8.0' in
+# .dynsym).  The upstream map also defines a LIBJPEGTURBO_8.0 node, but for
+# v8 emulation that node binds NO symbols at all (its global list is empty -
+# jpeg_mem_src/jpeg_mem_dest are v6b/v7-only extensions): under bfd it
+# survives only as a zero-size ABS sentinel in .dynsym; under lld (which the
+# llvm-ultimate toolchain uses) the empty node is dropped entirely.  Grep for
+# the bare node name is therefore linker-dependent and MUST NOT be used as
+# an ABI criterion - requiring it falsely rejects perfectly correct lld
+# builds.  The correct, linker-independent criteria are @@LIBJPEG_8.0-bound
+# functions plus the presence of unversioned jpeg_mem_src/jpeg_mem_dest
+# (upstream's own v8 emulation exports them outside the node).
+_abi_version_nodes=(
+  'LIBJPEG_8.0'
+)
+# Minimum set of jpeg_* API symbols every libjpeg.so.8 must export, with the
+# version node they must be bound to.  Note: jpeg_create_compress /
+# jpeg_create_decompress are HEADERS-ONLY macros in jpeglib.h - the real
+# exported symbols are jpeg_CreateCompress / jpeg_CreateDecompress.  In the
+# v8 emulation the map's 'global: *' binds EVERYTHING (jpeg_mem_src and
+# jpeg_mem_dest included) to LIBJPEG_8.0; the separate unversioned
+# LIBJPEGTURBO_x.y binding for jpeg_mem_* exists only in the v6b emulation.
+_abi_required_symbols=(
+  'jpeg_CreateCompress'
+  'jpeg_CreateDecompress'
+  'jpeg_start_compress'
+  'jpeg_finish_compress'
+  'jpeg_destroy_compress'
+  'jpeg_read_header'
+  'jpeg_start_decompress'
+  'jpeg_finish_decompress'
+  'jpeg_destroy_decompress'
+  'jpeg_write_scanlines'
+  'jpeg_read_scanlines'
+  'jpeg_mem_src'
+  'jpeg_mem_dest'
+)
+# How many @@LIBJPEG_8.0-bound functions a healthy build exports (~190 for
+# 3.2.x).  A library that lost its version map entirely exports 0; a grossly
+# wrong ABI exports a handful.
+_abi_min_versioned_funcs=120
+
 pkgver() {
-  cd "${srcdir}/${_pkgname}"
+  cd "${srcdir}/${_pkgname}" || return 1
   git describe --long --tags --abbrev=8 2>/dev/null | sed 's/^v//;s/\([^-]*-\)g/r\1/;s/-/./g' \
     || printf '3.1.4.1.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=8 HEAD)"
 }
@@ -138,6 +204,146 @@ _find_libs() {
        -printf '%p\n' | sort
 }
 
+# _soname_of <file> : print the ELF SONAME of a library file
+_soname_of() {
+  "$READELF" -d "$1" 2>/dev/null \
+    | sed -n 's/.*SONAME.*\[\(.*\)\].*/\1/p' | head -n1
+}
+
+# _assert_abi <builddir> <context>
+# Fail the build loudly if the produced libraries do not match the distro ABI.
+# Catches in one place everything that silently changes the SONAME:
+#   * WITH_JPEG8 lost (typo, cache residue, upstream default change)
+#   * SO_MAJOR_VERSION/SO_MINOR_VERSION redefined via a stale CMake cache
+#   * a versioned-symbol map not applied (LIBJPEG_8.0 nodes missing)
+#   * BOLT corrupting the dynamic section of a rewritten library
+_assert_abi() {
+  local builddir="$1" context="$2"
+  local -A seen=()
+  local f soname
+
+  for soname in "${_abi_expected[@]}"; do
+    seen["$soname"]=0
+  done
+
+  for f in $(_find_libs "$builddir"); do
+    soname="$(_soname_of "$f")"
+    [[ -n "$soname" ]] || {
+      echo "Error: [$context] $f has no SONAME" >&2
+      return 1
+    }
+    if [[ -n "${seen["$soname"]+x}" ]]; then
+      seen["$soname"]=$(( ${seen["$soname"]} + 1 ))
+    fi
+  done
+
+  local s
+  for s in "${!seen[@]}"; do
+    (( ${seen["$s"]} >= 1 )) || {
+      echo "Error: [$context] expected $s but the build did not produce it." >&2
+      echo "       WITH_JPEG8 dropped or an SO version changed upstream?" >&2
+      echo "       Produced: $(cd "$builddir" && printf '%s ' libjpeg* libturbojpeg* 2>/dev/null)" >&2
+      return 1
+    }
+  done
+
+  # Version-node verification, linker-independent form.
+  # Consumers reference jpeg_*@LIBJPEG_8.0; what matters is that exported
+  # jpeg_* FUNCTIONS are BOUND to the LIBJPEG_8.0 node ('name@@LIBJPEG_8.0'
+  # rows in .dynsym), NOT that the bare node string appears somewhere.
+  # (An empty node like LIBJPEGTURBO_8.0 is emitted as a sentinel only by
+  # bfd and is dropped by lld, so its presence is NOT ABI-relevant.)
+  local jpeg_lib
+  jpeg_lib="$(find "$builddir" -maxdepth 1 -name 'libjpeg.so.*' ! -name '*.bolt' -type f | head -n1)"
+  if [[ -n "$jpeg_lib" ]]; then
+    local dynsyms
+    dynsyms="$("$READELF" --dyn-syms --wide "$jpeg_lib" 2>/dev/null)"
+
+    # 1. enough @@LIBJPEG_8.0-bound functions exist
+    local nbound
+    nbound="$(grep -c 'FUNC.*@@LIBJPEG_8\.0' <<<"$dynsyms")"
+    if (( nbound < _abi_min_versioned_funcs )); then
+      echo "Error: [$context] $jpeg_lib has only ${nbound} functions bound to @@LIBJPEG_8.0 (need >= ${_abi_min_versioned_funcs})." >&2
+      echo "       The versioned-symbol map was not applied (or WITH_JPEG8 is off)." >&2
+      return 1
+    fi
+
+    # 2. every required API symbol is present AND bound to the LIBJPEG_8.0
+    #    node ('sym@@LIBJPEG_8.0').  In v8 emulation 'global: *' binds all
+    #    exported functions, jpeg_mem_src/jpeg_mem_dest included.
+    local sym
+    for sym in "${_abi_required_symbols[@]}"; do
+      if ! grep -q " ${sym}@@LIBJPEG_8\.0$" <<<"$dynsyms"; then
+        echo "Error: [$context] $jpeg_lib does not export ${sym}@@LIBJPEG_8.0" >&2
+        return 1
+      fi
+    done
+
+    # 3. the node itself must be defined in .gnu.version_d (readelf -V),
+    #    which lld and bfd both emit.
+    if ! "$READELF" -V "$jpeg_lib" 2>/dev/null | grep -q 'Name: LIBJPEG_8\.0'; then
+      echo "Error: [$context] $jpeg_lib does not define the LIBJPEG_8.0 version node" >&2
+      return 1
+    fi
+  fi
+
+  echo "  -> [$context] ABI check passed (${_abi_expected[*]}, ${nbound} @@LIBJPEG_8.0 funcs)"
+  return 0
+}
+
+# Loader-acceptance probe: link a tiny program against the freshly built
+# library and RUN it.  This is the strongest possible check short of a full
+# install: if the dynamic linker would refuse to load the library (bad SONAME,
+# broken version nodes after BOLT, corrupted dynamic section), this fails here.
+_probe_abi_link() {
+  local builddir="$1" context="$2"
+  local abs; abs="$(cd "$builddir" 2>/dev/null && pwd)" || return 1
+  local out="${abs}/.abi-probe"
+
+  cat > "${abs}/.abi-probe.c" <<'PROBE_EOF'
+#include <stdio.h>
+#include <stddef.h>
+#include <jpeglib.h>
+#include <turbojpeg.h>
+
+#if JPEG_LIB_VERSION != 80
+#error "wrong headers: this probe must be compiled against the v8 emulation"
+#endif
+
+int main(void)
+{
+  /* v8-emulation struct ABI: these fields only exist when JPEG_LIB_VERSION >= 80 */
+  printf("JPEG_LIB_VERSION=%d compress=%zu decompress=%zu\n",
+         JPEG_LIB_VERSION,
+         sizeof(struct jpeg_compress_struct),
+         sizeof(struct jpeg_decompress_struct));
+  /* touch a TurboJPEG 3 API so the dynamic linker resolves versioned symbols */
+  tjhandle h = tj3Init(TJINIT_COMPRESS);
+  if (h) tj3Destroy(h);
+  printf("turbojpeg API ok\n");
+  return 0;
+}
+PROBE_EOF
+
+  "$CC" -std=gnu17 -O0 \
+    -I"${abs}" -I"${srcdir}/${_pkgname}/src" \
+    "${abs}/.abi-probe.c" \
+    -L"${abs}" -Wl,-rpath,"${abs}" \
+    -ljpeg -lturbojpeg -lm -o "$out" || {
+      echo "Error: [$context] ABI probe failed to COMPILE/LINK against $builddir" >&2
+      return 1
+    }
+
+  ( export LD_LIBRARY_PATH="${abs}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    "$out" ) || {
+      echo "Error: [$context] ABI probe failed to RUN against $builddir" >&2
+      echo "       The loader would reject these libraries - do not package them." >&2
+      return 1
+    }
+  echo "  -> [$context] loader probe passed"
+  return 0
+}
+
 _verify_expected_sonames() {
   local libdir="$1"
   local -A expected=( [libjpeg.so]=8 [libturbojpeg.so]=0 )
@@ -152,8 +358,7 @@ _verify_expected_sonames() {
     target="$(readlink -f "$link")"
     [[ -f "$target" ]] || { echo "Error: cannot resolve $link" >&2; return 1; }
 
-    actual="$("$READELF" -d "$target" 2>/dev/null \
-              | sed -n 's/.*SONAME.*\[\(.*\)\].*/\1/p' | head -n1)"
+    actual="$(_soname_of "$target")"
     [[ "$actual" == "$soname" ]] || {
       echo "Error: SONAME mismatch $target: want $soname got ${actual:-<none>}" >&2
       return 1
@@ -188,6 +393,13 @@ _cmake_common_options=(
 # CFLAGS / CXXFLAGS / LDFLAGS from makepkg.conf are passed through untouched and
 # the stage-specific flags are appended.  Nothing here overrides the user's
 # -march / -O choices.
+#
+# NOTE: every stage uses a FRESH build directory (rm -rf first).  This is not
+# just hygiene: upstream CMakeLists.txt caches SO_MAJOR_VERSION /
+# SO_MINOR_VERSION in the CMake cache, and the FORCE_SO_VERSION reset only
+# triggers when WITH_JPEG8 changes BETWEEN configure runs in the SAME cache.
+# Reusing a directory configured once without -DWITH_JPEG8=ON would happily
+# re-emit libjpeg.so.62 into a package that promises libjpeg.so.8.
 _configure_build() {
   local builddir="$1" buildtype="$2" cflags_extra="$3" ldflags_extra="$4"
   rm -rf "$builddir"
@@ -211,7 +423,7 @@ _configure_build() {
 # The workload is written to $srcdir by prepare(); see jpeg_pgo_workload.c.
 _build_workload() {
   local builddir="$1" outpath="$2"
-  local abs; abs="$(cd "$builddir" && pwd)"
+  local abs; abs="$(cd "$builddir" 2>/dev/null && pwd)" || return 1
   echo "  -> building workload helper"
   # Deliberately NOT instrumented and NOT PGO-built: the helper is a driver,
   # we only care about profiling the library it calls into.
@@ -231,7 +443,7 @@ _build_workload() {
 # code that the synthetic driver cannot reach through the public API.
 _run_training() {
   local builddir="$1" helper="$2" libpath="$3" scale="${4:-1}"
-  local abs; abs="$(cd "$builddir" && pwd)"
+  local abs; abs="$(cd "$builddir" 2>/dev/null && pwd)" || return 1
 
   echo "  -> training: synthetic workload (scale=${scale})"
   (
@@ -302,7 +514,7 @@ _bolt_common_opts=(
 )
 
 prepare() {
-  cd "${srcdir}/${_pkgname}"
+  cd "${srcdir}/${_pkgname}" || return 1
 
   # Submodules (src/spng, src/md5) are required by the test suite.
   git submodule update --init --recursive --depth 1 || true
@@ -312,14 +524,21 @@ prepare() {
   # rather than silently produce an unpatched package.
   patch -Np1 -i "${srcdir}/ms178-1.patch"
 
-  cd "${srcdir}"
+  # Fail BEFORE building if upstream ever drops the jpeg8 emulation switch.
+  grep -q 'option(WITH_JPEG8' CMakeLists.txt || {
+    echo "Error: WITH_JPEG8 option no longer exists upstream." >&2
+    echo "       This PKGBUILD must be reworked before packaging a non-v8 ABI." >&2
+    return 1
+  }
+
+  cd "${srcdir}" || return 1
   _create_pgo_workload_source
 }
 
 build() {
   _setup_toolchain || return 1
 
-  local abs_srcdir; abs_srcdir="$(cd "${srcdir}" && pwd)"
+  local abs_srcdir; abs_srcdir="$(cd "${srcdir}" 2>/dev/null && pwd)" || return 1
   local pgo_dir="${abs_srcdir}/pgo"
   local cs_dir="${abs_srcdir}/cspgo"
   local bolt_prof="${abs_srcdir}/bolt-prof"
@@ -360,11 +579,15 @@ build() {
     "-fprofile-generate=${pgo_dir}"
   cmake --build build-pgo
 
+  # First ABI gate: the emulation switch must have produced v8 SONAMEs BEFORE
+  # we spend an hour training profiles against the wrong library.
+  _assert_abi "$(cd build-pgo 2>/dev/null && pwd)" "stage1 configure" || return 1
+
   local helper1="${abs_srcdir}/workload-s1"
   _build_workload build-pgo "$helper1"
 
   export LLVM_PROFILE_FILE="${pgo_dir}/%m-%p.profraw"
-  _run_training build-pgo "$helper1" "$(cd build-pgo && pwd)" 2 || return 1
+  _run_training build-pgo "$helper1" "$(cd build-pgo 2>/dev/null && pwd)" 2 || return 1
   unset LLVM_PROFILE_FILE
 
   _count_profraw "$pgo_dir" "Stage 1" || { echo "Error: no stage-1 profiles" >&2; return 1; }
@@ -377,11 +600,13 @@ build() {
     "-fprofile-use=${abs_srcdir}/standard.profdata -fcs-profile-generate=${cs_dir}"
   cmake --build build-cs
 
+  _assert_abi "$(cd build-cs 2>/dev/null && pwd)" "stage2 configure" || return 1
+
   local helper2="${abs_srcdir}/workload-s2"
   _build_workload build-cs "$helper2"
 
   export LLVM_PROFILE_FILE="${cs_dir}/%m-%p.profraw"
-  _run_training build-cs "$helper2" "$(cd build-cs && pwd)" 2 || return 1
+  _run_training build-cs "$helper2" "$(cd build-cs 2>/dev/null && pwd)" 2 || return 1
   unset LLVM_PROFILE_FILE
 
   _count_profraw "$cs_dir" "Stage 2" || { echo "Error: no stage-2 profiles" >&2; return 1; }
@@ -400,9 +625,12 @@ build() {
   cmake --build build-final
 
   local -a libs
-  mapfile -t libs < <(_find_libs "$(cd build-final && pwd)")
+  mapfile -t libs < <(_find_libs "$(cd build-final 2>/dev/null && pwd)")
   (( ${#libs[@]} )) || { echo "Error: no shared libraries found in build-final" >&2; return 1; }
   echo "  -> libraries discovered:"; printf '       %s\n' "${libs[@]}"
+
+  # Second ABI gate: the final PGO/LTO library must still be v8.
+  _assert_abi "$(cd build-final 2>/dev/null && pwd)" "stage3 final" || return 1
 
   # Sanity: the relocations BOLT needs must actually be present.
   local l
@@ -426,10 +654,10 @@ build() {
       --instrumentation-file="${bolt_prof}/${base}.fdata" \
       --instrumentation-file-append-pid
     # Provide the SONAME symlink the loader will actually look for.
-    soname="$("$READELF" -d "$l" | sed -n 's/.*SONAME.*\[\(.*\)\].*/\1/p' | head -n1)"
+    soname="$(_soname_of "$l")"
     [[ -n "$soname" && "$soname" != "$base" ]] && ln -sf "$base" "${bolt_inst}/${soname}"
   done
-  echo "  -> instrumented $(ls -1 "${bolt_inst}"/*.so.* 2>/dev/null | wc -l) library file(s)"
+  echo "  -> instrumented $(find "${bolt_inst}" -maxdepth 1 -name '*.so.*' 2>/dev/null | wc -l) library file(s)"
 
   local helper3="${abs_srcdir}/workload-bolt"
   _build_workload build-final "$helper3"
@@ -463,14 +691,22 @@ build() {
     fi
   done
 
+  # Third ABI gate: BOLT rewrote the dynamic section of these libraries; make
+  # sure the SONAMEs and version nodes survived the rewrite.
+  _assert_abi "$(cd build-final 2>/dev/null && pwd)" "post-BOLT" || return 1
+
   # ---------------------------------------------------------------------------
   echo "=== Stage 6/6: verification against the final artefacts ==="
   local helperv="${abs_srcdir}/workload-verify"
   _build_workload build-final "$helperv"
   (
-    export LD_LIBRARY_PATH="$(cd build-final && pwd)${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    local final_dir; final_dir="$(cd build-final 2>/dev/null && pwd)"
+    export LD_LIBRARY_PATH="${final_dir}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     "$helperv" 1
   ) || { echo "Error: verification workload failed on the BOLTed libraries" >&2; return 1; }
+
+  # Strongest gate: compile, link AND execute against the final libraries.
+  _probe_abi_link build-final "final verification" || return 1
 
   echo "=== build complete ==="
 }
@@ -479,6 +715,11 @@ check() {
   _setup_toolchain || return 1
   # Full upstream suite against the final (PGO+ThinLTO+BOLT) libraries.
   ctest --test-dir build-final -j"$(nproc)" --output-on-failure
+
+  # Re-run the ABI gates in check() so `makepkg -Ccr` revalidates them even
+  # when the packaged tree was built in a previous invocation.
+  _assert_abi "$(cd build-final 2>/dev/null && pwd)" "check" || return 1
+  _probe_abi_link build-final "check" || return 1
 }
 
 package() {
@@ -490,6 +731,9 @@ package() {
   install -vDm644 "${_pkgname}/src/jpegint.h" "${pkgdir}/usr/include/jpegint.h"
 
   _verify_expected_sonames "${pkgdir}/usr/lib"
+  # Final gate in the packaging step proper.
+  _assert_abi "${pkgdir}/usr/lib" "package" || return 1
+  _probe_abi_link build-final "package (build tree)" || return 1
 
   # Strip explicitly with llvm-strip.  We keep .text/.rodata intact and only
   # drop debug + symbol tables; using --strip-unneeded rather than a blanket
@@ -504,13 +748,33 @@ package() {
   done < <(find "${pkgdir}/usr/bin" -type f -print0)
 
   # Post-strip sanity: the libraries must still load and resolve.
+  # Use the SONAMEs discovered from the build, never hardcoded names.
   local lib
-  for lib in "${pkgdir}"/usr/lib/libjpeg.so.8.* "${pkgdir}"/usr/lib/libturbojpeg.so.0.*; do
+  for lib in "${pkgdir}"/usr/lib/libjpeg.so.* "${pkgdir}"/usr/lib/libturbojpeg.so.*; do
     [[ -f "$lib" ]] || continue
     "$READELF" -d "$lib" >/dev/null || {
       echo "Error: $lib is malformed after strip" >&2; return 1; }
   done
-  echo "  -> post-strip ELF validation passed"
+  # Stripping can (rarely) drop the version nodes; re-check the whole ABI
+  # contract on the installed, stripped artefacts.
+  _assert_abi "${pkgdir}/usr/lib" "post-strip" || return 1
+
+  # Post-strip loader probe: run the real binary the loader will actually use,
+  # via the installed tree, not the build tree.
+  _probe_abi_installed() {
+    local probe="${srcdir}/.abi-probe-installed"
+    # The probe must be compiled against the INSTALLED headers (from
+    # $pkgdir), not the build-tree ones, and must link+run against the
+    # INSTALLED, stripped libraries via $pkgdir.
+    "$CC" -std=gnu17 -O0 \
+      -I"${pkgdir}/usr/include" \
+      "${srcdir}/build-final/.abi-probe.c" \
+      -L"${pkgdir}/usr/lib" -Wl,-rpath,"${pkgdir}/usr/lib" \
+      -ljpeg -lturbojpeg -lm -o "$probe" || return 1
+    "$probe" >/dev/null || return 1
+  }
+  _probe_abi_installed || { echo "Error: installed-library probe failed" >&2; return 1; }
+  echo "  -> post-strip ELF + loader validation passed"
 
   install -vDm644 "${_pkgname}/LICENSE.md" -t "${pkgdir}/usr/share/licenses/${pkgname}/"
   install -vDm644 "${_pkgname}/README.ijg" -t "${pkgdir}/usr/share/licenses/${pkgname}/"
