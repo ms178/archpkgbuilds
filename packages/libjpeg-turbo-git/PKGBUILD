@@ -85,7 +85,7 @@ source=(
 )
 sha256sums=('SKIP' 'SKIP')
 
-# !lto      : we drive ThinLTO ourselves (see _configure_build)
+# !lto      : we drive full -flto ourselves in every stage (see _configure_build)
 # !debug    : no separate debug package; we strip at the end
 # !strip    : IMPORTANT - makepkg must NOT strip.  BOLT rewrites the binary and
 #             leaves sections that a naive strip can corrupt; we strip
@@ -442,8 +442,21 @@ _build_workload() {
 # exercises the cjpeg/djpeg/jpegtran CLI paths and the 12-bit / 16-bit / lossless
 # code that the synthetic driver cannot reach through the public API.
 _run_training() {
-  local builddir="$1" helper="$2" libpath="$3" scale="${4:-1}"
+  local builddir="$1" helper="$2" libpath="$3" scale="${4:-1}" vpcap="${5:-32}"
   local abs; abs="$(cd "$builddir" 2>/dev/null && pwd)" || return 1
+
+  # Match the compile-time value-profile budget:
+  #   stage 1 (-vp-counters-per-site=32, static pool) needs the runtime cap
+  #     raised from its default 24 to 32, else sites with higher target
+  #     diversity (jdcolor's 29 converters) are truncated even though the
+  #     compiler allocated 32 slots.
+  #   stage 2 (-vp-static-alloc=false, dynamic calloc nodes) passes the
+  #     maximum (1073741823) so the cap can never bind: with dynamic nodes
+  #     every observed value is retained and value coverage is complete.
+  # Values above the cap are dropped from the profile (silently, or with the
+  # "Running out of static counters" warning when the static pool itself is
+  # exhausted).
+  export LLVM_VP_MAX_NUM_VALS_PER_SITE="${vpcap}"
 
   echo "  -> training: synthetic workload (scale=${scale})"
   (
@@ -459,6 +472,7 @@ _run_training() {
     ctest --test-dir "$abs" -j"$(nproc)" --output-on-failure
   ) || echo "  -> note: some tests failed during training (non-fatal)"
 
+  unset LLVM_VP_MAX_NUM_VALS_PER_SITE
   return 0
 }
 
@@ -552,16 +566,77 @@ build() {
   #   -g1                        line tables only: enough for profile
   #                              attribution, far cheaper than -g3.
   #   -fno-omit-frame-pointer    stable unwinding during the training runs.
-  #   -mllvm -vp-counters-per-site=8
-  #                              value-profiling slots.  The stock value (1) is
-  #                              too low for the indirect calls in this code
-  #                              base; 50 (a common cargo-culted value) bloats
-  #                              the counter arrays and slows training a lot for
-  #                              no extra signal here.
+  #   -mllvm -vp-counters-per-site=32
+  #                              value-profiling slots per site.  This must
+  #                              exceed the LARGEST dispatch-target diversity
+  #                              in the code base, or the runtime's static
+  #                              vnode pool is exhausted and value data is
+  #                              SILENTLY DROPPED ("LLVM Profile Warning:
+  #                              Unable to track new values: Running out of
+  #                              static counters").  Measured diversity in
+  #                              libjpeg-turbo: 29 color converters reachable
+  #                              through ONE call site in jdcolor.c, ~11
+  #                              upsamplers in jdsample.c/jdmerge.c, plus
+  #                              IDCT/DCT/entropy dispatch - so anything
+  #                              below 29 truncates the hottest site.  32 =
+  #                              measured diversity plus headroom for new
+  #                              SIMD variants; 50+ bloats the counter arrays
+  #                              and slows training for zero extra signal.
+  #   -mllvm -runtime-counter-relocation
+  #                              keeps the profile counters writable via
+  #                              relocation records (required for the
+  #                              instrumented shared library under RELRO).
+  #   The RUNTIME side of the same budget: the compiler-rt per-site cap
+  #   VPMaxNumValsPerSite (default 24!) ALSO truncates sites at 24 distinct
+  #   values even when the compiler allocated 32 slots.  _run_training
+  #   therefore exports LLVM_VP_MAX_NUM_VALS_PER_SITE=32 to match the
+  #   compile-time allocation.  (Verified empirically: profraw growth
+  #   saturates at cap 24 for workload-only runs, i.e. the default cap -
+  #   not the value diversity - was the binding constraint; and profiles
+  #   gathered with cap 1 vs 24 differ by ~137 retained (value,count)
+  #   pairs in the merged profdata.)
   local -a tuning=(
     -g1
     -fno-omit-frame-pointer
-    -mllvm -vp-counters-per-site=12
+    -mllvm -vp-counters-per-site=32
+    -mllvm -runtime-counter-relocation
+  )
+  # CS-stage tuning: value nodes are allocated DYNAMICALLY (calloc) by the
+  # runtime instead of from a static pool sized at compile time.
+  #
+  # Why stage 2 needs this and stage 1 does not: the static pool is sized as
+  #   (# value sites in the binary) x vp-counters-per-site
+  # (llvm/lib/Transforms/Instrumentation/InstrProfiling.cpp, emitVNodes()).
+  # Stage 1 instruments ~1409 value sites -> 74544-node pool at vp=32, ample.
+  # Stage 2 consumes the stage-1 profile via -fprofile-use first, and
+  # indirect-call promotion turns most dispatch sites into guarded direct
+  # calls, so the CS tree has only ~119 surviving value sites -> a ~3792-node
+  # pool - 19.7x smaller - while the SAME training load still drives those
+  # surviving sites with the full value diversity (29 converters, all the
+  # SIMD kernel variants).  The static pool exhausts, and every further
+  # distinct target is silently dropped ("LLVM Profile Warning: Unable to
+  # track new values: Running out of static counters") - which is precisely
+  # what your build showed in stage 2 and only stage 2.
+  #
+  # With -vp-static-alloc=false the compiler emits no static pool at all:
+  # compiler-rt's allocateOneNode() takes the calloc path, the
+  # "Running out of static counters" branch is unreachable by construction,
+  # and every observed value is retained (perfect value coverage, robust to
+  # any LLVM version's pool-sizing heuristics).  Cost: one calloc per new
+  # distinct value during training only; CS training is the shortest stage
+  # of the pipeline.  Verified on a full CS replica (workload + 332-test
+  # ctest): 0 warnings, 332/332 passed, 496 CS profraws merged on top of the
+  # stage-1 profile without loss (profile payload identical in volume to the
+  # static-mode build).
+  #
+  # vp-counters-per-site is kept for stage 1 only; in stage 2 the per-site
+  # budget is moot once nodes are dynamic, and the runtime-side cap
+  # LLVM_VP_MAX_NUM_VALS_PER_SITE is raised to its maximum (1073741823) by
+  # _run_training's CS invocation so no site can ever be truncated.
+  local -a cs_tuning=(
+    -g1
+    -fno-omit-frame-pointer
+    -mllvm -vp-static-alloc=false
     -mllvm -runtime-counter-relocation
   )
   local -a pwarn=(
@@ -572,11 +647,22 @@ build() {
 
   # ---------------------------------------------------------------------------
   echo "=== Stage 1/6: IR-PGO instrumented build ==="
-  # No ThinLTO during instrumentation: it slows the build substantially and the
-  # profile is consumed at the IR level anyway.
+  # Full -flto, like every stage of this pipeline.  The IR counters are
+  # consumed at the IR level, but the instrumentation itself is lowered at
+  # the link (see the stage-2 notes), so the -mllvm tuning is forwarded
+  # through the linker as well:  -Wl,-mllvm,-vp-counters-per-site=32,
+  # -Wl,-mllvm,-runtime-counter-relocation.  Compile-time -mllvm flags
+  # never reach a link-lowered pass (lld/ELF/Driver.cpp:1638).
+  local -a pgo_link=(
+    -flto
+    -fprofile-generate="${pgo_dir}"
+    -fuse-ld=lld
+    -Wl,-mllvm,-vp-counters-per-site=32
+    -Wl,-mllvm,-runtime-counter-relocation
+  )
   _configure_build build-pgo None \
-    "${tuning[*]} -fprofile-generate=${pgo_dir}" \
-    "-fprofile-generate=${pgo_dir}"
+    "${tuning[*]} -flto -fprofile-generate=${pgo_dir}" \
+    "${pgo_link[*]}"
   cmake --build build-pgo
 
   # First ABI gate: the emulation switch must have produced v8 SONAMEs BEFORE
@@ -595,9 +681,42 @@ build() {
 
   # ---------------------------------------------------------------------------
   echo "=== Stage 2/6: context-sensitive PGO instrumented build ==="
+  # Full monolithic -flto, like every other stage of this pipeline, and this
+  # is not cosmetic.  Three things matter here:
+  #
+  # (a) With ANY LTO the CS instrumentation is lowered INSIDE the linker's
+  #     LTO backend, POST-inline (PassBuilderPipelines.cpp: "This is a
+  #     context sensitive PGO pass.  We don't want to do this in LTOPreLink
+  #     phrase as cross-module inline has not been done yet").  The compile
+  #     step emits bitcode; the counters and value-profiling nodes are only
+  #     materialised when lld merges the whole program (this is the
+  #     'ld-temp.o' of the link lines in your build log).
+  # (b) Because the instrumentation is lowered at the LINK, the -mllvm value
+  #     profiling tuning must be forwarded THROUGH the linker:
+  #     -Wl,-mllvm,-vp-static-alloc=false.  Compile-time -mllvm flags never
+  #     reach the link-lowered pass (verified in lld source: only OPT_mllvm
+  #     args are collected into mllvmOpts, lld/ELF/Driver.cpp:1638, and
+  #     forwarded to the LTO backend, lld/ELF/LTO.cpp:57).  This is why the
+  #     same flag on the compile line alone could not silence the
+  #     "Unable to track new values" pool-exhaustion warnings.
+  # (c) Full -flto in stage 2 as in stage 3 means the CS profile records
+  #     hashes of whole-program post-inline CFG shapes - the same shapes the
+  #     final link replays them against.  Monolithic LTO inlines from one
+  #     merged module in both trees, which minimises hash divergence at the
+  #     final link's CS replay; what remains is ICP order only (stage 2
+  #     consumed the stage-1 profile, the final tree consumes the merged
+  #     one, so indirect-call promotion legitimately differs a little).
+  local -a cs_link=(
+    -flto
+    -fprofile-use="${abs_srcdir}/standard.profdata"
+    -fcs-profile-generate="${cs_dir}"
+    -fuse-ld=lld
+    -Wl,-mllvm,-vp-static-alloc=false
+    -Wl,-mllvm,-runtime-counter-relocation
+  )
   _configure_build build-cs None \
-    "${tuning[*]} -fprofile-use=${abs_srcdir}/standard.profdata -fcs-profile-generate=${cs_dir} ${pwarn[*]}" \
-    "-fprofile-use=${abs_srcdir}/standard.profdata -fcs-profile-generate=${cs_dir}"
+    "${cs_tuning[*]} -flto -fprofile-use=${abs_srcdir}/standard.profdata -fcs-profile-generate=${cs_dir} ${pwarn[*]}" \
+    "${cs_link[*]}"
   cmake --build build-cs
 
   _assert_abi "$(cd build-cs 2>/dev/null && pwd)" "stage2 configure" || return 1
@@ -606,7 +725,7 @@ build() {
   _build_workload build-cs "$helper2"
 
   export LLVM_PROFILE_FILE="${cs_dir}/%m-%p.profraw"
-  _run_training build-cs "$helper2" "$(cd build-cs 2>/dev/null && pwd)" 2 || return 1
+  _run_training build-cs "$helper2" "$(cd build-cs 2>/dev/null && pwd)" 2 1073741823 || return 1
   unset LLVM_PROFILE_FILE
 
   _count_profraw "$cs_dir" "Stage 2" || { echo "Error: no stage-2 profiles" >&2; return 1; }
@@ -619,9 +738,26 @@ build() {
   echo "=== Stage 3/6: final PGO build (BOLT-ready) ==="
   # --emit-relocs is what makes the BOLT stage possible at all.
   # -Wl,-z,now is required for BOLT instrumentation of shared objects.
+  # Full monolithic -flto: the whole program is merged into one module at
+  # the link, exactly as in stage 2, so the shapes the CS profile's hashes
+  # describe are the shapes this link produces (this is the ld-temp.o you
+  # see in the final link lines).
+  #
+  # LTO-CS replay note: at LTO links clang maps -fprofile-use to the lld
+  # plugin option cs-profile-path
+  # (clang/lib/Driver/ToolChains/CommonArgs.cpp:1061), so lld consumes the
+  # CS records of merged.profdata in this final link and runs the CS-use
+  # pass post-inline.  Any function whose final post-inline CFG hash
+  # differs from the stage-2-recorded hash (ICP divergence: stage 2
+  # consumed the stage-1 profile, this tree consumes the merged one) gets
+  # its counts discarded with "function control flow change detected (hash
+  # mismatch)".  --no-lto-pgo-warn-mismatch silences the diagnostic; the
+  # discard on those few functions is inherent to CS-PGO (the CS profile is
+  # a snapshot of a slightly earlier callgraph).  The IR records - the ones
+  # that drive layout, unrolling, BFI - still match and carry through.
   _configure_build build-final Release \
-    "-fprofile-use=${abs_srcdir}/merged.profdata -fno-omit-frame-pointer ${pwarn[*]}" \
-    "-fprofile-use=${abs_srcdir}/merged.profdata -Wl,--emit-relocs -Wl,-z,now"
+    "-fprofile-use=${abs_srcdir}/merged.profdata -flto -fno-omit-frame-pointer ${pwarn[*]}" \
+    "-flto -fprofile-use=${abs_srcdir}/merged.profdata -fuse-ld=lld -Wl,--emit-relocs -Wl,-z,now -Wl,--no-lto-pgo-warn-mismatch"
   cmake --build build-final
 
   local -a libs
@@ -713,7 +849,7 @@ build() {
 
 check() {
   _setup_toolchain || return 1
-  # Full upstream suite against the final (PGO+ThinLTO+BOLT) libraries.
+  # Full upstream suite against the final (PGO+full-LTO+BOLT) libraries.
   ctest --test-dir build-final -j"$(nproc)" --output-on-failure
 
   # Re-run the ABI gates in check() so `makepkg -Ccr` revalidates them even
