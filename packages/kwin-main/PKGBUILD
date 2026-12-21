@@ -6,7 +6,7 @@
 pkgname=kwin
 pkgver=6.8.4
 _dirver=$(echo $pkgver | cut -d. -f1-3)
-pkgrel=3.2
+pkgrel=4.1
 pkgdesc='An easy to use, but flexible, Wayland compositor (GCC PGO, CachyOS-tuned)'
 arch=(x86_64)
 url='https://kde.org/plasma-desktop/'
@@ -227,6 +227,43 @@ _smoke_system_kwin() {
   fi
 }
 
+# Safely tear down a temporary XDG_RUNTIME_DIR created for dbus-run-session.
+# xdg-document-portal (and occasionally gvfs) can leave a FUSE mount at
+# <runtime-dir>/doc (or <runtime-dir>/rN/doc) after dbus-run-session exits,
+# which makes plain `rm -rf` fail with "Is a directory" (EISDIR) and abort
+# makepkg under `set -e`.
+_cleanup_runtime_dir() {
+  local _dir="$1" _real _mp _d
+  [[ -d "$_dir" ]] || return 0
+  _real="$(realpath -m -- "$_dir" 2>/dev/null || printf '%s' "$_dir")"
+
+  if command -v findmnt >/dev/null 2>&1; then
+    while IFS= read -r _mp; do
+      [[ -n "$_mp" ]] || continue
+      if command -v fusermount3 >/dev/null 2>&1; then
+        fusermount3 -uz "$_mp" 2>/dev/null || umount -l "$_mp" 2>/dev/null || true
+      elif command -v fusermount >/dev/null 2>&1; then
+        fusermount -uz "$_mp" 2>/dev/null || umount -l "$_mp" 2>/dev/null || true
+      else
+        umount -l "$_mp" 2>/dev/null || true
+      fi
+    done < <(findmnt -rn -o TARGET 2>/dev/null \
+             | awk -v p="$_real" '$0 == p || index($0, p "/") == 1' \
+             | sort -r || true)
+  fi
+
+  if ! rm -rf -- "$_dir" 2>/dev/null; then
+    while IFS= read -r _d; do
+      [[ -n "$_d" ]] || continue
+      fusermount3 -uz "$_d" 2>/dev/null \
+        || fusermount -uz "$_d" 2>/dev/null \
+        || umount -l "$_d" 2>/dev/null || true
+    done < <(find "$_dir" -maxdepth 2 -type d \( -name doc -o -name gvfs \) 2>/dev/null || true)
+    rm -rf -- "$_dir" 2>/dev/null \
+      || warning "[CLEANUP] could not fully remove $_dir (active FUSE mount?); build continues"
+  fi
+}
+
 # Invoke cmake. The user's CFLAGS/CXXFLAGS/LDFLAGS from /etc/makepkg.conf
 # are preserved untouched. Our PGO-only flags are *appended*. CPPFLAGS is
 # prepended into CFLAGS/CXXFLAGS because cmake silently drops CPPFLAGS
@@ -272,19 +309,14 @@ _run_cmake() {
 #     errors into journalctl.
 #   * XDG_RUNTIME_DIR points at a fresh per-invocation tmpdir so the
 #     nested KWin instances don't see your live wayland-0 / pipewire-0 /
-#     Pulse / X11 sockets.
-#   * DISPLAY / WAYLAND_DISPLAY / XAUTHORITY are UNSET — without this, Qt
-#     platform plugins from forked test helpers try to connect to the
-#     live desktop (which is what produced the "could not connect to
-#     display :9" kcminit spam in your log).
-#   * KWIN_DRM_DEVICES=/dev/dri/renderD128 is NOT set; leaving it empty
-#     makes DRM-backend tests self-skip instead of crashing against the
-#     already-mastered GPU. The integration tests we care about use
-#     VirtualBackend, not DRM.
-#   * Tests that require exclusive hardware (Drm*/Libinput*/Udev* backends)
-#     are excluded via -E — they cannot run safely inside an active
-#     desktop session and they don't add useful profile coverage for
-#     the Wayland/Virtual path we're tuning anyway.
+#     Pulse / X11 sockets. Cleaned via _cleanup_runtime_dir() so leftover
+#     xdg-document-portal FUSE mounts (doc/) never break rm -rf.
+#   * DISPLAY / WAYLAND_DISPLAY / XAUTHORITY / DBUS_SESSION_BUS_ADDRESS
+#     are UNSET — without this, Qt platform plugins or helpers from forked
+#     tests can attach to the live desktop.
+#   * KWIN_DRM_DEVICES is left empty so DRM-backend tests self-skip instead
+#     of crashing against the already-mastered GPU.
+#   * Hardware-exclusive backends are excluded via -E.
 #   * QT_LOGGING_RULES silences the per-test Qt debug flood.
 _kwin_workload() {
   local _build="$1" _log_tag="$2"
@@ -294,9 +326,12 @@ _kwin_workload() {
   chmod 700 "$_rd"
   _log="${srcdir:-.}/kwin-ctest-${_log_tag}.log"
   ( cd "$_build" || exit 1
-    unset DISPLAY WAYLAND_DISPLAY XAUTHORITY
+    unset DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS \
+          XDG_ACTIVATION_TOKEN DESKTOP_STARTUP_ID
     XDG_RUNTIME_DIR="$_rd" \
     QT_QPA_PLATFORM=offscreen \
+    QT_QPA_PLATFORMTHEME="" \
+    GTK_USE_PORTAL=0 \
     QT_LOGGING_RULES='*.debug=false;*.info=false;kf.*.debug=false;qt.*.debug=false' \
     KWIN_DRM_DEVICES="" \
     KDE_FULL_SESSION="" \
@@ -307,10 +342,10 @@ _kwin_workload() {
               -j"$(nproc)" \
               -E '(Drm|drm|Libinput|libinput|Udev|udev|Glx|Vulkan)' \
           >"$_log" 2>&1 || true )
-  rm -rf "$_rd"
+  _cleanup_runtime_dir "$_rd"
   local _sum
   _sum="$(grep -E '[0-9]+% tests passed, [0-9]+ tests failed out of [0-9]+' \
-          "$_log" 2>/dev/null | tail -n1)"
+          "$_log" 2>/dev/null | tail -n1 || true)"
   if [[ -n "$_sum" ]]; then
     printf '  -> [WORKLOAD] %s\n' "$_sum"
   else
@@ -322,9 +357,7 @@ _kwin_workload() {
 # kwin_wayland executable itself. Run kwin_wayland --virtual to make sure
 # the kwin_wayland binary and the late-init code paths are profiled too.
 #
-# Same isolation as _kwin_workload(): private XDG_RUNTIME_DIR, no DISPLAY/
-# WAYLAND_DISPLAY leak from the user's live session, wrapped in its own
-# dbus-run-session so it doesn't spam the real session bus.
+# Same isolation and FUSE-safe teardown as _kwin_workload().
 _kwin_bin_workload() {
   local _bin="$1" _runs="${2:-12}"
   [[ -x "$_bin" ]] || { warning "[BIN-WORKLOAD] $_bin not executable"; return 0; }
@@ -336,9 +369,12 @@ _kwin_bin_workload() {
   _cap="$(nproc)"
   for _i in $(seq 1 "$_runs"); do
     mkdir -p "$_rd/r$_i" && chmod 700 "$_rd/r$_i"
-    ( unset DISPLAY WAYLAND_DISPLAY XAUTHORITY
+    ( unset DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS \
+            XDG_ACTIVATION_TOKEN DESKTOP_STARTUP_ID
       export XDG_RUNTIME_DIR="$_rd/r$_i"
       export QT_QPA_PLATFORM=offscreen
+      export QT_QPA_PLATFORMTHEME=""
+      export GTK_USE_PORTAL=0
       export QT_LOGGING_RULES='*.debug=false;*.info=false'
       export KWIN_DRM_DEVICES=""
       timeout -k 5 90 dbus-run-session -- \
@@ -351,7 +387,7 @@ _kwin_bin_workload() {
     fi
   done
   (( ${#_pids[@]} > 0 )) && { wait "${_pids[@]}" 2>/dev/null || true; }
-  rm -rf "$_rd"
+  _cleanup_runtime_dir "$_rd"
   printf '  -> [BIN-WORKLOAD] done\n'
 }
 
@@ -377,6 +413,13 @@ prepare() {
 build() {
   _detect_gcc_toolchain
   _smoke_system_kwin
+
+  # Clean any stale isolated runtime dirs (and leftover FUSE mounts) from
+  # earlier aborted builds.
+  local _stale
+  for _stale in "$srcdir"/.kwin-rd.* "$srcdir"/.kwin-bin-rd.*; do
+    [[ -e "$_stale" ]] && _cleanup_runtime_dir "$_stale"
+  done
 
   local PGO_DIR="$srcdir/gcda-pgo"
   rm -rf "$PGO_DIR" "$srcdir/build-pgo-gen" "$srcdir/build"
