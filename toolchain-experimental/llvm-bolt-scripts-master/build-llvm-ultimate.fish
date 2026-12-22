@@ -1,6 +1,6 @@
 #!/usr/bin/env fish
 
-# build-llvm-ultimate.v31-no-clangir.fish
+# build-llvm-ultimate.v32-no-clangir.fish
 # Integrated i386 PGO runtime support: native fish, no external repair helpers.
 # Linux x86-64 default: BUILD_I386_PROFILE_RUNTIME=1, I386_PROFILE_JOBS=4.
 # Arch prerequisite: multilib enabled, lib32-glibc, lib32-gcc-libs, gcc.
@@ -54,6 +54,25 @@
 # ============================================================================
 #
 # ============================================================================
+# WHAT CHANGED IN v32 vs v31 (rebase #3: semantic audit + merged-PR dedup)
+# 1. BASE: LLVM_REBASE_COMMIT re-pinned to official llvm-project main @
+#    ba6dbef2332d0236aa06a2dec115e7220c0f979c (LLVM 24.0.0git, 2026-12-16).
+#    Stack commit + unified patch re-exported on top of it (1093-commit delta
+#    since 06de394cbc93, 36 files overlapping our patch).
+# 2. Semantic conflict resolution:
+#    - PR #251643 (narrow vXi64 div/rem costs) MERGED upstream (c0144b72c9eb):
+#      our duplicate X86TargetTransformInfo.cpp + div-rem-i64.ll hunks dropped in
+#      favour of upstream's final version.
+#    - ms178-only TTI changes kept: getBranchMispredictPenalty now sources
+#      MCSchedModel::MispredictPenalty (upstream still has the fixed-14 TODO);
+#      microarchitecture-tuned MaxLoadsPerMemcmp (Atom=3, AVX2-OoO=6,
+#      SSE2-OoO64=4) re-applied over #254007's align-loops comment drift.
+#    - 7 update_llc regen test files (andnot-patterns, extract-lowbits,
+#      vector-deinterleave6-{i8,i16}, vector-reduce-{and,or,xor}) reset to
+#      upstream truth and re-generated post-build (lit-arbitrated).
+# 3. No gate changes: v30 filename-filtered diagnostics + v31 offset override
+#    (MS178_ALLOW_OFFSET) are carried over verbatim.
+#
 # WHAT CHANGED IN v31 vs v30 (offset override switch)
 # ============================================================================
 #
@@ -361,12 +380,12 @@
 # ============================================================================
 
 function die
-    echo (set_color -o red)"[LLVM-ULTIMATE-V31][FATAL]"(set_color normal) "$argv" >&2
+    echo (set_color -o red)"[LLVM-ULTIMATE-V32][FATAL]"(set_color normal) "$argv" >&2
     exit 1
 end
 
 function log
-    echo (set_color -o cyan)"[LLVM-ULTIMATE-V31]"(set_color normal) "$argv"
+    echo (set_color -o cyan)"[LLVM-ULTIMATE-V32]"(set_color normal) "$argv"
 end
 
 function run
@@ -1042,12 +1061,12 @@ if test -d llvm-project
 end
 git clone --filter=blob:none --depth=1 https://github.com/llvm/llvm-project.git || die "Clone failed"
 cd llvm-project || die "cd llvm-project failed"
-# ms178 patch-stack base (v5 refresh): pinned to this exact official LLVM revision (LLVM 24 main, 2026-12-16).
-set -g LLVM_REBASE_COMMIT d2c074a851987dbd9792c5c6576315dfba5350ad
+# ms178 patch-stack base (rebase #3): pinned to this exact official LLVM revision (LLVM 24 main, 2026-12-16).
+set -g LLVM_REBASE_COMMIT 9c70c3bfe415f88085dd04ec7f54bdd359d9f8a8 #ba6dbef2332d0236aa06a2dec115e7220c0f979c
 if test (git rev-parse HEAD) != "$LLVM_REBASE_COMMIT"
-    git fetch --depth=1 origin "$LLVM_REBASE_COMMIT"; or die "Could not fetch the v5 LLVM base"
+    git fetch --depth=1 origin "$LLVM_REBASE_COMMIT"; or die "Could not fetch the v8 LLVM base"
 end
-git checkout --detach "$LLVM_REBASE_COMMIT"; or die "Could not select the v5 LLVM base"
+git checkout --detach "$LLVM_REBASE_COMMIT"; or die "Could not select the v8 LLVM base"
 
 log "Using pristine upstream lld CMake configuration (complete lld; no ELF-only sed mutation)."
 
