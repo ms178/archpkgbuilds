@@ -5,8 +5,7 @@ mingw-w64 toolchain from source, pinned to a specific llvm-project commit
 — the same snapshot ms178's Unix toolchain
 uses — and tuned to your local CPU with `-march=native`.
 
-Includes the six ms178 performance patches (Threading/corecount, BOLT +
-regalloc fixes, SmallPtrSet optimizations, Polly cleanups, Raptor Lake
+Includes the ms178 performance patches (e.g. Threading/corecount, Polly cleanups, Raptor Lake
 scheduling, X86 ISel/lowering) applied on top of that commit.
 
 Recipe is a fish port of NTULINUX/llvm-mingw with all its optimizations:
