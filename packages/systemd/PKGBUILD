@@ -1,9 +1,12 @@
-# Fix (pkgrel 2.5):
+# Fix (pkgrel 2.7):
 #  * Sync alpm hooks to systemd 260+ (35-systemd-enqueue-marked.hook, 36-systemd-modules-load.hook,
 #    updated systemd-hook supporting enqueue-marked).
-#  * Upgrade LLVM PGO to 3-stage IR-PGO + CS-PGO with value profiling and unit-suite training.
-#  * bootloader=enabled stays in the final USE stage only so -fprofile-generate never hits
-#    freestanding EFI link checks, while systemd-tpm2-setup & TPM/PCR initrd units are shipped.
+#  * Full 3-stage LLVM IR-PGO + CS-PGO with value profiling and unit-suite training.
+#  * Strip only incompatible global flags (mimalloc whole-archive block, -lpthread/-lstdc++/-lm/-ldl,
+#    -fopenmp*, -mllvm -polly*) uniformly across Stages 1-3 so freestanding UEFI stubs and PID 1
+#    build and run cleanly while keeping all other aggressive LLVM/LLD/LTO flags + CS-PGO intact.
+#  * Keep freestanding EFI targets and the -static-pie probe free of manual PGO flags and
+#    avoid nested ternary operators in Meson.
 pkgbase=systemd
 pkgname=(
   'systemd'
@@ -12,7 +15,7 @@ pkgname=(
   'systemd-sysvcompat'
 )
 pkgver=262.3
-pkgrel=2.5
+pkgrel=2.7
 arch=('x86_64')
 license=('LGPL-2.1-or-later')
 url='https://github.com/systemd/systemd'
@@ -84,6 +87,58 @@ _systemd_src_dir="${pkgbase}"
 _backports=()
 _reverts=()
 
+# Remove flags from makepkg.conf that are incompatible with freestanding UEFI
+# stubs and/or PID 1 (mimalloc whole-archive, forced host libs, OpenMP, Polly).
+_strip_cflags() {
+  python3 - "$1" <<'PY'
+import shlex, sys
+toks = shlex.split(sys.argv[1])
+out = []
+i = 0
+while i < len(toks):
+    t = toks[i]
+    nxt = toks[i + 1] if i + 1 < len(toks) else ''
+    if t == '-mllvm' and nxt.startswith('-polly'):
+        i += 2
+        continue
+    if t == '-fopenmp' or t.startswith('-fopenmp-version='):
+        i += 1
+        continue
+    out.append(t)
+    i += 1
+print(' '.join(shlex.quote(x) for x in out))
+PY
+}
+
+_strip_ldflags() {
+  python3 - "$1" <<'PY'
+import shlex, sys
+toks = shlex.split(sys.argv[1])
+out = []
+i = 0
+drop_libs = {'-lmimalloc', '-lpthread', '-lstdc++', '-lm', '-ldl'}
+while i < len(toks):
+    t = toks[i]
+    nxt = toks[i + 1] if i + 1 < len(toks) else ''
+    if t == '-Wl,--push-state':
+        j = i + 1
+        while j < len(toks) and toks[j] != '-Wl,--pop-state':
+            j += 1
+        if j < len(toks) and any(x == '-lmimalloc' for x in toks[i:j + 1]):
+            i = j + 1
+            continue
+    if t == '-Wl,-mllvm' and nxt.startswith('-Wl,-polly'):
+        i += 2
+        continue
+    if t in drop_libs or t == '-fopenmp' or t.startswith('-fopenmp-version='):
+        i += 1
+        continue
+    out.append(t)
+    i += 1
+print(' '.join(shlex.quote(x) for x in out))
+PY
+}
+
 prepare() {
   cd "${_systemd_src_dir}" || return 1
 
@@ -92,6 +147,56 @@ prepare() {
     msg2 "Patch 0001-Use-Arch-Linux-device-access-groups.patch already applied, skipping"
   else
     patch -Np1 -i ../0001-Use-Arch-Linux-device-access-groups.patch
+  fi
+
+  # Keep freestanding EFI targets and the -static-pie probe free of manual
+  # -fprofile-use / -fprofile-generate / PGO-mismatch flags (matching upstream
+  # b_pgo=off) while preserving full CS-PGO + LTO on all userspace binaries.
+  if [[ -f src/boot/meson.build ]]; then
+    python3 - <<'PY'
+import re
+from pathlib import Path
+
+p = Path("src/boot/meson.build")
+s = p.read_text()
+
+# 1) Disable manual PGO flags on actual EFI compile/link targets (overrides CFLAGS/LDFLAGS).
+add_efi = (
+    "efi_disabled_c_args += cc.get_supported_arguments("
+    "'-fno-profile-use', '-fno-profile-generate', "
+    "'-Wno-profile-instr-unprofiled', '-Wno-profile-instr-out-of-date', "
+    "'-Wno-backend-plugin', '-Wno-unused-command-line-argument')\n"
+)
+if add_efi not in s:
+    old_efi = "efi_c_args += efi_disabled_c_args"
+    assert old_efi in s, "efi_c_args += efi_disabled_c_args not found in src/boot/meson.build"
+    s = s.replace(old_efi, add_efi + old_efi, 1)
+
+# 2) Run the -static-pie linker probe directly without global PGO/LTO/fatal-warnings noise.
+#    Uses plain if/elif/endif (Meson forbids nested ternary operators) and a mktemp regular file.
+marker = "static-pie-check"
+if marker not in s:
+    pat = (
+        r"if\s+not\s+cc\.links\s*\(\s*linker_sanity_code\s*,\s*"
+        r"name\s*:\s*'linker supports -static-pie'\s*,\s*"
+        r"args\s*:\s*\[\s*linker_sanity_args\s*,\s*'-static-pie'\s*\]\s*,?\s*\)"
+    )
+    repl = (
+        "_pie_ld_arg = []\n"
+        "if cc.get_linker_id() == 'ld.lld'\n"
+        "    _pie_ld_arg = ['-fuse-ld=lld']\n"
+        "elif cc.get_linker_id() == 'ld.mold'\n"
+        "    _pie_ld_arg = ['-fuse-ld=mold']\n"
+        "endif\n"
+        "if run_command('sh', '-c',\n"
+        "               't=$(mktemp) || exit 1; echo \"void a(void){} void _start(void){a();}\" | \"$@\" -x c - -o \"$t\" -nostdlib -fno-stack-protector -static-pie; r=$?; rm -f \"$t\"; exit $r',\n"
+        "               'static-pie-check', cc.cmd_array(), _pie_ld_arg, check : false).returncode() != 0"
+    )
+    s, n = re.subn(pat, repl, s, count=1)
+    assert n == 1, "linker supports -static-pie check not found in src/boot/meson.build"
+
+p.write_text(s)
+PY
   fi
 
   git status &>/dev/null || return 0
@@ -380,17 +485,21 @@ build() {
   # Match binutils wrappers to Clang to avoid GCC-wrapper/Clang-LTO mismatches.
   export CC=clang
   export CXX=clang++
-  command -v llvm-ar     >/dev/null 2>&1 && export AR="$(command -v llvm-ar)"
-  command -v llvm-nm     >/dev/null 2>&1 && export NM="$(command -v llvm-nm)"
-  command -v llvm-ranlib >/dev/null 2>&1 && export RANLIB="$(command -v llvm-ranlib)"
+  command -v llvm-ar       >/dev/null 2>&1 && export AR="$(command -v llvm-ar)"
+  command -v llvm-nm       >/dev/null 2>&1 && export NM="$(command -v llvm-nm)"
+  command -v llvm-ranlib   >/dev/null 2>&1 && export RANLIB="$(command -v llvm-ranlib)"
   command -v llvm-profdata >/dev/null 2>&1 || {
     error "llvm-profdata not found"
     return 1
   }
 
-  local _orig_cflags="${CFLAGS:-}"
-  local _orig_cxxflags="${CXXFLAGS:-}"
-  local _orig_ldflags="${LDFLAGS:-}"
+  # Strip only incompatible flags (mimalloc whole-archive, forced host libs, OpenMP, Polly)
+  # uniformly across Stages 1-3 so CS-PGO flags match and UEFI/PID 1 link cleanly.
+  local _orig_cflags _orig_cxxflags _orig_ldflags
+  _orig_cflags="$(_strip_cflags "${CFLAGS:-}")"
+  _orig_cxxflags="$(_strip_cflags "${CXXFLAGS:-}")"
+  _orig_ldflags="$(_strip_ldflags "${LDFLAGS:-}")"
+  msg2 "Sanitized CFLAGS/LDFLAGS for systemd + UEFI (kept all safe LLVM/LLD/LTO flags)."
 
   local _pgo_mllvm="-mllvm -vp-counters-per-site=16 -mllvm -runtime-counter-relocation -mllvm -enable-value-profiling"
   local _pgo_silence_cflags="-Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin -mllvm -no-pgo-warn-mismatch=true -mllvm -pgo-warn-missing-function=false"
@@ -399,7 +508,7 @@ build() {
     _pgo_silence_ldflags="-Wl,--no-lto-pgo-warn-mismatch"
   fi
 
-  # Helper to check whether Clang supports -fcs-profile-generate.
+  # Check whether Clang supports -fcs-profile-generate.
   local _has_cspgo=0
   local _tdir
   _tdir="$(mktemp -d "${srcdir}/.cspgo-check.XXXXXX")"
@@ -464,7 +573,8 @@ build() {
   fi
 
   # ====================================================================
-  # Stage 3: Final optimized build (bootloader enabled)
+  # Stage 3: Final optimized build (bootloader enabled; EFI targets
+  # override -fprofile-use via efi_disabled_c_args patched in prepare()).
   # ====================================================================
   msg2 "LLVM PGO Stage 3/3: Building final optimized binaries (profile: ${_use_data})..."
   CFLAGS="${_orig_cflags} -fprofile-use=${_use_data} ${_pgo_silence_cflags}" \
