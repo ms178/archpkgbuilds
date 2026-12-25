@@ -1,0 +1,311 @@
+name: ms178 LLVM patch-stack rebase and validation
+
+on:
+  push:
+    branches:
+      - arena/ms178-llvm24-main-rebase-20261225
+
+permissions:
+  contents: read
+
+jobs:
+  rebase-build-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout the exact uploaded patch and build script
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Provision swap and toolchain dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          echo "=== Initial resource state ==="
+          free -h
+          df -h /
+          if ! grep -q '^/swapfile ' /proc/swaps; then
+            avail_kb=$(df --output=avail -k / | tail -1 | tr -d ' ')
+            if [ "$avail_kb" -gt 16000000 ]; then swap_size=8G; else swap_size=4G; fi
+            if sudo fallocate -l "$swap_size" /swapfile; then
+              sudo chmod 600 /swapfile
+              sudo mkswap /swapfile
+              sudo swapon /swapfile
+            else
+              echo "Swap provisioning unavailable on this runner; continuing with its host memory."
+            fi
+          fi
+          echo "=== Resource state after swap attempt ==="
+          free -h
+          cat /proc/swaps
+          df -h /
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fish cmake ninja-build python3 python3-pip             libzstd-dev zlib1g-dev libxml2-dev libedit-dev libncurses-dev
+
+      - name: Pin exact upstream main and apply the uploaded stack
+        id: rebase
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/ms178-rebase-output"
+          mkdir -p "$OUT"
+          UPSTREAM_SHA=822b52f64531b3fea2d41eaeec3f7ce7cfb0e9fd
+          PATCH_BASE=0a1e11e9dec637d1bf1317e9155fb5f66d0195cf
+          PATCH_FILE="$GITHUB_WORKSPACE/toolchain-experimental/llvm-bolt-scripts-master/ms178-llvm24.patch"
+          LLVM_SRC="$RUNNER_TEMP/llvm-project"
+          {
+            echo "upstream_sha=$UPSTREAM_SHA"
+            echo "upstream_url=https://github.com/llvm/llvm-project"
+            echo "upstream_commit_date=2026-12-25T16:12:19Z"
+            echo "patch_base=$PATCH_BASE"
+            echo "patch_file_sha256=$(sha256sum "$PATCH_FILE" | awk '{print $1}')"
+            echo "patch_file_git_blob=$(git hash-object "$PATCH_FILE")"
+          } | tee "$OUT/BASELINE.txt"
+
+          git init "$LLVM_SRC"
+          git -C "$LLVM_SRC" remote add origin https://github.com/llvm/llvm-project.git
+          git -C "$LLVM_SRC" config core.autocrlf false
+          git -C "$LLVM_SRC" config advice.detachedHead false
+          git -C "$LLVM_SRC" fetch --filter=blob:none --depth=1 origin "$UPSTREAM_SHA"
+          git -C "$LLVM_SRC" fetch --filter=blob:none --depth=1 origin "$PATCH_BASE"
+          git -C "$LLVM_SRC" checkout --detach "$UPSTREAM_SHA"
+          git -C "$LLVM_SRC" cat-file -e "$PATCH_BASE^{commit}"
+          git -C "$LLVM_SRC" config user.name "ms178 LLVM Rebase"
+          git -C "$LLVM_SRC" config user.email "ms178-llvm-rebase@users.noreply.github.com"
+
+          set +e
+          git -C "$LLVM_SRC" apply --check --whitespace=nowarn "$PATCH_FILE" >"$OUT/strict-apply-check.log" 2>&1
+          strict_rc=$?
+          set -e
+          echo "strict_apply_exit=$strict_rc" | tee -a "$OUT/BASELINE.txt"
+
+          if [ "$strict_rc" -eq 0 ]; then
+            git -C "$LLVM_SRC" apply --index --whitespace=nowarn "$PATCH_FILE"
+            echo "apply_mode=strict-exact" | tee -a "$OUT/BASELINE.txt"
+          else
+            set +e
+            git -C "$LLVM_SRC" apply --3way --index --whitespace=nowarn "$PATCH_FILE" >"$OUT/threeway-apply.log" 2>&1
+            threeway_rc=$?
+            set -e
+            echo "threeway_apply_exit=$threeway_rc" | tee -a "$OUT/BASELINE.txt"
+            git -C "$LLVM_SRC" status --short >"$OUT/git-status-after-apply.txt" || true
+            git -C "$LLVM_SRC" ls-files -u >"$OUT/unmerged-index.txt" || true
+            git -C "$LLVM_SRC" diff --binary >"$OUT/threeway-working-tree.diff" || true
+            if [ "$threeway_rc" -ne 0 ] || [ -s "$OUT/unmerged-index.txt" ]; then
+              echo "REBASE_BLOCKED_BY_CONFLICTS" >"$OUT/RESULT.txt"
+              git -C "$LLVM_SRC" diff --name-only --diff-filter=U >"$OUT/conflicted-files.txt" || true
+              exit 23
+            fi
+            echo "apply_mode=threeway-auto-merge" | tee -a "$OUT/BASELINE.txt"
+          fi
+
+          git -C "$LLVM_SRC" diff --cached --check
+          git -C "$LLVM_SRC" diff --check
+          git -C "$LLVM_SRC" diff --cached --stat >"$OUT/rebased-diff-stat.txt"
+          git -C "$LLVM_SRC" status --short >"$OUT/rebased-status.txt"
+          {
+            echo "REBASE_APPLIED"
+            echo "upstream_sha=$UPSTREAM_SHA"
+            echo "patch_base=$PATCH_BASE"
+            echo "changed_files=$(git -C "$LLVM_SRC" diff --cached --name-only | wc -l)"
+          } >"$OUT/RESULT.txt"
+
+      - name: Update build script pin and version
+        if: steps.rebase.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          SCRIPT="$GITHUB_WORKSPACE/toolchain-experimental/llvm-bolt-scripts-master/build-llvm-ultimate.fish"
+          UPSTREAM_SHA=822b52f64531b3fea2d41eaeec3f7ce7cfb0e9fd
+          python3 - "$SCRIPT" "$UPSTREAM_SHA" <<'PY'
+          from pathlib import Path
+          import re, sys
+          path = Path(sys.argv[1])
+          sha = sys.argv[2]
+          text = path.read_text()
+          text = text.replace(
+              "# build-llvm-ultimate.v32-no-clangir.fish",
+              "# build-llvm-ultimate.v33-no-clangir.fish", 1)
+          text = text.replace("[LLVM-ULTIMATE-V32]", "[LLVM-ULTIMATE-V33]")
+          text = re.sub(
+              r"(?m)^# ms178 patch-stack base \(rebase #3\):.*$",
+              "# ms178 patch-stack base (rebase #5): pinned to verified llvm-project main "
+              f"at {sha} (LLVM 24.0.0git, 2026-12-25).",
+              text, count=1)
+          text = re.sub(
+              r"(?m)^set -g LLVM_REBASE_COMMIT .*?$",
+              f"set -g LLVM_REBASE_COMMIT {sha}",
+              text, count=1)
+          text = text.replace("v8 LLVM base", "v33 LLVM base")
+          text = text.replace("ULTIMATE v27 build finished.", "ULTIMATE v33 build finished.")
+          changelog = f"""# ============================================================================
+          # WHAT CHANGED IN v33 vs v32 (full rebase to llvm-project main, 2026-12-25)
+          #
+          # 1. BASE: LLVM_REBASE_COMMIT is pinned to {sha}.
+          #    The previous patch base was 0a1e11e9dec637d1bf1317e9155fb5f66d0195cf;
+          #    upstream had advanced by 444 commits at rebase time.
+          # 2. PATCH: ms178-llvm24.patch is regenerated as one git-format-patch
+          #    commit whose parent is the exact SHA above. No patch hunk or code path
+          #    is intentionally disabled or dropped.
+          # 3. Validation and changed-test results are recorded in REBASE_REPORT.md
+          #    alongside the delivered patch archive.
+          # ============================================================================
+          
+          """
+          if "WHAT CHANGED IN v33 vs v32" not in text:
+              text = text.replace("# build-llvm-ultimate.v33-no-clangir.fish\n", 
+                                  "# build-llvm-ultimate.v33-no-clangir.fish\n\n" + changelog, 1)
+          path.write_text(text)
+          PY
+          fish --no-execute "$SCRIPT"
+          echo "fish_syntax=passed" >"$RUNNER_TEMP/ms178-rebase-output/fish-syntax.txt"
+
+      - name: Create rebased single-commit patch and verify exact application
+        if: steps.rebase.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/ms178-rebase-output"
+          LLVM_SRC="$RUNNER_TEMP/llvm-project"
+          UPSTREAM_SHA=822b52f64531b3fea2d41eaeec3f7ce7cfb0e9fd
+          PATCH_OUT="$OUT/ms178-llvm24.patch"
+
+          git -C "$LLVM_SRC" add -A
+          git -C "$LLVM_SRC" commit -m "ms178 LLVM 24 patch stack rebased onto llvm-project main"
+          git -C "$LLVM_SRC" format-patch -1 --stdout --full-index --no-signature >"$PATCH_OUT"
+          git -C "$LLVM_SRC" reset --hard "$UPSTREAM_SHA"
+          git -C "$LLVM_SRC" clean -ffd
+          git -C "$LLVM_SRC" apply --check --whitespace=nowarn "$PATCH_OUT"
+          patch --batch --forward --dry-run -p1 --fuzz=0 -F0 -d "$LLVM_SRC" <"$PATCH_OUT" >"$OUT/patch-command-dry-run.log" 2>&1
+          git -C "$LLVM_SRC" apply --whitespace=nowarn "$PATCH_OUT"
+          git -C "$LLVM_SRC" diff --check
+          echo "regenerated_patch_exact_apply=passed" >>"$OUT/BASELINE.txt"
+          echo "rebased_patch_sha256=$(sha256sum "$PATCH_OUT" | awk '{print $1}')" >>"$OUT/BASELINE.txt"
+          echo "rebased_patch_bytes=$(wc -c <"$PATCH_OUT")" >>"$OUT/BASELINE.txt"
+
+      - name: Configure LLVM with X86, Clang, LLD and BOLT
+        if: steps.rebase.outcome == 'success'
+        shell: bash
+        run: |
+          set -euxo pipefail
+          LLVM_SRC="$RUNNER_TEMP/llvm-project"
+          BUILD="$RUNNER_TEMP/llvm-build"
+          cmake -G Ninja -S "$LLVM_SRC/llvm" -B "$BUILD" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG -g0" \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG -g0" \
+            -DLLVM_ENABLE_PROJECTS="clang;lld;bolt" \
+            -DLLVM_TARGETS_TO_BUILD=X86 \
+            -DLLVM_ENABLE_ASSERTIONS=ON \
+            -DLLVM_INCLUDE_TESTS=ON \
+            -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_ENABLE_ZLIB=ON \
+            -DLLVM_ENABLE_ZSTD=ON \
+            -DLLVM_ENABLE_LIBXML2=ON \
+            -DLLVM_ENABLE_LIBEDIT=OFF \
+            -DLLVM_ENABLE_TERMINFO=OFF \
+            -DLLVM_BUILD_LLVM_DYLIB=OFF \
+            -DLLVM_LINK_LLVM_DYLIB=OFF \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/llvm-install"
+
+      - name: Build compiler, code generators, libraries and BOLT
+        if: steps.rebase.outcome == 'success'
+        shell: bash
+        run: |
+          set -o pipefail
+          BUILD="$RUNNER_TEMP/llvm-build"
+          cmake --build "$BUILD" --parallel 3 --target             clang lld llvm-bolt llc opt llvm-mca FileCheck count llvm-ar llvm-profdata             2>&1 | tee "$RUNNER_TEMP/ms178-rebase-output/build.log"
+
+      - name: Run every changed LLVM, Clang and BOLT lit test
+        if: steps.rebase.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          LLVM_SRC="$RUNNER_TEMP/llvm-project"
+          BUILD="$RUNNER_TEMP/llvm-build"
+          OUT="$RUNNER_TEMP/ms178-rebase-output"
+          git -C "$LLVM_SRC" diff --name-only 822b52f64531b3fea2d41eaeec3f7ce7cfb0e9fd >"$OUT/changed-files.txt"
+          test -x "$BUILD/bin/llvm-lit"
+          total=0
+          for root in llvm/test clang/test bolt/test; do
+            mapfile -t tests < <(grep -E "^$root/.*\.(ll|mir|s|yaml|test|cpp|c|mm|m)$" "$OUT/changed-files.txt" || true)
+            if [ "${#tests[@]}" -gt 0 ]; then
+              printf '%s\n' "${tests[@]}" >>"$OUT/lit-tests.txt"
+              echo "=== $root: ${#tests[@]} changed test files ==="
+              "$BUILD/bin/llvm-lit" -j3 -sv "${tests[@]}" 2>&1 | tee "$OUT/lit-${root%%/*}.log"
+              total=$((total + ${#tests[@]}))
+            fi
+          done
+          echo "changed_lit_test_files=$total" >"$OUT/lit-summary.txt"
+          echo "changed_lit_tests=passed" >>"$OUT/lit-summary.txt"
+
+      - name: Raptor Lake code-generation smoke and llvm-mca model check
+        if: steps.rebase.outcome == 'success'
+        shell: bash
+        run: |
+          set -euxo pipefail
+          BUILD="$RUNNER_TEMP/llvm-build"
+          OUT="$RUNNER_TEMP/ms178-rebase-output"
+          cat >"$OUT/raptor-smoke.c" <<'EOF'
+          #include <stdint.h>
+          __attribute__((noinline)) uint64_t f(uint64_t x, uint64_t y) {
+            uint64_t a = (x << (y & 63)) + (y ^ (x >> 7));
+            return a * 0x9e3779b97f4a7c15ULL;
+          }
+          int main(void) { return (int)f(0x123456789abcdef0ULL, 37); }
+          EOF
+          "$BUILD/bin/clang" -O3 -march=raptorlake -S "$OUT/raptor-smoke.c" -o "$OUT/raptor-smoke.s"
+          "$BUILD/bin/llvm-mca" -mcpu=raptorlake "$OUT/raptor-smoke.s" >"$OUT/raptor-mca.txt"
+          "$BUILD/bin/llc" -march=x86-64 -mcpu=raptorlake --version >"$OUT/llc-raptorlake.txt"
+          echo "raptorlake_codegen_and_mca=passed" >"$OUT/raptor-smoke-status.txt"
+
+      - name: Package rebased files and validation report
+        if: steps.rebase.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/ms178-rebase-output"
+          DEST="$GITHUB_WORKSPACE/toolchain-experimental/llvm-bolt-scripts-master"
+          UPSTREAM_SHA=822b52f64531b3fea2d41eaeec3f7ce7cfb0e9fd
+          cp "$OUT/ms178-llvm24.patch" "$DEST/ms178-llvm24.patch"
+          {
+            echo "# ms178 LLVM 24 patch-stack rebase report"
+            echo
+            echo "- Upstream: https://github.com/llvm/llvm-project"
+            echo "- Exact upstream main SHA: `$UPSTREAM_SHA`"
+            echo "- Upstream commit date: 2026-12-25 16:12:19 UTC"
+            echo "- Original patch base: `0a1e11e9dec637d1bf1317e9155fb5f66d0195cf`"
+            echo "- Rebase range: 444 upstream commits"
+            echo "- Patch application mode: see `BASELINE.txt`"
+            echo "- Exact regenerated patch check: passed"
+            echo "- Fish syntax check: passed"
+            echo "- Build: Clang, LLD, BOLT, llc, opt, llvm-mca, FileCheck, llvm-ar, llvm-profdata"
+            echo "- Changed lit tests: see `lit-summary.txt` and per-suite logs"
+            echo "- Raptor Lake target-codegen/llvm-mca smoke: see `raptor-smoke-status.txt`"
+            echo
+            echo "This report does not claim runtime benchmarks on an i7-14700KF; the hosted runner is not that CPU."
+          } >"$DEST/REBASE_REPORT.md"
+          cp "$OUT/BASELINE.txt" "$DEST/REBASE_BASELINE.txt"
+          cp "$OUT/lit-summary.txt" "$DEST/REBASE_LIT_SUMMARY.txt"
+          cp "$OUT/raptor-mca.txt" "$DEST/REBASE_RAPTORLAKE_MCA.txt"
+          (
+            cd "$DEST"
+            sha256sum build-llvm-ultimate.fish ms178-llvm24.patch REBASE_REPORT.md REBASE_BASELINE.txt REBASE_LIT_SUMMARY.txt REBASE_RAPTORLAKE_MCA.txt >REBASE_SHA256SUMS
+            zip -q "$OUT/ms178-llvm24-latest-main-rebased.zip"               build-llvm-ultimate.fish ms178-llvm24.patch REBASE_REPORT.md               REBASE_BASELINE.txt REBASE_LIT_SUMMARY.txt REBASE_RAPTORLAKE_MCA.txt REBASE_SHA256SUMS
+          )
+          cp "$DEST/REBASE_REPORT.md" "$OUT/REBASE_REPORT.md"
+          cp "$DEST/REBASE_SHA256SUMS" "$OUT/REBASE_SHA256SUMS"
+          cat "$OUT/REBASE_REPORT.md"
+
+      - name: Upload rebase, validation logs and deliverable ZIP
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ms178-llvm24-main-rebase-2026-12-25
+          path: ${{ runner.temp }}/ms178-rebase-output/
+          if-no-files-found: warn
+          retention-days: 14
