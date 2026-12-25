@@ -1,37 +1,814 @@
-# Maintainer: Antonio Rojas <arojas@archlinux.org>
-# Contributor: Allan McRae <allan@archlinux.org>
-# Contributor: Jan de Groot <jgc@archlinux.org>
+# Perfected compiler-agnostic PGO/CS-PGO/BOLT build for GMP 6.3.0
+#  * GCC   : 2-stage PGO (auto-adds -std=gnu17 on GCC 15+ for GMP 6.3.0 C23 compat)
+#  * Clang : 3-stage IR-PGO + CS-PGO + Stage 4 BOLT (with post-BOLT make check & rollback)
 
 pkgname=gmp
 pkgver=6.3.0
-pkgrel=3.1
-pkgdesc='A free library for arbitrary precision arithmetic'
-arch=(x86_64)
+pkgrel=4.2
+pkgdesc='A free library for arbitrary precision arithmetic (compiler-agnostic PGO/BOLT)'
+arch=('x86_64')
 url='https://gmplib.org/'
-depends=(gcc-libs sh)
-license=(LGPL3 GPL)
-source=(https://gmplib.org/download/gmp/gmp-$pkgver.tar.lz{,.sig})
+depends=('glibc' 'gcc-libs' 'sh')
+# clang/llvm/lld are only needed when CC=clang; llvm-bolt is optional for Stage 4.
+provides=('libgmp.so=10-64' 'libgmpxx.so=4-64')
+license=('LGPL-3.0-or-later' 'GPL-2.0-or-later')
+options=('strip')
+source=("https://gmplib.org/download/gmp/gmp-${pkgver}.tar.lz"{,.sig})
 sha256sums=('2c7f4f0d370801b2849c48c9ef3f59553b5f1d3791d070cffb04599f9fc67b41'
             'SKIP')
-validpgpkeys=('343C2FF0FBEE5EC2EDBEF399F3599FF828C67298')   # Niels Möller
-options=(strip)
+validpgpkeys=('343C2FF0FBEE5EC2EDBEF399F3599FF828C67298')
+
+_detect_cc_kind() {
+  local -a _cc_cmd=(${CC:-cc})
+  local _ver
+  _ver="$("${_cc_cmd[@]}" --version 2>/dev/null | head -n1 || true)"
+  if [[ "$_ver" == *clang* || "$_ver" == *LLVM* ]]; then
+    printf 'clang'
+  elif [[ "$_ver" == *gcc* || "$_ver" == *GCC* || "$_ver" == *"Free Software Foundation"* ]]; then
+    printf 'gcc'
+  else
+    printf 'unknown'
+  fi
+}
+
+_setup_toolchain() {
+  local _kind="$1"
+  local _cand _ar_name _nm_name _ranlib_name _cc_base _cc_raw _cxx_raw
+  _cc_raw="${CC:-cc}"
+  _cxx_raw="${CXX:-c++}"
+
+  case "$_kind" in
+    clang)
+      # Embed -fuse-ld=lld in CC/CXX so libtool cannot strip or reorder it.
+      if [[ " ${_cc_raw} " != *" -fuse-ld="* ]] && [[ " ${LDFLAGS:-} " != *" -fuse-ld="* ]] && command -v ld.lld >/dev/null 2>&1; then
+        export CC="${_cc_raw} -fuse-ld=lld"
+        export CXX="${_cxx_raw} -fuse-ld=lld"
+      elif [[ " ${_cc_raw} " != *" -fuse-ld="* ]] && [[ " ${LDFLAGS:-} " == *" -fuse-ld=lld"* ]]; then
+        export CC="${_cc_raw} -fuse-ld=lld"
+        export CXX="${_cxx_raw} -fuse-ld=lld"
+      else
+        export CC="$_cc_raw"
+        export CXX="$_cxx_raw"
+      fi
+      command -v llvm-ar      >/dev/null 2>&1 && export AR="$(command -v llvm-ar)"
+      command -v llvm-nm      >/dev/null 2>&1 && export NM="$(command -v llvm-nm)"
+      command -v llvm-ranlib  >/dev/null 2>&1 && export RANLIB="$(command -v llvm-ranlib)"
+      command -v llvm-strip   >/dev/null 2>&1 && export STRIP="$(command -v llvm-strip)"
+      command -v llvm-objcopy >/dev/null 2>&1 && export OBJCOPY="$(command -v llvm-objcopy)"
+      command -v llvm-objdump >/dev/null 2>&1 && export OBJDUMP="$(command -v llvm-objdump)"
+      command -v llvm-readelf >/dev/null 2>&1 && export READELF="$(command -v llvm-readelf)"
+      export HOSTCC="$CC"
+      export HOSTCXX="$CXX"
+      [[ -n "${AR:-}" ]] && export HOSTAR="$AR"
+      ;;
+    gcc)
+      export CC="$_cc_raw"
+      export CXX="$_cxx_raw"
+      _cc_base="$(basename "${CC%% *}")"
+      case "$_cc_base" in
+        gcc-*)
+          _ar_name="${_cc_base/gcc/gcc-ar}"
+          _nm_name="${_cc_base/gcc/gcc-nm}"
+          _ranlib_name="${_cc_base/gcc/gcc-ranlib}"
+          ;;
+        *)
+          _ar_name=gcc-ar
+          _nm_name=gcc-nm
+          _ranlib_name=gcc-ranlib
+          ;;
+      esac
+      for _cand in "$_ar_name" gcc-ar; do
+        command -v "$_cand" >/dev/null 2>&1 && { export AR="$(command -v "$_cand")"; break; }
+      done
+      for _cand in "$_nm_name" gcc-nm; do
+        command -v "$_cand" >/dev/null 2>&1 && { export NM="$(command -v "$_cand")"; break; }
+      done
+      for _cand in "$_ranlib_name" gcc-ranlib; do
+        command -v "$_cand" >/dev/null 2>&1 && { export RANLIB="$(command -v "$_cand")"; break; }
+      done
+      ;;
+    *)
+      export CC="$_cc_raw"
+      export CXX="$_cxx_raw"
+      ;;
+  esac
+}
+
+# Pure-Bash flag sanitizers: strip only flags known to break or miscompile
+# GMP (LLVM #231864 DFAJumpThreading, GVNHoist, adce-remove-loops, Polly/OpenMP,
+# whole-archive mimalloc, forced host libs, C++-only vtable flags,
+# merge-all-constants, --icf=all -> --icf=safe).
+_sanitize_cflags() {
+  local _kind="$1" _in="$2"
+  local -a _toks _out=()
+  read -r -a _toks <<< "$_in"
+  local _i=0 _n="${#_toks[@]}" _t _nxt
+
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+    if [[ "$_kind" == clang && "$_t" == "-mllvm" ]]; then
+      case "$_nxt" in
+        -polly*|-enable-dfa-jump-thread*|-enable-gvn-hoist*|-adce-remove-loops*)
+          _i=$(( _i + 2 ))
+          continue
+          ;;
+      esac
+    fi
+    case "$_t" in
+      -fopenmp|-fopenmp-version=*|-fwhole-program-vtables|-fsplit-lto-unit|-fmerge-all-constants)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+    esac
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  if [[ "$_kind" == clang ]]; then
+    _out+=(-mllvm -enable-dfa-jump-thread=false)
+  fi
+
+  printf '%s' "${_out[*]}"
+}
+
+_sanitize_ldflags() {
+  local _kind="$1" _in="$2"
+  local -a _toks _out=()
+  read -r -a _toks <<< "$_in"
+  local _i=0 _j _n="${#_toks[@]}" _t _nxt _has_mimalloc
+
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+    if [[ "$_t" == "-Wl,--push-state" ]]; then
+      _j=$(( _i + 1 ))
+      _has_mimalloc=0
+      while (( _j < _n )) && [[ "${_toks[_j]}" != "-Wl,--pop-state" ]]; do
+        [[ "${_toks[_j]}" == "-lmimalloc" ]] && _has_mimalloc=1
+        _j=$(( _j + 1 ))
+      done
+      if (( _j < _n && _has_mimalloc )); then
+        _i=$(( _j + 1 ))
+        continue
+      fi
+    fi
+    if [[ "$_kind" == clang && "$_t" == "-Wl,-mllvm" ]]; then
+      case "$_nxt" in
+        -Wl,-polly*|-Wl,-enable-dfa-jump-thread*|-Wl,-enable-gvn-hoist*|-Wl,-adce-remove-loops*)
+          _i=$(( _i + 2 ))
+          continue
+          ;;
+      esac
+    fi
+    case "$_t" in
+      -lmimalloc|-lpthread|-lstdc++|-lm|-ldl|-fopenmp|-fopenmp-version=*|-fwhole-program-vtables|-fsplit-lto-unit|-fmerge-all-constants)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+      -Wl,--icf=all)
+        _out+=("-Wl,--icf=safe")
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+    esac
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  if [[ "$_kind" == clang ]] && [[ " ${CC:-} ${_out[*]} " == *" -fuse-ld=lld"* ]]; then
+    _out+=(-Wl,-mllvm -Wl,-enable-dfa-jump-thread=false)
+  fi
+
+  printf '%s' "${_out[*]}"
+}
+
+_cc_supports_flag() {
+  local _flag="$1" _ldflags="${2:-}" _tdir _rc
+  local -a _cc_cmd=(${CC:-cc})
+  _tdir="$(mktemp -d "${srcdir:-.}/.gmp-check.XXXXXX")"
+  printf 'int main(void){return 0;}\n' > "$_tdir/x.c"
+  "${_cc_cmd[@]}" "$_tdir/x.c" -o "$_tdir/x" $_ldflags "$_flag" >/dev/null 2>&1
+  _rc=$?
+  rm -rf "$_tdir"
+  return $_rc
+}
+
+_merge_profraw_dir() {
+  local _raw_dir="$1"
+  local _out_file="$2"
+  shift 2
+
+  if ! find "$_raw_dir" -maxdepth 1 -type f -name '*.profraw' | grep -q .; then
+    echo "Error: no .profraw files found in $_raw_dir" >&2
+    return 1
+  fi
+
+  llvm-profdata merge \
+    -num-threads="$(nproc)" \
+    --failure-mode=all \
+    -sparse \
+    -output="$_out_file" \
+    "$@" \
+    "$_raw_dir"/*.profraw
+
+  [[ -s "$_out_file" ]] || {
+    echo "Error: failed to create $_out_file" >&2
+    return 1
+  }
+}
+
+# Comprehensive C + C++ training workload covering every GMP algorithmic tier:
+#   * Small/compiler/ISL widths (64-256b) + exact mpq_t rationals
+#   * Crypto/TLS/GPG widths (512-4096b): powm, powm_sec, invert, gcdext, primes, Jacobi
+#   * Toom-Cook / Half-GCD widths (8192-32768b)
+#   * FFT & combinatorics (65536-131072b, fac_ui, fib_ui, bin_uiui)
+#   * Base conversion I/O (bases 2, 8, 10, 16, 36, 62)
+#   * mpf_t floating point (64-4096b)
+#   * Direct mpn_* limb kernels (n = 1..512)
+#   * libgmpxx C++ classes (mpz_class, mpq_class, mpf_class)
+_write_training_workload() {
+  local _outfile="$1"
+  cat > "$_outfile" <<'EOF'
+#include <gmp.h>
+#include <gmpxx.h>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+static volatile uint64_t g_sink = 0;
+
+static void touch_mpz(const mpz_t z) {
+  if (mpz_size(z) > 0)
+    g_sink ^= (uint64_t)mpz_getlimbn(z, 0) ^ (uint64_t)mpz_size(z);
+}
+
+static void train_small_and_rationals(gmp_randstate_t rs) {
+  static const mp_bitcnt_t widths[] = { 64, 128, 192, 256 };
+  static const int rounds[]         = { 40000, 32000, 24000, 18000 };
+  mpz_t a, b, c, q, r, g, l;
+  mpq_t qa, qb, qc;
+
+  mpz_inits(a, b, c, q, r, g, l, nullptr);
+  mpq_inits(qa, qb, qc, nullptr);
+
+  for (size_t k = 0; k < sizeof(widths) / sizeof(widths[0]); ++k) {
+    mp_bitcnt_t bits = widths[k];
+    for (int i = 1; i <= rounds[k]; ++i) {
+      mpz_urandomb(a, rs, bits);
+      mpz_urandomb(b, rs, bits);
+      if (mpz_sgn(b) == 0) mpz_set_ui(b, 3);
+      if (i & 1) mpz_neg(a, a);
+
+      mpz_add(c, a, b);
+      mpz_sub(c, c, a);
+      mpz_mul(c, a, b);
+      mpz_addmul(c, a, b);
+      mpz_submul(c, b, b);
+      mpz_mul_ui(c, c, (unsigned long)(i & 255) + 3ul);
+      mpz_mul_si(c, c, (long)(i & 63) - 31l);
+      mpz_addmul_ui(c, a, (unsigned long)(i & 63) + 1ul);
+
+      mpz_tdiv_qr(q, r, c, b);
+      mpz_fdiv_q(q, c, b);
+      mpz_cdiv_q(q, c, b);
+      mpz_mod(r, c, b);
+      mpz_mul(c, a, b);
+      mpz_divexact(q, c, b);
+
+      mpz_gcd(g, a, b);
+      mpz_lcm(l, a, b);
+
+      mpz_and(c, a, b);
+      mpz_ior(c, c, b);
+      mpz_xor(c, c, a);
+      mpz_mul_2exp(c, c, (mp_bitcnt_t)(i & 31));
+      mpz_tdiv_q_2exp(c, c, (mp_bitcnt_t)(i & 15));
+      g_sink ^= (uint64_t)mpz_popcount(b) ^ (uint64_t)mpz_scan1(b, 0) ^ (uint64_t)mpz_cmp(a, b);
+
+      if ((i & 7) == 0) {
+        mpz_abs(mpq_numref(qa), a);
+        mpz_abs(mpq_denref(qa), b);
+        mpq_canonicalize(qa);
+        mpz_abs(mpq_numref(qb), c);
+        mpz_set_ui(mpq_denref(qb), (unsigned long)(i & 127) + 3ul);
+        mpq_canonicalize(qb);
+        mpq_add(qc, qa, qb);
+        mpq_sub(qc, qc, qa);
+        mpq_mul(qc, qc, qb);
+        if (mpq_sgn(qb) != 0) mpq_div(qc, qc, qb);
+        touch_mpz(mpq_numref(qc));
+      }
+    }
+  }
+
+  mpq_clears(qa, qb, qc, nullptr);
+  mpz_clears(a, b, c, q, r, g, l, nullptr);
+}
+
+static void train_crypto_and_number_theory(gmp_randstate_t rs) {
+  static const mp_bitcnt_t widths[] = { 512, 1024, 2048, 4096 };
+  static const int rounds[]         = { 400, 200, 80, 24 };
+  mpz_t a, b, mod, e, res, s, t, g, p;
+
+  mpz_inits(a, b, mod, e, res, s, t, g, p, nullptr);
+
+  for (size_t k = 0; k < sizeof(widths) / sizeof(widths[0]); ++k) {
+    mp_bitcnt_t bits = widths[k];
+    for (int i = 0; i < rounds[k]; ++i) {
+      mpz_urandomb(a, rs, bits);
+      mpz_urandomb(b, rs, bits);
+      mpz_urandomb(mod, rs, bits);
+      mpz_setbit(mod, 0);
+      mpz_setbit(mod, bits - 1);
+      mpz_urandomb(e, rs, bits > 1024 ? 512 : bits);
+      if (mpz_sgn(e) <= 0) mpz_set_ui(e, 65537ul);
+
+      mpz_powm(res, a, e, mod);
+      mpz_powm_sec(res, a, e, mod);
+      mpz_gcdext(g, s, t, a, mod);
+      if (mpz_invert(res, a, mod)) touch_mpz(res);
+
+      g_sink ^= (uint64_t)(mpz_jacobi(a, mod) + 2)
+              ^ (uint64_t)(mpz_kronecker(a, b) + 2)
+              ^ (uint64_t)mpz_perfect_power_p(a)
+              ^ (uint64_t)mpz_perfect_square_p(a);
+
+      mpz_abs(a, a);
+      mpz_sqrtrem(res, s, a);
+      mpz_root(res, a, 3ul);
+      touch_mpz(res);
+
+      if (bits <= 1024 && (i & 3) == 0) {
+        mpz_nextprime(p, a);
+        g_sink ^= (uint64_t)mpz_probab_prime_p(p, 15);
+      }
+    }
+  }
+
+  mpz_clears(a, b, mod, e, res, s, t, g, p, nullptr);
+}
+
+static void train_toom_fft_and_combinatorics(gmp_randstate_t rs) {
+  static const mp_bitcnt_t widths[] = { 8192, 16384, 32768, 65536, 131072 };
+  static const int rounds[]         = { 40, 24, 12, 6, 3 };
+  mpz_t a, b, prod, q, r, g, s, t;
+
+  mpz_inits(a, b, prod, q, r, g, s, t, nullptr);
+
+  for (size_t k = 0; k < sizeof(widths) / sizeof(widths[0]); ++k) {
+    mp_bitcnt_t bits = widths[k];
+    for (int i = 0; i < rounds[k]; ++i) {
+      mpz_urandomb(a, rs, bits);
+      mpz_urandomb(b, rs, bits);
+      if (mpz_sgn(b) == 0) mpz_set_ui(b, 5);
+
+      mpz_mul(prod, a, b);
+      mpz_mul(r, a, a);
+      mpz_tdiv_qr(q, r, prod, b);
+      mpz_divexact(q, prod, b);
+      mpz_sqrtrem(q, r, prod);
+      touch_mpz(q);
+
+      if (bits <= 32768) {
+        mpz_gcd(g, a, b);
+        mpz_gcdext(g, s, t, a, b);
+        touch_mpz(g);
+      }
+    }
+  }
+
+  mpz_fac_ui(prod, 12000ul);
+  touch_mpz(prod);
+  mpz_fib_ui(prod, 50000ul);
+  touch_mpz(prod);
+  mpz_bin_uiui(prod, 4000ul, 2000ul);
+  touch_mpz(prod);
+
+  mpz_clears(a, b, prod, q, r, g, s, t, nullptr);
+}
+
+static void train_base_conversion(gmp_randstate_t rs) {
+  static const int bases[]          = { 2, 8, 10, 16, 36, 62 };
+  static const mp_bitcnt_t widths[] = { 128, 2048, 16384 };
+  mpz_t a, b;
+  mpz_inits(a, b, nullptr);
+
+  for (mp_bitcnt_t bits : widths) {
+    mpz_urandomb(a, rs, bits);
+    for (int base : bases) {
+      char *s = mpz_get_str(nullptr, base, a);
+      if (s) {
+        mpz_set_str(b, s, base);
+        g_sink ^= (uint64_t)mpz_cmp(a, b) ^ (uint64_t)std::strlen(s);
+        std::free(s);
+      }
+    }
+  }
+
+  mpz_clears(a, b, nullptr);
+}
+
+static void train_mpf(gmp_randstate_t rs) {
+  static const mp_bitcnt_t precs[] = { 64, 256, 1024, 4096 };
+  static const int rounds[]        = { 12000, 6000, 2000, 600 };
+
+  for (size_t k = 0; k < sizeof(precs) / sizeof(precs[0]); ++k) {
+    mpf_t a, b, c;
+    mpf_init2(a, precs[k]);
+    mpf_init2(b, precs[k]);
+    mpf_init2(c, precs[k]);
+    for (int i = 0; i < rounds[k]; ++i) {
+      mpf_urandomb(a, rs, precs[k]);
+      mpf_urandomb(b, rs, precs[k]);
+      if (mpf_sgn(b) == 0) mpf_set_ui(b, 3);
+      mpf_add(c, a, b);
+      mpf_sub(c, c, a);
+      mpf_mul(c, a, b);
+      mpf_div(c, c, b);
+      mpf_sqrt(c, a);
+      mpf_pow_ui(c, b, (unsigned long)(i & 15) + 1ul);
+      g_sink ^= (uint64_t)(mpf_cmp(a, c) + 2);
+    }
+    mpf_clears(a, b, c, nullptr);
+  }
+}
+
+static void train_mpn_kernels(gmp_randstate_t rs) {
+  static const mp_size_t sizes[] = { 1, 2, 4, 8, 16, 32, 64, 128, 512 };
+  const mp_size_t max_n = 512;
+  std::vector<mp_limb_t> a(max_n), b(max_n), out(max_n * 2 + 4), q(max_n + 4);
+  mpz_t tmp;
+  mpz_init(tmp);
+
+  mpz_urandomb(tmp, rs, (mp_bitcnt_t)(max_n * GMP_LIMB_BITS));
+  for (mp_size_t i = 0; i < max_n; ++i) a[i] = mpz_getlimbn(tmp, i) | (i == 0 ? 1ul : 0ul);
+  mpz_urandomb(tmp, rs, (mp_bitcnt_t)(max_n * GMP_LIMB_BITS));
+  for (mp_size_t i = 0; i < max_n; ++i) b[i] = mpz_getlimbn(tmp, i) | (i == 0 ? 3ul : 0ul);
+
+  for (mp_size_t n : sizes) {
+    int reps = (n <= 8) ? 20000 : ((n <= 64) ? 6000 : 1200);
+    for (int i = 0; i < reps; ++i) {
+      mp_limb_t scalar = b[0] | 1ul;
+      unsigned int sh = (unsigned int)(1 + (i % (GMP_LIMB_BITS - 1)));
+      mp_limb_t cy = mpn_add_n(out.data(), a.data(), b.data(), n);
+      cy ^= mpn_sub_n(out.data(), out.data(), b.data(), n);
+      cy ^= mpn_mul_1(out.data(), a.data(), n, scalar);
+      cy ^= mpn_addmul_1(out.data(), b.data(), n, scalar);
+      cy ^= mpn_submul_1(out.data(), a.data(), n, scalar);
+      mpn_mul_n(out.data(), a.data(), b.data(), n);
+      mpn_sqr(out.data(), a.data(), n);
+      cy ^= mpn_lshift(q.data(), a.data(), n, sh);
+      cy ^= mpn_rshift(q.data(), q.data(), n, sh);
+      cy ^= mpn_divrem_1(q.data(), 0, a.data(), n, scalar);
+      cy ^= mpn_gcd_1(a.data(), n, scalar);
+      g_sink ^= (uint64_t)cy ^ (uint64_t)(mpn_cmp(a.data(), b.data(), n) + 2) ^ (uint64_t)out[0];
+    }
+  }
+
+  mpz_clear(tmp);
+}
+
+static void train_gmpxx(gmp_randstate_t rs) {
+  gmp_randclass rr(gmp_randinit_mt);
+  rr.seed(0xC0FFEE42ul);
+  (void)rs;
+
+  for (int i = 1; i <= 4000; ++i) {
+    mpz_class x = rr.get_z_bits(256 + (i & 3) * 256);
+    mpz_class y = rr.get_z_bits(256 + (i & 3) * 256) | 1;
+    mpz_class z = (x * y + x - y) / y;
+    mpz_class g = gcd(x, y);
+    mpz_class l = lcm(x, y);
+    mpz_class s = sqrt(abs(x * y + 1));
+
+    mpq_class q1(x, y);
+    mpq_class q2(y, (x == 0) ? mpz_class(3) : x);
+    q1.canonicalize();
+    q2.canonicalize();
+    mpq_class qr = (q1 + q2) * (q1 - q2);
+
+    mpf_class f1(x, 512);
+    mpf_class f2(y, 512);
+    mpf_class fr = sqrt(abs(f1 / f2 + f1));
+
+    if ((i & 63) == 0) {
+      std::string str = z.get_str(16);
+      mpz_class back(str, 16);
+      g_sink ^= (uint64_t)(back == z) ^ (uint64_t)str.size();
+    }
+
+    g_sink ^= (uint64_t)mpz_size(g.get_mpz_t())
+            ^ (uint64_t)mpz_size(l.get_mpz_t())
+            ^ (uint64_t)mpz_size(s.get_mpz_t())
+            ^ (uint64_t)mpz_size(qr.get_num_mpz_t())
+            ^ (uint64_t)(fr > 0);
+  }
+}
+
+int main(void) {
+  gmp_randstate_t rs;
+  gmp_randinit_mt(rs);
+  gmp_randseed_ui(rs, 0x51A7C0DEu);
+
+  train_small_and_rationals(rs);
+  train_crypto_and_number_theory(rs);
+  train_toom_fft_and_combinatorics(rs);
+  train_base_conversion(rs);
+  train_mpf(rs);
+  train_mpn_kernels(rs);
+  train_gmpxx(rs);
+
+  gmp_randclear(rs);
+  return 0;
+}
+EOF
+}
+
+_run_pgo_workload() {
+  local _llvm_prof="${1:-}"
+  local _trainer_src="$srcdir/gmp-pgo-trainer.cc"
+  local _trainer_bin="$srcdir/gmp-pgo-trainer"
+  local -a _cxx_cmd=(${CXX:-c++})
+
+  (
+    [[ -n "$_llvm_prof" ]] && export LLVM_PROFILE_FILE="$_llvm_prof"
+    export LD_LIBRARY_PATH="$PWD/.libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+    if ! make check; then
+      msg2 "warning: make check returned non-zero during profile collection; continuing"
+    fi
+
+    _write_training_workload "$_trainer_src"
+    if "${_cxx_cmd[@]}" -O2 -I"$PWD" "$_trainer_src" \
+         -L"$PWD/.libs" -Wl,-rpath,"$PWD/.libs" -lgmpxx -lgmp -o "$_trainer_bin"; then
+      timeout --kill-after=5 180 "$_trainer_bin" || true
+      rm -f "$_trainer_bin" "$_trainer_src"
+    else
+      msg2 "warning: failed to build custom GMP C++ trainer; continuing with make check profile"
+    fi
+  )
+}
 
 build() {
-  cd $pkgname-$pkgver
+  cd "$pkgname-$pkgver"
 
-  ./configure --build=${CHOST} \
-    --prefix=/usr \
-    --enable-cxx \
-    --enable-fat
-  make
+  local _cc_kind
+  _cc_kind="$(_detect_cc_kind)"
+  _setup_toolchain "$_cc_kind"
+  msg2 "Detected compiler family: ${_cc_kind} (CC=${CC})"
+
+  local _orig_cflags _orig_cxxflags _orig_ldflags
+  _orig_cflags="$(_sanitize_cflags "$_cc_kind" "${CFLAGS:-}")"
+  _orig_cxxflags="$(_sanitize_cflags "$_cc_kind" "${CXXFLAGS:-}")"
+  _orig_ldflags="$(_sanitize_ldflags "$_cc_kind" "${LDFLAGS:-}")"
+
+  # GMP 6.3.0 configure fails under GCC 15+'s default -std=gnu23.
+  if [[ "$_cc_kind" == gcc ]]; then
+    local _gcc_major
+    _gcc_major="$("${CC%% *}" -dumpversion | cut -d. -f1)"
+    if (( _gcc_major >= 15 )) && [[ " $_orig_cflags " != *" -std="* ]]; then
+      _orig_cflags+=" -std=gnu17"
+    fi
+  fi
+
+  local _pgo_dir="$srcdir/pgo"
+  local _cspgo_dir="$srcdir/cspgo"
+  local _bolt_dir="$srcdir/bolt"
+  rm -rf "$_pgo_dir" "$_cspgo_dir" "$_bolt_dir"
+  mkdir -p "$_pgo_dir" "$_cspgo_dir" "$_bolt_dir"
+
+  local -a _common_configure=(
+    --build="$CHOST"
+    --prefix=/usr
+    --enable-cxx
+  )
+
+  case "$_cc_kind" in
+    clang)
+      if ! command -v llvm-profdata >/dev/null 2>&1; then
+        warning "llvm-profdata not found; building without PGO"
+        CFLAGS="$_orig_cflags" CXXFLAGS="$_orig_cxxflags" LDFLAGS="$_orig_ldflags" \
+          ./configure "${_common_configure[@]}"
+        make
+        return 0
+      fi
+
+      local _mllvm="-mllvm -vp-counters-per-site=16 -mllvm -runtime-counter-relocation -mllvm -enable-value-profiling"
+      local _silence_cflags="-Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -Wno-backend-plugin -mllvm -no-pgo-warn-mismatch=true -mllvm -pgo-warn-missing-function=false"
+      local _silence_ldflags=""
+      [[ " $CC $_orig_ldflags " == *" -fuse-ld=lld"* ]] && _silence_ldflags="-Wl,--no-lto-pgo-warn-mismatch"
+      local _final_prof=""
+
+      # ── Stage 1: IR-PGO instrumented build ──────────────────────────
+      msg2 "LLVM PGO Stage 1/3: IR instrumentation"
+      CFLAGS="$_orig_cflags -fprofile-generate=$_pgo_dir -fprofile-update=atomic $_mllvm" \
+      CXXFLAGS="$_orig_cxxflags -fprofile-generate=$_pgo_dir -fprofile-update=atomic $_mllvm" \
+      LDFLAGS="$_orig_ldflags -fprofile-generate=$_pgo_dir" \
+        ./configure "${_common_configure[@]}"
+      make
+      _run_pgo_workload "$_pgo_dir/%16m.profraw"
+      _merge_profraw_dir "$_pgo_dir" "$_pgo_dir/merged.profdata"
+      _final_prof="$_pgo_dir/merged.profdata"
+
+      make distclean
+
+      # ── Stage 2: CS-PGO instrumented build ──────────────────────────
+      if _cc_supports_flag "-fcs-profile-generate=$_cspgo_dir" "$_orig_ldflags"; then
+        msg2 "LLVM PGO Stage 2/3: CS-PGO instrumentation"
+        CFLAGS="$_orig_cflags -fprofile-use=$_pgo_dir/merged.profdata -fcs-profile-generate=$_cspgo_dir -fprofile-update=atomic $_mllvm $_silence_cflags" \
+        CXXFLAGS="$_orig_cxxflags -fprofile-use=$_pgo_dir/merged.profdata -fcs-profile-generate=$_cspgo_dir -fprofile-update=atomic $_mllvm $_silence_cflags" \
+        LDFLAGS="$_orig_ldflags -fprofile-use=$_pgo_dir/merged.profdata -fcs-profile-generate=$_cspgo_dir${_silence_ldflags:+ $_silence_ldflags}" \
+          ./configure "${_common_configure[@]}"
+        make
+        _run_pgo_workload "$_cspgo_dir/%16m.profraw"
+
+        # Merge order per LLVM CS-PGO docs: stage-1 .profdata FIRST.
+        if find "$_cspgo_dir" -maxdepth 1 -type f -name '*.profraw' | grep -q .; then
+          _merge_profraw_dir "$_cspgo_dir" "$_cspgo_dir/final.profdata" "$_pgo_dir/merged.profdata"
+          _final_prof="$_cspgo_dir/final.profdata"
+        else
+          warning "No CS-PGO .profraw files produced; falling back to stage-1 IR profile"
+        fi
+
+        make distclean
+      else
+        warning "Toolchain lacks -fcs-profile-generate; using stage-1 IR profile"
+      fi
+
+      # ── Stage 3: Final optimized build (with --emit-relocs for BOLT) ─
+      local _emit_relocs=""
+      command -v llvm-bolt >/dev/null 2>&1 && _emit_relocs="-Wl,--emit-relocs"
+
+      msg2 "LLVM PGO Stage 3/3: final optimized build ($_final_prof)"
+      CFLAGS="$_orig_cflags -fprofile-use=$_final_prof $_silence_cflags" \
+      CXXFLAGS="$_orig_cxxflags -fprofile-use=$_final_prof $_silence_cflags" \
+      LDFLAGS="$_orig_ldflags -fprofile-use=$_final_prof${_silence_ldflags:+ $_silence_ldflags}${_emit_relocs:+ $_emit_relocs}" \
+        ./configure "${_common_configure[@]}"
+      make
+
+      # ── Stage 4: BOLT optimization (with post-BOLT verification) ─────
+      if ! command -v llvm-bolt >/dev/null 2>&1; then
+        msg2 "Stage 4: llvm-bolt not found; skipping BOLT."
+      else
+        msg2 "Stage 4: BOLT optimization of libgmp.so / libgmpxx.so..."
+        local _so_file _so_name _bolt_any=0 _merged
+
+        for _so_file in .libs/libgmp.so.*.*.* .libs/libgmpxx.so.*.*.*; do
+          [[ -f "$_so_file" && ! -L "$_so_file" ]] || continue
+          _so_name="$(basename "$_so_file")"
+          cp -f "$_so_file" "$_bolt_dir/${_so_name}.orig"
+
+          if llvm-bolt "$_bolt_dir/${_so_name}.orig" \
+               --instrument \
+               --instrumentation-file-append-pid \
+               --instrumentation-file="$_bolt_dir/${_so_name}.fdata" \
+               -o "$_bolt_dir/${_so_name}.instr"; then
+            cp -f "$_bolt_dir/${_so_name}.instr" "$_so_file"
+            _bolt_any=1
+          else
+            warning "BOLT instrumentation failed for ${_so_name}; restoring original"
+            cp -f "$_bolt_dir/${_so_name}.orig" "$_so_file"
+          fi
+        done
+
+        if (( _bolt_any )); then
+          ldconfig -n .libs 2>/dev/null || true
+          _run_pgo_workload
+
+          for _so_file in .libs/libgmp.so.*.*.* .libs/libgmpxx.so.*.*.*; do
+            [[ -f "$_so_file" && ! -L "$_so_file" ]] || continue
+            _so_name="$(basename "$_so_file")"
+            [[ -f "$_bolt_dir/${_so_name}.orig" ]] || continue
+
+            local -a _fdata_files=()
+            shopt -s nullglob
+            _fdata_files=("$_bolt_dir/${_so_name}".fdata*)
+            shopt -u nullglob
+
+            if (( ! ${#_fdata_files[@]} )); then
+              warning "No BOLT fdata for ${_so_name}; restoring original"
+              cp -f "$_bolt_dir/${_so_name}.orig" "$_so_file"
+              continue
+            fi
+
+            _merged="$_bolt_dir/${_so_name}.merged.fdata"
+            if command -v merge-fdata >/dev/null 2>&1; then
+              merge-fdata "${_fdata_files[@]}" > "$_merged" 2>/dev/null || \
+                cat "${_fdata_files[@]}" > "$_merged"
+            else
+              cat "${_fdata_files[@]}" > "$_merged"
+            fi
+
+            if [[ ! -s "$_merged" ]]; then
+              warning "Empty BOLT data for ${_so_name}; restoring original"
+              cp -f "$_bolt_dir/${_so_name}.orig" "$_so_file"
+              continue
+            fi
+
+            if llvm-bolt "$_bolt_dir/${_so_name}.orig" \
+                 --data="$_merged" \
+                 --relocs \
+                 --reorder-blocks=ext-tsp \
+                 --reorder-functions=cdsort \
+                 --split-functions \
+                 --split-all-cold \
+                 --split-strategy=cdsplit \
+                 --icf=safe \
+                 --plt=hot \
+                 --peepholes=all \
+                 --indirect-call-promotion=all \
+                 --jump-tables=aggressive \
+                 --x86-strip-redundant-address-size \
+                 --dyno-stats \
+                 -o "$_bolt_dir/${_so_name}.bolt" && \
+               [[ -s "$_bolt_dir/${_so_name}.bolt" ]]; then
+              install -m755 "$_bolt_dir/${_so_name}.bolt" "$_so_file"
+              msg2 "BOLT applied to ${_so_name}"
+            else
+              warning "BOLT optimization failed for ${_so_name}; restoring original"
+              cp -f "$_bolt_dir/${_so_name}.orig" "$_so_file"
+            fi
+          done
+
+          # Validate BOLTed shared libs; roll back automatically on any regression.
+          if ! make check; then
+            warning "Post-BOLT make check failed; rolling back to CS-PGO originals"
+            for _so_file in .libs/libgmp.so.*.*.* .libs/libgmpxx.so.*.*.*; do
+              [[ -f "$_so_file" && ! -L "$_so_file" ]] || continue
+              _so_name="$(basename "$_so_file")"
+              [[ -f "$_bolt_dir/${_so_name}.orig" ]] && cp -f "$_bolt_dir/${_so_name}.orig" "$_so_file"
+              rm -f "$_bolt_dir/${_so_name}.bolt"
+            done
+          fi
+        fi
+      fi
+      ;;
+
+    gcc)
+      local _gcc_gen="-fprofile-generate=$_pgo_dir -fprofile-update=atomic -fprofile-correction -fprofile-reproducible=parallel-runs"
+      local _gcc_use_cflags="-fprofile-use=$_pgo_dir -fprofile-correction -fprofile-reproducible=parallel-runs -fprofile-partial-training -Wno-coverage-mismatch -Wno-missing-profile"
+      local _gcc_use_ldflags="-fprofile-use=$_pgo_dir -fprofile-correction -fprofile-reproducible=parallel-runs"
+
+      msg2 "GCC PGO Stage 1/2: instrumented build"
+      CFLAGS="$_orig_cflags $_gcc_gen" \
+      CXXFLAGS="$_orig_cxxflags $_gcc_gen" \
+      LDFLAGS="$_orig_ldflags $_gcc_gen" \
+        ./configure "${_common_configure[@]}"
+      make
+      _run_pgo_workload
+
+      make distclean
+
+      if (( $(find "$_pgo_dir" -type f -name '*.gcda' 2>/dev/null | wc -l) > 0 )); then
+        msg2 "GCC PGO Stage 2/2: final optimized build"
+        CFLAGS="$_orig_cflags $_gcc_use_cflags" \
+        CXXFLAGS="$_orig_cxxflags $_gcc_use_cflags" \
+        LDFLAGS="$_orig_ldflags $_gcc_use_ldflags" \
+          ./configure "${_common_configure[@]}"
+      else
+        warning "No .gcda files produced; falling back to non-PGO build"
+        CFLAGS="$_orig_cflags" CXXFLAGS="$_orig_cxxflags" LDFLAGS="$_orig_ldflags" \
+          ./configure "${_common_configure[@]}"
+      fi
+      make
+      ;;
+
+    *)
+      warning "Unrecognized compiler (${CC}); building without PGO"
+      CFLAGS="$_orig_cflags" CXXFLAGS="$_orig_cxxflags" LDFLAGS="$_orig_ldflags" \
+        ./configure "${_common_configure[@]}"
+      make
+      ;;
+  esac
+
+  # Do NOT delete $_pgo_dir / $_cspgo_dir here: libtool relinks libgmpxx.so
+  # during `make install` using the recorded -fprofile-use path in .la files.
 }
 
 check() {
-  cd $pkgname-$pkgver
+  cd "$pkgname-$pkgver"
+  _setup_toolchain "$(_detect_cc_kind)"
   make check
 }
 
 package() {
-  cd $pkgname-$pkgver
-  make DESTDIR="${pkgdir}" install
+  cd "$pkgname-$pkgver"
+  make DESTDIR="$pkgdir" install
+
+  # Preserve verified BOLTed shared libraries: libtool relinks libgmpxx.so
+  # during `make install`, which otherwise discards its BOLT optimization.
+  local _bolt_so _so_name
+  for _bolt_so in "$srcdir"/bolt/libgmp.so.*.*.*.bolt "$srcdir"/bolt/libgmpxx.so.*.*.*.bolt; do
+    [[ -s "$_bolt_so" ]] || continue
+    _so_name="$(basename "$_bolt_so" .bolt)"
+    if [[ -f "$pkgdir/usr/lib/${_so_name}" && ! -L "$pkgdir/usr/lib/${_so_name}" ]]; then
+      install -m755 "$_bolt_so" "$pkgdir/usr/lib/${_so_name}"
+      msg2 "Installed verified BOLTed ${_so_name}"
+    fi
+  done
+
+  find "$pkgdir" \( -name '*.gcda' -o -name '*.gcno' -o -name '*.profraw' -o -name '*.profdata' \) -delete 2>/dev/null || true
 }
