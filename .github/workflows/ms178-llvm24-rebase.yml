@@ -43,7 +43,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fish cmake ninja-build python3 python3-pip             libzstd-dev zlib1g-dev libxml2-dev libedit-dev libncurses-dev
 
-      - name: Pin exact upstream main and apply the uploaded stack
+      - name: Apply patch at its declared base and perform a real Git rebase
         id: rebase
         shell: bash
         run: |
@@ -54,9 +54,9 @@ jobs:
           PATCH_BASE=0a1e11e9dec637d1bf1317e9155fb5f66d0195cf
           PATCH_FILE="$GITHUB_WORKSPACE/toolchain-experimental/llvm-bolt-scripts-master/ms178-llvm24.patch"
           LLVM_SRC="$RUNNER_TEMP/llvm-project"
+
           {
             echo "upstream_sha=$UPSTREAM_SHA"
-            echo "upstream_url=https://github.com/llvm/llvm-project"
             echo "upstream_commit_date=2026-12-25T16:12:19Z"
             echo "patch_base=$PATCH_BASE"
             echo "patch_file_sha256=$(sha256sum "$PATCH_FILE" | awk '{print $1}')"
@@ -67,48 +67,64 @@ jobs:
           git -C "$LLVM_SRC" remote add origin https://github.com/llvm/llvm-project.git
           git -C "$LLVM_SRC" config core.autocrlf false
           git -C "$LLVM_SRC" config advice.detachedHead false
-          git -C "$LLVM_SRC" fetch --filter=blob:none --depth=1 origin "$UPSTREAM_SHA"
-          git -C "$LLVM_SRC" fetch --filter=blob:none --depth=1 origin "$PATCH_BASE"
-          git -C "$LLVM_SRC" checkout --detach "$UPSTREAM_SHA"
-          git -C "$LLVM_SRC" cat-file -e "$PATCH_BASE^{commit}"
           git -C "$LLVM_SRC" config user.name "ms178 LLVM Rebase"
           git -C "$LLVM_SRC" config user.email "ms178-llvm-rebase@users.noreply.github.com"
 
-          set +e
-          git -C "$LLVM_SRC" apply --check --whitespace=nowarn "$PATCH_FILE" >"$OUT/strict-apply-check.log" 2>&1
-          strict_rc=$?
-          set -e
-          echo "strict_apply_exit=$strict_rc" | tee -a "$OUT/BASELINE.txt"
+          # The patch base is 444 commits behind main. Fetch enough commit
+          # ancestry for Git's rebase merge-base calculation, while lazily
+          # fetching file blobs as the base tree is checked out.
+          git -C "$LLVM_SRC" fetch --filter=blob:none --depth=600 origin "$UPSTREAM_SHA"
+          if ! git -C "$LLVM_SRC" cat-file -e "$PATCH_BASE^{commit}" 2>/dev/null; then
+            git -C "$LLVM_SRC" fetch --filter=blob:none --deepen=600 origin "$UPSTREAM_SHA"
+          fi
+          git -C "$LLVM_SRC" cat-file -e "$PATCH_BASE^{commit}"
+          git -C "$LLVM_SRC" merge-base --is-ancestor "$PATCH_BASE" "$UPSTREAM_SHA"
+          echo "patch_base_is_ancestor=true" | tee -a "$OUT/BASELINE.txt"
+          git -C "$LLVM_SRC" merge-base "$PATCH_BASE" "$UPSTREAM_SHA" | tee "$OUT/merge-base.txt"
 
-          if [ "$strict_rc" -eq 0 ]; then
-            git -C "$LLVM_SRC" apply --index --whitespace=nowarn "$PATCH_FILE"
-            echo "apply_mode=strict-exact" | tee -a "$OUT/BASELINE.txt"
-          else
-            set +e
-            git -C "$LLVM_SRC" apply --3way --index --whitespace=nowarn "$PATCH_FILE" >"$OUT/threeway-apply.log" 2>&1
-            threeway_rc=$?
-            set -e
-            echo "threeway_apply_exit=$threeway_rc" | tee -a "$OUT/BASELINE.txt"
-            git -C "$LLVM_SRC" status --short >"$OUT/git-status-after-apply.txt" || true
-            git -C "$LLVM_SRC" ls-files -u >"$OUT/unmerged-index.txt" || true
-            git -C "$LLVM_SRC" diff --binary >"$OUT/threeway-working-tree.diff" || true
-            if [ "$threeway_rc" -ne 0 ] || [ -s "$OUT/unmerged-index.txt" ]; then
-              echo "REBASE_BLOCKED_BY_CONFLICTS" >"$OUT/RESULT.txt"
-              git -C "$LLVM_SRC" diff --name-only --diff-filter=U >"$OUT/conflicted-files.txt" || true
-              exit 23
-            fi
-            echo "apply_mode=threeway-auto-merge" | tee -a "$OUT/BASELINE.txt"
+          # Reproduce the patch's actual parent tree first. This guarantees
+          # that Git has the original base blobs for every three-way merge.
+          git -C "$LLVM_SRC" checkout -b ms178-original-stack "$PATCH_BASE"
+          git -C "$LLVM_SRC" apply --check --whitespace=nowarn "$PATCH_FILE" >"$OUT/original-base-apply-check.log" 2>&1
+          git -C "$LLVM_SRC" apply --index --whitespace=nowarn "$PATCH_FILE"
+          git -C "$LLVM_SRC" diff --cached --check
+          git -C "$LLVM_SRC" commit -m "ms178 LLVM 24 patch stack (original base)"
+          ORIGINAL_PATCH_COMMIT=$(git -C "$LLVM_SRC" rev-parse HEAD)
+          echo "original_patch_commit=$ORIGINAL_PATCH_COMMIT" | tee -a "$OUT/BASELINE.txt"
+
+          # Rebase that single patch commit onto exact current upstream main.
+          set +e
+          git -C "$LLVM_SRC" rebase "$UPSTREAM_SHA" >"$OUT/git-rebase.log" 2>&1
+          rebase_rc=$?
+          set -e
+          echo "git_rebase_exit=$rebase_rc" | tee -a "$OUT/BASELINE.txt"
+          if [ "$rebase_rc" -ne 0 ]; then
+            git -C "$LLVM_SRC" status --short >"$OUT/rebase-status.txt" || true
+            git -C "$LLVM_SRC" diff --name-only --diff-filter=U >"$OUT/conflicted-files.txt" || true
+            git -C "$LLVM_SRC" diff --cc >"$OUT/rebase-conflict-diff.txt" || true
+            mkdir -p "$OUT/conflict-stages"
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              safe=$(printf '%s' "$f" | tr '/' '_')
+              for stage in 1 2 3; do
+                git -C "$LLVM_SRC" show ":$stage:$f" >"$OUT/conflict-stages/$safe.stage$stage" 2>/dev/null || true
+              done
+              cp "$LLVM_SRC/$f" "$OUT/conflict-stages/$safe.worktree" 2>/dev/null || true
+            done <"$OUT/conflicted-files.txt"
+            echo "REBASE_NEEDS_SEMANTIC_CONFLICT_RESOLUTION" >"$OUT/RESULT.txt"
+            exit 23
           fi
 
-          git -C "$LLVM_SRC" diff --cached --check
-          git -C "$LLVM_SRC" diff --check
-          git -C "$LLVM_SRC" diff --cached --stat >"$OUT/rebased-diff-stat.txt"
-          git -C "$LLVM_SRC" status --short >"$OUT/rebased-status.txt"
+          test "$(git -C "$LLVM_SRC" rev-parse HEAD^)" = "$UPSTREAM_SHA"
+          git -C "$LLVM_SRC" diff "$UPSTREAM_SHA" --check
+          git -C "$LLVM_SRC" diff "$UPSTREAM_SHA" --stat >"$OUT/rebased-diff-stat.txt"
+          git -C "$LLVM_SRC" diff "$UPSTREAM_SHA" --name-only >"$OUT/changed-files.txt"
           {
             echo "REBASE_APPLIED"
             echo "upstream_sha=$UPSTREAM_SHA"
             echo "patch_base=$PATCH_BASE"
-            echo "changed_files=$(git -C "$LLVM_SRC" diff --cached --name-only | wc -l)"
+            echo "rebased_commit=$(git -C "$LLVM_SRC" rev-parse HEAD)"
+            echo "changed_files=$(wc -l <"$OUT/changed-files.txt")"
           } >"$OUT/RESULT.txt"
 
       - name: Update build script pin and version
