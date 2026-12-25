@@ -1,13 +1,18 @@
 # Maintainer: ms178
+# Perfected compiler-agnostic PGO/CS-PGO/BOLT build:
+#  * GCC   : 2-stage PGO
+#  * Clang : 3-stage IR-PGO + CS-PGO + Stage 4 BOLT on non-wtext libs only
+#            (auto-skips self-modifying wtext/WX stub libs, localizes BOLT __hot_* markers,
+#             and uses GNU nm for symbols-check.py compatibility)
 
 _pkgname=libglvnd
 pkgname=${_pkgname}-git
-pkgver=1.7.0.r14.c046a760
-pkgrel=3
-pkgdesc='The GL Vendor-Neutral Dispatch library (custom desktop/gaming CS-PGO + BOLT optimized)'
+pkgver=1.7.1.r0.cb80b23f
+pkgrel=2
+pkgdesc='The GL Vendor-Neutral Dispatch library (compiler-agnostic PGO/BOLT)'
 arch=('x86_64')
 url='https://gitlab.freedesktop.org/glvnd/libglvnd'
-license=('custom')
+license=('MIT')
 
 depends=(
   'glibc'
@@ -15,11 +20,9 @@ depends=(
   'libxext'
 )
 
+# clang/llvm/lld are only needed when CC=clang; llvm-bolt is optional for Stage 4.
 makedepends=(
   'git'
-  'clang'
-  'llvm'
-  'lld'
   'meson'
   'ninja'
   'python'
@@ -53,10 +56,10 @@ provides=(
 )
 
 conflicts=('libglvnd')
-
 source=("git+https://gitlab.freedesktop.org/glvnd/libglvnd.git")
 sha256sums=('SKIP')
 
+# Keep !lto: libglvnd uses inline-asm runtime-patched entrypoint stub sections.
 options=('!lto' 'strip')
 
 pkgver() {
@@ -65,19 +68,183 @@ pkgver() {
 }
 
 # ──────────────────────────────────────────────────────────────────────
-# Toolchain
+# Toolchain & flag sanitization (compiler-agnostic)
 # ──────────────────────────────────────────────────────────────────────
 
-setup_llvm_toolchain() {
-  export CC="clang -fuse-ld=lld"
-  export CXX="clang++ -fuse-ld=lld"
-  export AR=llvm-ar
-  export NM=llvm-nm
-  export STRIP=llvm-strip
-  export RANLIB=llvm-ranlib
-  export READELF=llvm-readelf
-  export OBJCOPY=llvm-objcopy
-  export OBJDUMP=llvm-objdump
+_detect_cc_kind() {
+  local -a _cc_cmd=(${CC:-cc})
+  local _ver
+  _ver="$("${_cc_cmd[@]}" --version 2>/dev/null | head -n1 || true)"
+  if [[ "$_ver" == *clang* || "$_ver" == *LLVM* ]]; then
+    printf 'clang'
+  elif [[ "$_ver" == *gcc* || "$_ver" == *GCC* || "$_ver" == *"Free Software Foundation"* ]]; then
+    printf 'gcc'
+  else
+    printf 'unknown'
+  fi
+}
+
+setup_toolchain() {
+  local _kind="$1"
+  local _cand _ar_name _nm_name _ranlib_name _cc_base _cc_raw _cxx_raw
+  _cc_raw="${CC:-cc}"
+  _cxx_raw="${CXX:-c++}"
+
+  case "$_kind" in
+    clang)
+      if [[ " ${_cc_raw} " != *" -fuse-ld="* ]] && command -v ld.lld >/dev/null 2>&1; then
+        export CC="${_cc_raw} -fuse-ld=lld"
+        export CXX="${_cxx_raw} -fuse-ld=lld"
+      else
+        export CC="$_cc_raw"
+        export CXX="$_cxx_raw"
+      fi
+      command -v llvm-ar      >/dev/null 2>&1 && export AR="$(command -v llvm-ar)"
+      command -v llvm-ranlib  >/dev/null 2>&1 && export RANLIB="$(command -v llvm-ranlib)"
+      command -v llvm-strip   >/dev/null 2>&1 && export STRIP="$(command -v llvm-strip)"
+      command -v llvm-readelf >/dev/null 2>&1 && export READELF="$(command -v llvm-readelf)"
+      command -v llvm-objcopy >/dev/null 2>&1 && export OBJCOPY="$(command -v llvm-objcopy)"
+      command -v llvm-objdump >/dev/null 2>&1 && export OBJDUMP="$(command -v llvm-objdump)"
+      # Prefer GNU nm for Meson because bin/symbols-check.py parses `nm -gP`
+      # expecting 2-field `sym w` (llvm-nm prints `sym w 0 0` and fails).
+      if command -v /usr/bin/nm >/dev/null 2>&1; then
+        export NM="/usr/bin/nm"
+      elif command -v llvm-nm >/dev/null 2>&1; then
+        export NM="$(command -v llvm-nm)"
+      fi
+      ;;
+    gcc)
+      export CC="$_cc_raw"
+      export CXX="$_cxx_raw"
+      _cc_base="$(basename "${CC%% *}")"
+      case "$_cc_base" in
+        gcc-*)
+          _ar_name="${_cc_base/gcc/gcc-ar}"
+          _nm_name="${_cc_base/gcc/gcc-nm}"
+          _ranlib_name="${_cc_base/gcc/gcc-ranlib}"
+          ;;
+        *)
+          _ar_name=gcc-ar
+          _nm_name=gcc-nm
+          _ranlib_name=gcc-ranlib
+          ;;
+      esac
+      for _cand in "$_ar_name" gcc-ar; do
+        command -v "$_cand" >/dev/null 2>&1 && { export AR="$(command -v "$_cand")"; break; }
+      done
+      if command -v /usr/bin/nm >/dev/null 2>&1; then
+        export NM="/usr/bin/nm"
+      else
+        for _cand in "$_nm_name" gcc-nm; do
+          command -v "$_cand" >/dev/null 2>&1 && { export NM="$(command -v "$_cand")"; break; }
+        done
+      fi
+      for _cand in "$_ranlib_name" gcc-ranlib; do
+        command -v "$_cand" >/dev/null 2>&1 && { export RANLIB="$(command -v "$_cand")"; break; }
+      done
+      ;;
+    *)
+      export CC="$_cc_raw"
+      export CXX="$_cxx_raw"
+      ;;
+  esac
+}
+
+# Pure-Bash flag sanitizers: strip flags that miscompile or merge distinct
+# runtime-patched GL dispatch stubs (LLVM #231864 DFAJumpThreading, GVNHoist,
+# adce-remove-loops, Polly/OpenMP, whole-archive mimalloc, forced host libs,
+# C++-only vtable flags, merge-all-constants, --icf=all -> --icf=none).
+_sanitize_cflags() {
+  local _kind="$1" _in="$2"
+  local -a _toks _out=()
+  read -r -a _toks <<< "$_in"
+  local _i=0 _n="${#_toks[@]}" _t _nxt
+
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+    if [[ "$_kind" == clang && "$_t" == "-mllvm" ]]; then
+      case "$_nxt" in
+        -polly*|-enable-dfa-jump-thread*|-enable-gvn-hoist*|-adce-remove-loops*)
+          _i=$(( _i + 2 ))
+          continue
+          ;;
+      esac
+    fi
+    case "$_t" in
+      -fopenmp|-fopenmp-version=*|-fwhole-program-vtables|-fsplit-lto-unit|-fmerge-all-constants|-flto|-flto=*)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+    esac
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  if [[ "$_kind" == clang ]]; then
+    _out+=(-mllvm -enable-dfa-jump-thread=false)
+  fi
+
+  printf '%s' "${_out[*]}"
+}
+
+_sanitize_ldflags() {
+  local _kind="$1" _in="$2"
+  local -a _toks _out=()
+  read -r -a _toks <<< "$_in"
+  local _i=0 _j _n="${#_toks[@]}" _t _nxt _has_mimalloc
+
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+    if [[ "$_t" == "-Wl,--push-state" ]]; then
+      _j=$(( _i + 1 ))
+      _has_mimalloc=0
+      while (( _j < _n )) && [[ "${_toks[_j]}" != "-Wl,--pop-state" ]]; do
+        [[ "${_toks[_j]}" == "-lmimalloc" ]] && _has_mimalloc=1
+        _j=$(( _j + 1 ))
+      done
+      if (( _j < _n && _has_mimalloc )); then
+        _i=$(( _j + 1 ))
+        continue
+      fi
+    fi
+    if [[ "$_kind" == clang && "$_t" == "-Wl,-mllvm" ]]; then
+      case "$_nxt" in
+        -Wl,-polly*|-Wl,-enable-dfa-jump-thread*|-Wl,-enable-gvn-hoist*|-Wl,-adce-remove-loops*)
+          _i=$(( _i + 2 ))
+          continue
+          ;;
+      esac
+    fi
+    case "$_t" in
+      -lmimalloc|-lpthread|-lstdc++|-lm|-ldl|-fopenmp|-fopenmp-version=*|-fwhole-program-vtables|-fsplit-lto-unit|-fmerge-all-constants|-flto|-flto=*)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+      -Wl,--icf=all|-Wl,--icf=safe)
+        # Never fold identical GL dispatch trampoline stubs together.
+        _out+=("-Wl,--icf=none")
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+    esac
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  printf '%s' "${_out[*]}"
+}
+
+_cc_supports_flag() {
+  local _flag="$1" _ldflags="${2:-}" _tdir _rc
+  local -a _cc_cmd=(${CC:-cc})
+  _tdir="$(mktemp -d "${srcdir:-.}/.glvnd-check.XXXXXX")"
+  printf 'int main(void){return 0;}\n' > "$_tdir/x.c"
+  "${_cc_cmd[@]}" "$_tdir/x.c" -o "$_tdir/x" $_ldflags "$_flag" >/dev/null 2>&1
+  _rc=$?
+  rm -rf "$_tdir"
+  return $_rc
 }
 
 # ──────────────────────────────────────────────────────────────────────
@@ -106,6 +273,7 @@ stage_install() {
 get_stage_libdir() {
   local instroot="$1"
   local outvar="$2"
+  local d
 
   for d in "$instroot/usr/lib" "$instroot/usr/lib64"; do
     if [[ -d "$d" ]]; then
@@ -161,7 +329,6 @@ show_generated_profiles() {
 
   count=$(find "$profdir" -maxdepth 1 -name '*.profraw' 2>/dev/null | wc -l)
   echo "  -> ${label}: generated ${count} raw profile file(s)"
-  find "$profdir" -maxdepth 1 -name '*.profraw' -printf '     %f\n' 2>/dev/null | head -20 || true
 }
 
 show_bolt_fdata() {
@@ -174,6 +341,20 @@ show_bolt_fdata() {
   else
     echo "     (none)"
   fi
+}
+
+# Detect self-modifying code sections (libglvnd's 'wtext' or any W+X section).
+# BOLT instrumentation/rewriting breaks runtime-patched entry_x86_64_tls stubs
+# and causes SIGSEGV on glXMakeContextCurrent / EGL/GL calls.
+_has_self_modifying_section() {
+  local _so="$1"
+  "${READELF:-readelf}" -SW "$_so" 2>/dev/null | awk '
+    /\[ *[0-9]+\]/ {
+      sub(/^.*\[ *[0-9]+\] */, "")
+      if ($1 == "wtext" || ($7 ~ /W/ && $7 ~ /X/)) found = 1
+    }
+    END { exit !found }
+  '
 }
 
 collect_bolt_targets() {
@@ -194,6 +375,7 @@ collect_bolt_targets() {
   local -A seen=()
   local pattern file
 
+  echo "=== BOLT target discovery ==="
   for pattern in "${patterns[@]}"; do
     while IFS= read -r -d '' file; do
       [[ -L "$file" ]] && continue
@@ -201,24 +383,26 @@ collect_bolt_targets() {
       "${READELF:-readelf}" -h "$file" >/dev/null 2>&1 || continue
       [[ -n "${seen[$file]:-}" ]] && continue
       seen["$file"]=1
+
+      if _has_self_modifying_section "$file"; then
+        echo "  -> SKIP (self-modifying wtext/WX stubs, CS-PGO only): $file"
+        continue
+      fi
+
+      echo "  -> BOLT: $file"
       _out_ref+=("$file")
     done < <(find "$buildroot" -type f -name "$pattern" -print0 2>/dev/null)
   done
-
-  echo "=== BOLT target discovery ==="
-  local item
-  for item in "${_out_ref[@]}"; do
-    echo "  -> $item"
-  done
-  echo "=== End BOLT target discovery ==="
+  echo "=== End BOLT target discovery (${#_out_ref[@]} safe target(s)) ==="
 }
 
 probe_c_feature() {
   local incdir="$1"
   local code="$2"
+  local -a _cc_cmd=(${CC:-cc})
 
   printf '%s\n' "$code" | \
-    clang -std=gnu17 -fsyntax-only -x c - \
+    "${_cc_cmd[@]}" -std=gnu17 -fsyntax-only -x c - \
       -I"$incdir" -I/usr/include \
       >/dev/null 2>&1
 }
@@ -244,19 +428,6 @@ detect_glvnd_optional_apis() {
 
 # ──────────────────────────────────────────────────────────────────────
 # PGO / BOLT workload — comprehensive libglvnd dispatch exerciser
-#
-# Key insight: libglvnd is a DISPATCH library.  The performance-critical
-# code is:
-#   1. Dispatch table generation and patching (entrypoint stubs)
-#   2. Thread-local dispatch table lookups (__glDispatch_*)
-#   3. Vendor string / extension queries through the dispatch layer
-#   4. glXGetProcAddress / eglGetProcAddress resolution
-#   5. Dynamic vendor loading / context creation & destruction
-#   6. Concurrent multi-threaded access to all of the above
-#   7. dlopen/dlsym of the libraries themselves
-#
-# The previous workload only scratched #4 and #7 lightly.
-# This version massively expands coverage of all 7 areas.
 # ──────────────────────────────────────────────────────────────────────
 
 create_glvnd_workload_source() {
@@ -270,7 +441,6 @@ create_glvnd_workload_source() {
 #include <stdbool.h>
 #include <stdint.h>
 #include <pthread.h>
-#include <sched.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <GL/gl.h>
@@ -291,9 +461,20 @@ create_glvnd_workload_source() {
 #define EGL_PLATFORM_SURFACELESS_MESA 0x31DD
 #endif
 
-typedef EGLDisplay (*PFNEGLGETPLATFORMDISPLAYEXTPROC)(EGLenum, void*, const EGLint*);
+typedef EGLDisplay (*pfn_egl_get_platform_display_ext)(EGLenum, void *, const EGLint *);
 
-/* ── Utility ────────────────────────────────────────────────────── */
+/* Local typedefs avoid collisions between <GL/glext.h> and <GLES2/gl2.h> */
+typedef void     (*pfn_gen_objs)(GLsizei, GLuint *);
+typedef void     (*pfn_bind_obj)(GLuint);
+typedef void     (*pfn_bind_target_obj)(GLenum, GLuint);
+typedef void     (*pfn_buf_data)(GLenum, ptrdiff_t, const void *, GLenum);
+typedef void     (*pfn_buf_subdata)(GLenum, ptrdiff_t, ptrdiff_t, const void *);
+typedef void     (*pfn_active_tex)(GLenum);
+typedef void     (*pfn_bind_sampler)(GLuint, GLuint);
+typedef void *   (*pfn_fence_sync)(GLenum, GLbitfield);
+typedef GLenum   (*pfn_client_wait_sync)(void *, GLbitfield, uint64_t);
+typedef void     (*pfn_delete_sync)(void *);
+typedef void     (*pfn_blend_sep)(GLenum, GLenum, GLenum, GLenum);
 
 static double now_sec(void) {
   struct timespec ts;
@@ -303,127 +484,66 @@ static double now_sec(void) {
 
 static void print_loaded_libs(void) {
   Dl_info info;
-  if (dladdr((void*)&glXQueryVersion,   &info) && info.dli_fname) printf("  libGLX:       %s\n", info.dli_fname);
-  if (dladdr((void*)&eglInitialize,     &info) && info.dli_fname) printf("  libEGL:       %s\n", info.dli_fname);
-  if (dladdr((void*)&glGetString,       &info) && info.dli_fname) printf("  libGL/disp:   %s\n", info.dli_fname);
-  if (dladdr((void*)&glCreateShader,    &info) && info.dli_fname) printf("  libGLESv2:    %s\n", info.dli_fname);
+  if (dladdr((void *)&glXQueryVersion, &info) && info.dli_fname) printf("  libGLX:       %s\n", info.dli_fname);
+  if (dladdr((void *)&eglInitialize,   &info) && info.dli_fname) printf("  libEGL:       %s\n", info.dli_fname);
+  if (dladdr((void *)&glGetString,     &info) && info.dli_fname) printf("  libGL/disp:   %s\n", info.dli_fname);
+  if (dladdr((void *)&glCreateShader,  &info) && info.dli_fname) printf("  libGLESv2:    %s\n", info.dli_fname);
 #if HAVE_GLES1_API
-  if (dladdr((void*)&glClearColorx,     &info) && info.dli_fname) printf("  libGLESv1:    %s\n", info.dli_fname);
+  if (dladdr((void *)&glClearColorx,   &info) && info.dli_fname) printf("  libGLESv1:    %s\n", info.dli_fname);
 #endif
 }
 
-/* ── 1. Massive dlopen/dlsym churn ──────────────────────────────
- * Each dlopen forces libglvnd to initialize its internal vendor
- * tracking, dispatch stubs, and TLS slots.  dlclose tears them
- * down.  This exercises the hottest constructor/destructor paths. */
-
+/* 1. dlopen/dlsym churn */
 static void ex_dlopen_churn(int loops) {
   static const char *libs[] = {
-    "libGL.so.1",
-    "libOpenGL.so.0",
-    "libGLX.so.0",
-    "libEGL.so.1",
-    "libGLESv2.so.2",
-    "libGLdispatch.so.0",
+    "libGL.so.1", "libOpenGL.so.0", "libGLX.so.0",
+    "libEGL.so.1", "libGLESv2.so.2", "libGLdispatch.so.0",
 #if HAVE_GLES1_API
     "libGLESv1_CM.so.1",
 #endif
   };
-  static const int nlibs = sizeof(libs)/sizeof(libs[0]);
-
-  /* Symbols to probe — covering every major dispatch category */
+  static const int nlibs = (int)(sizeof(libs) / sizeof(libs[0]));
   static const char *syms[] = {
-    /* GLX */
-    "glXQueryVersion", "glXGetProcAddressARB", "glXChooseVisual",
-    "glXCreateContext", "glXDestroyContext", "glXMakeCurrent",
-    "glXSwapBuffers", "glXChooseFBConfig", "glXCreateNewContext",
-    "glXCreatePbuffer", "glXDestroyPbuffer", "glXMakeContextCurrent",
-    "glXGetCurrentContext", "glXGetCurrentDisplay", "glXGetCurrentDrawable",
-    "glXQueryExtensionsString", "glXGetClientString", "glXQueryServerString",
-    "glXIsDirect", "glXWaitGL", "glXWaitX", "glXGetFBConfigAttrib",
-    "glXGetVisualFromFBConfig",
-    /* EGL */
-    "eglInitialize", "eglTerminate", "eglGetProcAddress",
-    "eglGetDisplay", "eglChooseConfig", "eglCreateContext",
-    "eglDestroyContext", "eglCreatePbufferSurface", "eglDestroySurface",
-    "eglMakeCurrent", "eglSwapBuffers", "eglBindAPI",
-    "eglQueryString", "eglGetError", "eglWaitGL", "eglWaitNative",
-    "eglGetCurrentContext", "eglGetCurrentDisplay", "eglGetCurrentSurface",
-    "eglReleaseThread", "eglCreateImage", "eglDestroyImage",
-    /* GL core */
+    "glXQueryVersion", "glXGetProcAddress", "glXGetProcAddressARB",
+    "glXChooseVisual", "glXCreateContext", "glXDestroyContext",
+    "glXMakeCurrent", "glXSwapBuffers", "glXChooseFBConfig",
+    "glXCreateNewContext", "glXCreatePbuffer", "glXDestroyPbuffer",
+    "glXMakeContextCurrent", "glXGetCurrentContext", "glXGetCurrentDisplay",
+    "glXGetCurrentDrawable", "glXQueryExtensionsString", "glXGetClientString",
+    "glXQueryServerString", "glXIsDirect", "glXWaitGL", "glXWaitX",
+    "glXGetFBConfigAttrib", "glXGetVisualFromFBConfig",
+    "eglInitialize", "eglTerminate", "eglGetProcAddress", "eglGetDisplay",
+    "eglChooseConfig", "eglCreateContext", "eglDestroyContext",
+    "eglCreatePbufferSurface", "eglDestroySurface", "eglMakeCurrent",
+    "eglSwapBuffers", "eglBindAPI", "eglQueryString", "eglGetError",
+    "eglWaitGL", "eglWaitNative", "eglGetCurrentContext",
+    "eglGetCurrentDisplay", "eglGetCurrentSurface", "eglReleaseThread",
+    "eglCreateImage", "eglDestroyImage",
     "glGetString", "glGetIntegerv", "glGetFloatv", "glGetBooleanv",
     "glGetError", "glEnable", "glDisable", "glIsEnabled",
-    "glViewport", "glScissor", "glClear", "glClearColor",
-    "glFinish", "glFlush",
-    /* Textures */
-    "glGenTextures", "glDeleteTextures", "glBindTexture",
-    "glTexImage2D", "glTexSubImage2D", "glTexParameteri",
-    "glActiveTexture", "glGenerateMipmap",
-    /* Buffers */
-    "glGenBuffers", "glDeleteBuffers", "glBindBuffer",
-    "glBufferData", "glBufferSubData", "glMapBuffer", "glUnmapBuffer",
-    /* Shaders */
-    "glCreateShader", "glDeleteShader", "glShaderSource", "glCompileShader",
-    "glCreateProgram", "glDeleteProgram", "glAttachShader", "glDetachShader",
-    "glLinkProgram", "glUseProgram", "glGetUniformLocation",
-    "glUniform1f", "glUniform2f", "glUniform3f", "glUniform4f",
-    "glUniform1i", "glUniformMatrix4fv",
-    /* Vertex attribs */
+    "glViewport", "glScissor", "glClear", "glClearColor", "glFinish", "glFlush",
+    "glGenTextures", "glDeleteTextures", "glBindTexture", "glActiveTexture",
+    "glGenBuffers", "glDeleteBuffers", "glBindBuffer", "glBufferData",
+    "glCreateShader", "glCreateProgram", "glLinkProgram", "glUseProgram",
     "glVertexAttribPointer", "glEnableVertexAttribArray",
-    "glDisableVertexAttribArray", "glBindAttribLocation",
-    /* Draw */
-    "glDrawArrays", "glDrawElements", "glDrawArraysInstanced",
-    "glDrawElementsInstanced",
-    /* Framebuffers */
-    "glGenFramebuffers", "glDeleteFramebuffers", "glBindFramebuffer",
-    "glFramebufferTexture2D", "glCheckFramebufferStatus",
-    "glBlitFramebuffer",
-    /* Renderbuffers */
-    "glGenRenderbuffers", "glDeleteRenderbuffers", "glBindRenderbuffer",
-    "glRenderbufferStorage",
-    /* Sync */
-    "glFenceSync", "glDeleteSync", "glClientWaitSync", "glWaitSync",
-    /* VAO */
-    "glGenVertexArrays", "glDeleteVertexArrays", "glBindVertexArray",
-    /* Queries */
-    "glGenQueries", "glDeleteQueries", "glBeginQuery", "glEndQuery",
-    "glGetQueryObjectiv", "glGetQueryObjectuiv",
-    /* Blend / Stencil / Depth */
-    "glBlendFunc", "glBlendFuncSeparate", "glBlendEquation",
-    "glDepthFunc", "glDepthMask", "glStencilFunc", "glStencilOp",
-    "glColorMask", "glCullFace", "glFrontFace", "glPolygonMode",
-    "glPolygonOffset", "glLineWidth", "glPointSize",
-    /* Sampler */
-    "glGenSamplers", "glDeleteSamplers", "glBindSampler",
-    "glSamplerParameteri",
-    /* Transform feedback */
-    "glBeginTransformFeedback", "glEndTransformFeedback",
-    "glTransformFeedbackVaryings",
-    /* Compute (may not resolve but the lookup itself exercises dispatch) */
-    "glDispatchCompute", "glMemoryBarrier",
-    /* Multi-bind (GL 4.4+) */
-    "glBindBuffersBase", "glBindTextures", "glBindSamplers",
-    /* DSA (GL 4.5+) */
+    "glDrawArrays", "glDrawElements", "glDrawElementsInstanced",
+    "glGenFramebuffers", "glBindFramebuffer", "glGenVertexArrays",
+    "glBindVertexArray", "glFenceSync", "glDeleteSync", "glClientWaitSync",
     "glCreateBuffers", "glNamedBufferData", "glCreateTextures",
-    "glTextureStorage2D", "glCreateFramebuffers",
-    "glNamedFramebufferTexture",
+    "glTextureStorage2D", "glBindBuffersBase", "glBindTextures",
+    "glBindSamplers", "glDispatchCompute", "glMemoryBarrier",
   };
-  static const int nsyms = sizeof(syms)/sizeof(syms[0]);
+  static const int nsyms = (int)(sizeof(syms) / sizeof(syms[0]));
 
   printf("  dlopen-churn: %d loops x %d libs x %d syms\n", loops, nlibs, nsyms);
-
   for (int i = 0; i < loops; i++) {
     for (int l = 0; l < nlibs; l++) {
       void *h = dlopen(libs[l], RTLD_LAZY | RTLD_LOCAL);
       if (!h) continue;
-
       for (int s = 0; s < nsyms; s++)
         (void)dlsym(h, syms[s]);
-
       dlclose(h);
     }
-
-    /* Also exercise RTLD_NOW which forces all relocations immediately */
     if ((i & 3) == 0) {
       for (int l = 0; l < nlibs; l++) {
         void *h = dlopen(libs[l], RTLD_NOW | RTLD_LOCAL);
@@ -433,176 +553,58 @@ static void ex_dlopen_churn(int loops) {
         dlclose(h);
       }
     }
-
-    /* Nested opens: open all at once, resolve cross-lib, close all */
-    if ((i & 7) == 0) {
-      void *handles[sizeof(libs)/sizeof(libs[0])] = {0};
-      for (int l = 0; l < nlibs; l++)
-        handles[l] = dlopen(libs[l], RTLD_LAZY | RTLD_GLOBAL);
-      for (int l = 0; l < nlibs; l++) {
-        if (!handles[l]) continue;
-        for (int s = 0; s < nsyms; s++)
-          (void)dlsym(handles[l], syms[s]);
-      }
-      /* Close in reverse order */
-      for (int l = nlibs - 1; l >= 0; l--) {
-        if (handles[l]) dlclose(handles[l]);
-      }
-    }
   }
 }
 
-/* ── 2. Massive GetProcAddress stress ───────────────────────────
- * This is the #1 hot path in libglvnd for any real application.
- * We hammer both glXGetProcAddressARB and eglGetProcAddress
- * from multiple threads with hundreds of symbol names. */
-
+/* 2. Concurrent GetProcAddress stress (both glXGetProcAddress and ARB + EGL) */
 static const char *g_procaddr_syms[] = {
-  /* Core GL */
   "glGetString", "glGetStringi", "glGetIntegerv", "glGetInteger64v",
   "glGetFloatv", "glGetDoublev", "glGetBooleanv", "glGetError",
-  "glEnable", "glDisable", "glIsEnabled",
-  "glViewport", "glScissor", "glClear", "glClearColor", "glClearDepth",
-  "glClearStencil", "glColorMask", "glDepthMask", "glStencilMask",
-  "glFinish", "glFlush",
-  /* Texture */
+  "glEnable", "glDisable", "glIsEnabled", "glViewport", "glScissor",
+  "glClear", "glClearColor", "glClearDepth", "glClearStencil",
+  "glColorMask", "glDepthMask", "glStencilMask", "glFinish", "glFlush",
   "glGenTextures", "glDeleteTextures", "glBindTexture", "glActiveTexture",
   "glTexImage1D", "glTexImage2D", "glTexImage3D",
-  "glTexSubImage1D", "glTexSubImage2D", "glTexSubImage3D",
-  "glCopyTexImage2D", "glCopyTexSubImage2D",
-  "glTexParameteri", "glTexParameterf", "glTexParameteriv", "glTexParameterfv",
-  "glGetTexParameteriv", "glGetTexParameterfv",
-  "glGetTexImage", "glGetTexLevelParameteriv",
-  "glGenerateMipmap", "glTexStorage2D", "glTexStorage3D",
-  "glTextureView", "glBindImageTexture",
-  /* Buffer */
+  "glTexSubImage2D", "glTexParameteri", "glTexParameterf",
+  "glGenerateMipmap", "glTexStorage2D", "glTexStorage3D", "glBindImageTexture",
   "glGenBuffers", "glDeleteBuffers", "glBindBuffer", "glBindBufferBase",
   "glBindBufferRange", "glBufferData", "glBufferSubData",
-  "glMapBuffer", "glMapBufferRange", "glUnmapBuffer",
-  "glCopyBufferSubData", "glGetBufferParameteriv", "glGetBufferSubData",
-  "glFlushMappedBufferRange",
-  /* Shader */
+  "glMapBuffer", "glMapBufferRange", "glUnmapBuffer", "glCopyBufferSubData",
   "glCreateShader", "glDeleteShader", "glShaderSource", "glCompileShader",
-  "glGetShaderiv", "glGetShaderInfoLog", "glGetShaderSource",
-  "glCreateProgram", "glDeleteProgram", "glAttachShader", "glDetachShader",
-  "glLinkProgram", "glValidateProgram", "glUseProgram",
-  "glGetProgramiv", "glGetProgramInfoLog",
-  "glGetAttribLocation", "glGetUniformLocation", "glGetUniformBlockIndex",
-  "glBindAttribLocation", "glBindFragDataLocation",
-  /* Uniforms */
-  "glUniform1i", "glUniform2i", "glUniform3i", "glUniform4i",
-  "glUniform1f", "glUniform2f", "glUniform3f", "glUniform4f",
-  "glUniform1iv", "glUniform2iv", "glUniform3iv", "glUniform4iv",
-  "glUniform1fv", "glUniform2fv", "glUniform3fv", "glUniform4fv",
-  "glUniformMatrix2fv", "glUniformMatrix3fv", "glUniformMatrix4fv",
-  "glUniformMatrix2x3fv", "glUniformMatrix3x2fv",
-  "glUniformMatrix2x4fv", "glUniformMatrix4x2fv",
-  "glUniformMatrix3x4fv", "glUniformMatrix4x3fv",
-  /* Vertex */
+  "glCreateProgram", "glDeleteProgram", "glAttachShader", "glLinkProgram",
+  "glUseProgram", "glGetAttribLocation", "glGetUniformLocation",
+  "glUniform1i", "glUniform1f", "glUniform2f", "glUniform3f", "glUniform4f",
+  "glUniformMatrix3fv", "glUniformMatrix4fv",
   "glVertexAttribPointer", "glVertexAttribIPointer", "glVertexAttribDivisor",
   "glEnableVertexAttribArray", "glDisableVertexAttribArray",
-  "glGetVertexAttribiv", "glGetVertexAttribfv", "glGetVertexAttribPointerv",
-  "glVertexAttrib1f", "glVertexAttrib2f", "glVertexAttrib3f", "glVertexAttrib4f",
-  /* VAO */
-  "glGenVertexArrays", "glDeleteVertexArrays", "glBindVertexArray", "glIsVertexArray",
-  /* Draw */
+  "glGenVertexArrays", "glDeleteVertexArrays", "glBindVertexArray",
   "glDrawArrays", "glDrawElements", "glMultiDrawArrays", "glMultiDrawElements",
   "glDrawArraysInstanced", "glDrawElementsInstanced",
-  "glDrawRangeElements", "glDrawArraysIndirect", "glDrawElementsIndirect",
-  "glMultiDrawArraysIndirect", "glMultiDrawElementsIndirect",
-  "glDrawElementsBaseVertex", "glPrimitiveRestartIndex",
-  /* FBO */
+  "glDrawElementsBaseVertex", "glDrawArraysIndirect", "glDrawElementsIndirect",
   "glGenFramebuffers", "glDeleteFramebuffers", "glBindFramebuffer",
-  "glFramebufferTexture", "glFramebufferTexture1D", "glFramebufferTexture2D",
-  "glFramebufferTexture3D", "glFramebufferTextureLayer",
-  "glFramebufferRenderbuffer", "glCheckFramebufferStatus",
-  "glBlitFramebuffer", "glReadPixels", "glReadBuffer", "glDrawBuffer",
-  "glDrawBuffers", "glClearBufferiv", "glClearBufferuiv", "glClearBufferfv",
-  "glClearBufferfi", "glInvalidateFramebuffer",
-  /* RBO */
+  "glFramebufferTexture2D", "glCheckFramebufferStatus", "glBlitFramebuffer",
+  "glReadPixels", "glDrawBuffers", "glInvalidateFramebuffer",
   "glGenRenderbuffers", "glDeleteRenderbuffers", "glBindRenderbuffer",
   "glRenderbufferStorage", "glRenderbufferStorageMultisample",
-  "glGetRenderbufferParameteriv",
-  /* Blend */
-  "glBlendFunc", "glBlendFuncSeparate", "glBlendFuncSeparatei",
-  "glBlendEquation", "glBlendEquationSeparate", "glBlendEquationi",
-  "glBlendColor",
-  /* Depth / Stencil */
-  "glDepthFunc", "glDepthRange", "glDepthRangef",
-  "glStencilFunc", "glStencilFuncSeparate",
-  "glStencilOp", "glStencilOpSeparate",
-  /* Rasterizer */
-  "glCullFace", "glFrontFace", "glPolygonMode", "glPolygonOffset",
-  "glLineWidth", "glPointSize", "glPointParameterf", "glPointParameteri",
-  /* Sampler */
-  "glGenSamplers", "glDeleteSamplers", "glBindSampler", "glIsSampler",
-  "glSamplerParameteri", "glSamplerParameterf",
-  "glSamplerParameteriv", "glSamplerParameterfv",
-  /* Queries */
-  "glGenQueries", "glDeleteQueries", "glBeginQuery", "glEndQuery",
-  "glGetQueryiv", "glGetQueryObjectiv", "glGetQueryObjectuiv",
-  "glGetQueryObjecti64v", "glGetQueryObjectui64v",
-  "glBeginConditionalRender", "glEndConditionalRender",
-  "glQueryCounter",
-  /* Sync */
-  "glFenceSync", "glDeleteSync", "glIsSync",
-  "glClientWaitSync", "glWaitSync", "glGetSynciv",
-  /* TF */
-  "glBeginTransformFeedback", "glEndTransformFeedback",
-  "glTransformFeedbackVaryings", "glGetTransformFeedbackVarying",
-  "glPauseTransformFeedback", "glResumeTransformFeedback",
-  "glGenTransformFeedbacks", "glDeleteTransformFeedbacks",
-  "glBindTransformFeedback",
-  /* Compute */
+  "glBlendFunc", "glBlendFuncSeparate", "glBlendEquation", "glBlendColor",
+  "glDepthFunc", "glStencilFunc", "glStencilOp", "glCullFace", "glFrontFace",
+  "glGenSamplers", "glDeleteSamplers", "glBindSampler", "glSamplerParameteri",
+  "glGenQueries", "glDeleteQueries", "glBeginQuery", "glEndQuery", "glQueryCounter",
+  "glFenceSync", "glDeleteSync", "glClientWaitSync", "glWaitSync",
   "glDispatchCompute", "glDispatchComputeIndirect", "glMemoryBarrier",
-  /* Program pipeline */
-  "glGenProgramPipelines", "glDeleteProgramPipelines", "glBindProgramPipeline",
-  "glUseProgramStages", "glActiveShaderProgram", "glCreateShaderProgramv",
-  /* SSBO / UBO */
-  "glShaderStorageBlockBinding", "glUniformBlockBinding",
-  "glGetProgramResourceIndex", "glGetProgramResourceName",
-  "glGetProgramResourceiv",
-  /* DSA (4.5) */
+  "glGenProgramPipelines", "glBindProgramPipeline", "glUseProgramStages",
   "glCreateBuffers", "glNamedBufferData", "glNamedBufferSubData",
-  "glMapNamedBuffer", "glMapNamedBufferRange", "glUnmapNamedBuffer",
-  "glCreateTextures", "glTextureStorage1D", "glTextureStorage2D",
-  "glTextureStorage3D", "glTextureSubImage2D", "glTextureParameteri",
-  "glBindTextureUnit", "glGenerateTextureMipmap",
+  "glCreateTextures", "glTextureStorage2D", "glBindTextureUnit",
   "glCreateFramebuffers", "glNamedFramebufferTexture",
-  "glNamedFramebufferRenderbuffer", "glCheckNamedFramebufferStatus",
-  "glNamedFramebufferDrawBuffers", "glNamedFramebufferReadBuffer",
-  "glBlitNamedFramebuffer", "glClearNamedFramebufferfv",
-  "glCreateRenderbuffers", "glNamedRenderbufferStorage",
-  "glCreateVertexArrays", "glEnableVertexArrayAttrib",
-  "glVertexArrayVertexBuffer", "glVertexArrayAttribFormat",
-  "glVertexArrayAttribBinding", "glVertexArrayElementBuffer",
-  /* Multi-bind */
-  "glBindBuffersBase", "glBindBuffersRange", "glBindTextures",
-  "glBindSamplers", "glBindImageTextures", "glBindVertexBuffers",
-  /* Debug */
-  "glDebugMessageControl", "glDebugMessageInsert", "glDebugMessageCallback",
-  "glGetDebugMessageLog", "glPushDebugGroup", "glPopDebugGroup",
-  "glObjectLabel", "glGetObjectLabel",
-  /* Misc */
-  "glClipControl", "glGetGraphicsResetStatus",
-  /* EGL-specific extensions */
-  "eglCreateImage", "eglDestroyImage",
-  "eglGetPlatformDisplay", "eglGetPlatformDisplayEXT",
-  "eglCreatePlatformWindowSurface", "eglCreatePlatformPixmapSurface",
-  "eglCreateSync", "eglDestroySync", "eglClientWaitSync",
-  "eglGetSyncAttrib", "eglWaitSync",
-  "eglSwapBuffersWithDamageEXT", "eglSetDamageRegionKHR",
-  "eglCreateDRMImageMESA", "eglExportDRMImageMESA",
-  "eglExportDMABUFImageQueryMESA", "eglExportDMABUFImageMESA",
+  "glCreateVertexArrays", "glVertexArrayVertexBuffer",
+  "glBindBuffersBase", "glBindTextures", "glBindSamplers", "glBindVertexBuffers",
+  "eglCreateImage", "eglDestroyImage", "eglGetPlatformDisplay",
+  "eglGetPlatformDisplayEXT", "eglCreateSync", "eglDestroySync",
+  "eglClientWaitSync", "eglWaitSync", "eglSwapBuffersWithDamageEXT",
   "eglQueryDmaBufFormatsEXT", "eglQueryDmaBufModifiersEXT",
-  "eglBindWaylandDisplayWL", "eglUnbindWaylandDisplayWL",
-  "eglQueryWaylandBufferWL",
-  "eglCreateWaylandBufferFromImageWL",
-  "eglStreamConsumerOutputEXT",
   "eglQueryDevicesEXT", "eglQueryDeviceStringEXT",
-  "eglQueryDisplayAttribEXT",
 };
-static const int g_nprocaddr_syms = sizeof(g_procaddr_syms)/sizeof(g_procaddr_syms[0]);
+static const int g_nprocaddr_syms = (int)(sizeof(g_procaddr_syms) / sizeof(g_procaddr_syms[0]));
 
 struct procaddr_thread_arg {
   int loops;
@@ -611,78 +613,64 @@ struct procaddr_thread_arg {
 
 static void *procaddr_thread_fn(void *arg) {
   struct procaddr_thread_arg *a = (struct procaddr_thread_arg *)arg;
-
-  /* Each thread does lookups in a different order to create contention */
   int start = (a->thread_id * 37) % g_nprocaddr_syms;
 
   for (int i = 0; i < a->loops; i++) {
     for (int j = 0; j < g_nprocaddr_syms; j++) {
       int idx = (start + j) % g_nprocaddr_syms;
-      (void)glXGetProcAddressARB((const GLubyte *)g_procaddr_syms[idx]);
-      (void)eglGetProcAddress(g_procaddr_syms[idx]);
+      const char *name = g_procaddr_syms[idx];
+      (void)glXGetProcAddress((const GLubyte *)name);
+      (void)glXGetProcAddressARB((const GLubyte *)name);
+      (void)eglGetProcAddress(name);
     }
   }
-
   return NULL;
 }
 
 static void ex_procaddr_stress(bool bolt_mode) {
   int nthreads = 8;
-  int loops = bolt_mode ? 50 : 20;
+  int loops = bolt_mode ? 40 : 20;
+  pthread_t threads[8];
+  struct procaddr_thread_arg args[8];
 
   printf("  procaddr-stress: %d threads x %d loops x %d syms\n",
          nthreads, loops, g_nprocaddr_syms);
-
-  pthread_t threads[8];
-  struct procaddr_thread_arg args[8];
 
   for (int i = 0; i < nthreads; i++) {
     args[i].loops = loops;
     args[i].thread_id = i;
     pthread_create(&threads[i], NULL, procaddr_thread_fn, &args[i]);
   }
-
   for (int i = 0; i < nthreads; i++)
     pthread_join(threads[i], NULL);
 }
 
-/* ── 3. GLX context create/destroy churn ────────────────────────
- * Each glXCreateContext/glXDestroyContext pair exercises the
- * vendor dispatch lookup, TLS slot allocation, and dispatch table
- * patching in libglvnd. */
-
+/* 3. GLX context create/destroy churn */
 static void ex_glx_context_churn(bool bolt_mode) {
   Display *dpy = XOpenDisplay(NULL);
   if (!dpy) { printf("  glx-context-churn: no display\n"); return; }
 
   int screen = DefaultScreen(dpy);
-  int loops = bolt_mode ? 500 : 200;
-
+  int loops = bolt_mode ? 400 : 180;
   int attribs[] = { GLX_RGBA, GLX_DEPTH_SIZE, 24, GLX_DOUBLEBUFFER, None };
   XVisualInfo *vi = glXChooseVisual(dpy, screen, attribs);
   if (!vi) { XCloseDisplay(dpy); printf("  glx-context-churn: no visual\n"); return; }
 
   printf("  glx-context-churn: %d create/destroy cycles\n", loops);
-
   for (int i = 0; i < loops; i++) {
     GLXContext ctx = glXCreateContext(dpy, vi, NULL, True);
     if (ctx) {
-      /* Query before making current — exercises dispatch in "no context" state */
       (void)glXGetCurrentContext();
       (void)glXGetCurrentDisplay();
-
       glXDestroyContext(dpy, ctx);
     }
   }
 
-  /* Also exercise shared contexts */
   GLXContext base = glXCreateContext(dpy, vi, NULL, True);
   if (base) {
-    for (int i = 0; i < (bolt_mode ? 200 : 80); i++) {
+    for (int i = 0; i < (bolt_mode ? 150 : 60); i++) {
       GLXContext shared = glXCreateContext(dpy, vi, base, True);
-      if (shared) {
-        glXDestroyContext(dpy, shared);
-      }
+      if (shared) glXDestroyContext(dpy, shared);
     }
     glXDestroyContext(dpy, base);
   }
@@ -691,68 +679,48 @@ static void ex_glx_context_churn(bool bolt_mode) {
   XCloseDisplay(dpy);
 }
 
-/* ── 4. GLX FBConfig enumeration and query ──────────────────────
- * Real apps iterate all FBConfigs and query their attributes.
- * This exercises the GLX dispatch layer's config handling. */
-
+/* 4. GLX FBConfig enumeration */
 static void ex_glx_fbconfig_enumerate(bool bolt_mode) {
   Display *dpy = XOpenDisplay(NULL);
   if (!dpy) { printf("  glx-fbconfig-enum: no display\n"); return; }
 
   int screen = DefaultScreen(dpy);
-  int loops = bolt_mode ? 100 : 40;
+  int loops = bolt_mode ? 80 : 30;
+  static const int query_attrs[] = {
+    GLX_FBCONFIG_ID, GLX_BUFFER_SIZE, GLX_LEVEL, GLX_DOUBLEBUFFER, GLX_STEREO,
+    GLX_AUX_BUFFERS, GLX_RED_SIZE, GLX_GREEN_SIZE, GLX_BLUE_SIZE,
+    GLX_ALPHA_SIZE, GLX_DEPTH_SIZE, GLX_STENCIL_SIZE, GLX_RENDER_TYPE,
+    GLX_DRAWABLE_TYPE, GLX_X_RENDERABLE, GLX_X_VISUAL_TYPE,
+    GLX_CONFIG_CAVEAT, GLX_SAMPLE_BUFFERS, GLX_SAMPLES,
+    GLX_MAX_PBUFFER_WIDTH, GLX_MAX_PBUFFER_HEIGHT,
+  };
+  static const int nqattrs = (int)(sizeof(query_attrs) / sizeof(query_attrs[0]));
 
-  printf("  glx-fbconfig-enum: %d full enumeration passes\n", loops);
-
+  printf("  glx-fbconfig-enum: %d passes\n", loops);
   for (int i = 0; i < loops; i++) {
     int ncfg = 0;
     GLXFBConfig *cfgs = glXGetFBConfigs(dpy, screen, &ncfg);
     if (!cfgs) continue;
-
-    /* Query every attribute of every config */
-    static const int query_attrs[] = {
-      GLX_FBCONFIG_ID, GLX_BUFFER_SIZE, GLX_LEVEL,
-      GLX_DOUBLEBUFFER, GLX_STEREO,
-      GLX_AUX_BUFFERS, GLX_RED_SIZE, GLX_GREEN_SIZE, GLX_BLUE_SIZE,
-      GLX_ALPHA_SIZE, GLX_DEPTH_SIZE, GLX_STENCIL_SIZE,
-      GLX_ACCUM_RED_SIZE, GLX_ACCUM_GREEN_SIZE,
-      GLX_ACCUM_BLUE_SIZE, GLX_ACCUM_ALPHA_SIZE,
-      GLX_RENDER_TYPE, GLX_DRAWABLE_TYPE,
-      GLX_X_RENDERABLE, GLX_X_VISUAL_TYPE,
-      GLX_CONFIG_CAVEAT, GLX_TRANSPARENT_TYPE,
-      GLX_SAMPLE_BUFFERS, GLX_SAMPLES,
-      GLX_MAX_PBUFFER_WIDTH, GLX_MAX_PBUFFER_HEIGHT, GLX_MAX_PBUFFER_PIXELS,
-    };
-    static const int nqattrs = sizeof(query_attrs)/sizeof(query_attrs[0]);
-
     for (int c = 0; c < ncfg; c++) {
-      int val;
-      for (int a = 0; a < nqattrs; a++) {
+      int val = 0;
+      for (int a = 0; a < nqattrs; a++)
         glXGetFBConfigAttrib(dpy, cfgs[c], query_attrs[a], &val);
-      }
-      /* Also get the visual */
       XVisualInfo *xvi = glXGetVisualFromFBConfig(dpy, cfgs[c]);
       if (xvi) XFree(xvi);
     }
-
     XFree(cfgs);
   }
 
   XCloseDisplay(dpy);
 }
 
-/* ── 5. GLX rendering with context switching ────────────────────
- * Create multiple contexts and rapidly switch between them.
- * This is the hot path for multi-context renderers (compositors,
- * multi-viewport apps). */
-
+/* 5. GLX context switching */
 static void ex_glx_context_switch(bool bolt_mode) {
   Display *dpy = XOpenDisplay(NULL);
   if (!dpy) { printf("  glx-ctx-switch: no display\n"); return; }
 
   int screen = DefaultScreen(dpy);
-  int loops = bolt_mode ? 800 : 300;
-
+  int loops = bolt_mode ? 600 : 250;
   int attribs[] = {
     GLX_RENDER_TYPE, GLX_RGBA_BIT,
     GLX_DRAWABLE_TYPE, GLX_PBUFFER_BIT,
@@ -764,77 +732,52 @@ static void ex_glx_context_switch(bool bolt_mode) {
   if (!cfgs || ncfg < 1) {
     if (cfgs) XFree(cfgs);
     XCloseDisplay(dpy);
-    printf("  glx-ctx-switch: no fbconfig\n");
     return;
   }
 
   int pb_attrs[] = { GLX_PBUFFER_WIDTH, 64, GLX_PBUFFER_HEIGHT, 64, None };
   GLXPbuffer pb1 = glXCreatePbuffer(dpy, cfgs[0], pb_attrs);
   GLXPbuffer pb2 = glXCreatePbuffer(dpy, cfgs[0], pb_attrs);
-
   GLXContext ctx1 = glXCreateNewContext(dpy, cfgs[0], GLX_RGBA_TYPE, NULL, True);
   GLXContext ctx2 = glXCreateNewContext(dpy, cfgs[0], GLX_RGBA_TYPE, NULL, True);
 
-  if (!ctx1 || !ctx2 || !pb1 || !pb2) {
-    if (ctx1) glXDestroyContext(dpy, ctx1);
-    if (ctx2) glXDestroyContext(dpy, ctx2);
-    if (pb1) glXDestroyPbuffer(dpy, pb1);
-    if (pb2) glXDestroyPbuffer(dpy, pb2);
-    XFree(cfgs);
-    XCloseDisplay(dpy);
-    printf("  glx-ctx-switch: setup failed\n");
-    return;
+  if (ctx1 && ctx2 && pb1 && pb2) {
+    printf("  glx-ctx-switch: %d switches\n", loops);
+    for (int i = 0; i < loops; i++) {
+      glXMakeContextCurrent(dpy, pb1, pb1, ctx1);
+      (void)glXGetCurrentContext();
+      (void)glGetString(GL_VENDOR);
+      glViewport(0, 0, 64, 64);
+      glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+      glClear(GL_COLOR_BUFFER_BIT);
+
+      glXMakeContextCurrent(dpy, pb2, pb2, ctx2);
+      (void)glXGetCurrentContext();
+      (void)glGetString(GL_VERSION);
+      glViewport(0, 0, 64, 64);
+      glClearColor(0.0f, 1.0f, 0.0f, 1.0f);
+      glClear(GL_COLOR_BUFFER_BIT);
+
+      glXMakeContextCurrent(dpy, None, None, NULL);
+      (void)glXGetCurrentContext();
+    }
   }
 
-  printf("  glx-ctx-switch: %d rapid switches\n", loops);
-
-  for (int i = 0; i < loops; i++) {
-    /* Switch to context 1 */
-    glXMakeContextCurrent(dpy, pb1, pb1, ctx1);
-
-    (void)glXGetCurrentContext();
-    (void)glGetString(GL_VENDOR);
-    (void)glGetString(GL_RENDERER);
-    glViewport(0, 0, 64, 64);
-    glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-
-    /* Switch to context 2 */
-    glXMakeContextCurrent(dpy, pb2, pb2, ctx2);
-
-    (void)glXGetCurrentContext();
-    (void)glGetString(GL_VENDOR);
-    (void)glGetString(GL_VERSION);
-    glViewport(0, 0, 64, 64);
-    glClearColor(0.0f, 1.0f, 0.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-
-    /* Switch to no context */
-    glXMakeContextCurrent(dpy, None, None, NULL);
-
-    /* Verify dispatch table was cleared */
-    (void)glXGetCurrentContext();
-  }
-
-  glXDestroyContext(dpy, ctx1);
-  glXDestroyContext(dpy, ctx2);
-  glXDestroyPbuffer(dpy, pb1);
-  glXDestroyPbuffer(dpy, pb2);
+  if (ctx1) glXDestroyContext(dpy, ctx1);
+  if (ctx2) glXDestroyContext(dpy, ctx2);
+  if (pb1) glXDestroyPbuffer(dpy, pb1);
+  if (pb2) glXDestroyPbuffer(dpy, pb2);
   XFree(cfgs);
   XCloseDisplay(dpy);
 }
 
-/* ── 6. Full GLX rendering pipeline ────────────────────────────
- * Exercises the full GL dispatch path through libglvnd:
- * setup, clear, draw, state queries, swap. */
-
+/* 6. GLX rendering + modern dynamic GL dispatch stubs */
 static void ex_glx_rendering(bool bolt_mode) {
   Display *dpy = XOpenDisplay(NULL);
   if (!dpy) { printf("  glx-rendering: no display\n"); return; }
 
   int screen = DefaultScreen(dpy);
-  int loops = bolt_mode ? 1000 : 400;
-
+  int loops = bolt_mode ? 400 : 250;
   int attribs[] = { GLX_RGBA, GLX_DEPTH_SIZE, 24, GLX_DOUBLEBUFFER, None };
   XVisualInfo *vi = glXChooseVisual(dpy, screen, attribs);
   if (!vi) { XCloseDisplay(dpy); return; }
@@ -846,7 +789,6 @@ static void ex_glx_rendering(bool bolt_mode) {
   Colormap cmap = XCreateColormap(dpy, root, vi->visual, AllocNone);
   XSetWindowAttributes swa = {0};
   swa.colormap = cmap;
-
   Window win = XCreateWindow(dpy, root, 0, 0, 320, 240, 0,
                              vi->depth, InputOutput, vi->visual,
                              CWColormap, &swa);
@@ -862,109 +804,94 @@ static void ex_glx_rendering(bool bolt_mode) {
     return;
   }
 
-  printf("  glx-rendering: %d frames\n", loops);
+  pfn_gen_objs        fn_gen_vaos    = (pfn_gen_objs)        glXGetProcAddressARB((const GLubyte *)"glGenVertexArrays");
+  pfn_bind_obj        fn_bind_vao    = (pfn_bind_obj)        glXGetProcAddressARB((const GLubyte *)"glBindVertexArray");
+  pfn_gen_objs        fn_del_vaos    = (pfn_gen_objs)        glXGetProcAddressARB((const GLubyte *)"glDeleteVertexArrays");
+  pfn_gen_objs        fn_gen_bufs    = (pfn_gen_objs)        glXGetProcAddressARB((const GLubyte *)"glGenBuffers");
+  pfn_bind_target_obj fn_bind_buf    = (pfn_bind_target_obj) glXGetProcAddressARB((const GLubyte *)"glBindBuffer");
+  pfn_buf_data        fn_buf_data    = (pfn_buf_data)        glXGetProcAddressARB((const GLubyte *)"glBufferData");
+  pfn_buf_subdata     fn_buf_sub     = (pfn_buf_subdata)     glXGetProcAddressARB((const GLubyte *)"glBufferSubData");
+  pfn_gen_objs        fn_del_bufs    = (pfn_gen_objs)        glXGetProcAddressARB((const GLubyte *)"glDeleteBuffers");
+  pfn_active_tex      fn_act_tex     = (pfn_active_tex)      glXGetProcAddressARB((const GLubyte *)"glActiveTexture");
+  pfn_gen_objs        fn_gen_smp     = (pfn_gen_objs)        glXGetProcAddressARB((const GLubyte *)"glGenSamplers");
+  pfn_bind_sampler    fn_bind_smp    = (pfn_bind_sampler)    glXGetProcAddressARB((const GLubyte *)"glBindSampler");
+  pfn_gen_objs        fn_del_smp     = (pfn_gen_objs)        glXGetProcAddressARB((const GLubyte *)"glDeleteSamplers");
+  pfn_gen_objs        fn_gen_fbo     = (pfn_gen_objs)        glXGetProcAddressARB((const GLubyte *)"glGenFramebuffers");
+  pfn_bind_target_obj fn_bind_fbo    = (pfn_bind_target_obj) glXGetProcAddressARB((const GLubyte *)"glBindFramebuffer");
+  pfn_gen_objs        fn_del_fbo     = (pfn_gen_objs)        glXGetProcAddressARB((const GLubyte *)"glDeleteFramebuffers");
+  pfn_fence_sync      fn_fence_sync  = (pfn_fence_sync)      glXGetProcAddressARB((const GLubyte *)"glFenceSync");
+  pfn_client_wait_sync fn_wait_sync  = (pfn_client_wait_sync)glXGetProcAddressARB((const GLubyte *)"glClientWaitSync");
+  pfn_delete_sync     fn_del_sync    = (pfn_delete_sync)     glXGetProcAddressARB((const GLubyte *)"glDeleteSync");
+  pfn_blend_sep       fn_blend_sep   = (pfn_blend_sep)       glXGetProcAddressARB((const GLubyte *)"glBlendFuncSeparate");
 
+  GLuint vao = 0, vbo = 0, smp = 0, fbo = 0;
+  static const GLfloat tri[12] = { -0.5f, -0.5f, 0.5f, -0.5f, 0.0f, 0.5f, 0.0f, 0.0f, 1.0f, 1.0f, 0.5f, 0.5f };
+  if (fn_gen_vaos && fn_bind_vao) { fn_gen_vaos(1, &vao); fn_bind_vao(vao); }
+  if (fn_gen_bufs && fn_bind_buf && fn_buf_data) {
+    fn_gen_bufs(1, &vbo);
+    fn_bind_buf(GL_ARRAY_BUFFER, vbo);
+    fn_buf_data(GL_ARRAY_BUFFER, sizeof(tri), tri, GL_DYNAMIC_DRAW);
+  }
+  if (fn_gen_smp) fn_gen_smp(1, &smp);
+  if (fn_gen_fbo) fn_gen_fbo(1, &fbo);
+
+  printf("  glx-rendering: %d frames (incl. dynamic stubs)\n", loops);
   for (int i = 0; i < loops; i++) {
-    /* Extension string queries (exercises vendor dispatch) */
+    GLint v[4] = {0};
+    GLfloat fv[4] = {0};
+    GLboolean bv = GL_FALSE;
+
     (void)glXQueryExtensionsString(dpy, screen);
     (void)glXGetClientString(dpy, GLX_VENDOR);
-    (void)glXGetClientString(dpy, GLX_VERSION);
-    (void)glXGetClientString(dpy, GLX_EXTENSIONS);
-    (void)glXQueryServerString(dpy, screen, GLX_VENDOR);
-    (void)glXQueryServerString(dpy, screen, GLX_VERSION);
     (void)glXQueryServerString(dpy, screen, GLX_EXTENSIONS);
 
-    /* ProcAddress lookups interspersed with rendering */
-    (void)glXGetProcAddressARB((const GLubyte*)"glBindTexture");
-    (void)glXGetProcAddressARB((const GLubyte*)"glFenceSync");
-    (void)glXGetProcAddressARB((const GLubyte*)"glCreateShader");
-    (void)glXGetProcAddressARB((const GLubyte*)"glBufferData");
-    (void)glXGetProcAddressARB((const GLubyte*)"glVertexAttribPointer");
-    (void)glXGetProcAddressARB((const GLubyte*)"glDrawElementsInstanced");
-    (void)glXGetProcAddressARB((const GLubyte*)"glMapBufferRange");
-    (void)glXGetProcAddressARB((const GLubyte*)"glGenVertexArrays");
-
-    /* GL state queries */
     (void)glGetString(GL_VENDOR);
     (void)glGetString(GL_RENDERER);
     (void)glGetString(GL_VERSION);
-    (void)glGetString(GL_SHADING_LANGUAGE_VERSION);
     (void)glGetString(GL_EXTENSIONS);
 
-    GLint v = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &v);
-    glGetIntegerv(GL_MAX_VIEWPORT_DIMS, &v);
-    glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &v);
-    glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &v);
-    glGetIntegerv(GL_MAX_DRAW_BUFFERS, &v);
-    glGetIntegerv(GL_MAX_COLOR_ATTACHMENTS, &v);
-    glGetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &v);
-    glGetIntegerv(GL_MAX_SAMPLES, &v);
-    glGetIntegerv(GL_VIEWPORT, &v);
-
-    GLfloat fv[4] = {0};
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, v);
+    glGetIntegerv(GL_MAX_VIEWPORT_DIMS, v);  /* 2 ints */
+    glGetIntegerv(GL_VIEWPORT, v);           /* 4 ints */
     glGetFloatv(GL_COLOR_CLEAR_VALUE, fv);
-    glGetFloatv(GL_DEPTH_CLEAR_VALUE, fv);
-    glGetFloatv(GL_LINE_WIDTH_RANGE, fv);
-
-    GLboolean bv = GL_FALSE;
-    glGetBooleanv(GL_DEPTH_WRITEMASK, &bv);
     glGetBooleanv(GL_BLEND, &bv);
 
-    /* State changes */
-    glViewport(0, 0, 320, 240);
-    glScissor(0, 0, 320, 240);
-    glEnable(GL_DEPTH_TEST);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glDepthFunc(GL_LESS);
-    glCullFace(GL_BACK);
-    glFrontFace(GL_CCW);
+    for (int k = 0; k < 16; k++) {
+      glViewport(0, 0, 320, 240);
+      glScissor(0, 0, 320, 240);
+      glEnable(GL_BLEND);
+      if (fn_blend_sep) fn_blend_sep(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+      if (fn_bind_vao && vao) fn_bind_vao(vao);
+      if (fn_bind_buf && vbo) fn_bind_buf(GL_ARRAY_BUFFER, vbo);
+      if (fn_buf_sub && vbo && (k & 3) == 0) fn_buf_sub(GL_ARRAY_BUFFER, 0, sizeof(tri), tri);
+      if (fn_act_tex) fn_act_tex(GL_TEXTURE0 + (GLenum)(k & 3));
+      if (fn_bind_smp && smp) fn_bind_smp((GLuint)(k & 3), smp);
+      if (fn_bind_fbo && fbo) fn_bind_fbo(GL_FRAMEBUFFER, 0);
+      glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+      glDepthFunc(GL_LESS);
+      glDisable(GL_BLEND);
+    }
 
     glClearColor((float)(i & 1), 0.2f, 0.3f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
-
-    /* Legacy immediate mode (exercises different dispatch path) */
-    glBegin(GL_TRIANGLES);
-    glColor3f(1.f, 0.f, 0.f); glVertex3f(-0.5f, -0.5f, 0.0f);
-    glColor3f(0.f, 1.f, 0.f); glVertex3f( 0.5f, -0.5f, 0.0f);
-    glColor3f(0.f, 0.f, 1.f); glVertex3f( 0.0f,  0.5f, 0.0f);
-    glEnd();
-
-    glBegin(GL_QUADS);
-    glColor3f(0.5f, 0.5f, 0.0f);
-    glVertex2f(-0.8f, -0.8f);
-    glVertex2f( 0.8f, -0.8f);
-    glVertex2f( 0.8f,  0.8f);
-    glVertex2f(-0.8f,  0.8f);
-    glEnd();
-
-    glBegin(GL_LINES);
-    for (int j = 0; j < 10; j++) {
-      float x = (float)j / 10.0f * 2.0f - 1.0f;
-      glVertex2f(x, -1.0f);
-      glVertex2f(x,  1.0f);
-    }
-    glEnd();
-
-    glBegin(GL_POINTS);
-    for (int j = 0; j < 20; j++) {
-      glVertex2f((float)(j % 5) / 5.0f, (float)(j / 5) / 4.0f);
-    }
-    glEnd();
-
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_BLEND);
-
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
     glXSwapBuffers(dpy, win);
 
-    if ((i & 63) == 0) {
-      glFinish();
+    if ((i & 31) == 0 && fn_fence_sync && fn_wait_sync && fn_del_sync) {
+      void *sync = fn_fence_sync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+      if (sync) {
+        (void)fn_wait_sync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+        fn_del_sync(sync);
+      }
+      (void)glGetError();
       (void)glXIsDirect(dpy, ctx);
-      glXWaitGL();
-      glXWaitX();
     }
   }
+
+  if (fn_del_fbo && fbo) fn_del_fbo(1, &fbo);
+  if (fn_del_smp && smp) fn_del_smp(1, &smp);
+  if (fn_del_bufs && vbo) fn_del_bufs(1, &vbo);
+  if (fn_del_vaos && vao) fn_del_vaos(1, &vao);
 
   glXMakeCurrent(dpy, None, NULL);
   glXDestroyContext(dpy, ctx);
@@ -974,48 +901,39 @@ static void ex_glx_rendering(bool bolt_mode) {
   XCloseDisplay(dpy);
 }
 
-/* ── 7. EGL full exerciser ──────────────────────────────────────
- * Context creation, queries, display enumeration, API switching */
-
-static EGLDisplay open_egl_display(Display *x11_dpy) {
+/* 7. EGL display helper (X11 + surfaceless fallback) */
+static EGLDisplay open_egl_display(Display *x11_dpy, bool force_surfaceless) {
   EGLDisplay edpy = EGL_NO_DISPLAY;
-
-  if (x11_dpy)
+  if (!force_surfaceless && x11_dpy)
     edpy = eglGetDisplay((EGLNativeDisplayType)x11_dpy);
-
   if (edpy == EGL_NO_DISPLAY) {
-    PFNEGLGETPLATFORMDISPLAYEXTPROC getpd =
-      (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
+    pfn_egl_get_platform_display_ext getpd =
+      (pfn_egl_get_platform_display_ext)eglGetProcAddress("eglGetPlatformDisplayEXT");
     if (getpd)
       edpy = getpd(EGL_PLATFORM_SURFACELESS_MESA, NULL, NULL);
   }
-
-  if (edpy == EGL_NO_DISPLAY)
+  if (!force_surfaceless && edpy == EGL_NO_DISPLAY)
     edpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-
   return edpy;
 }
 
-static void ex_egl_context_churn(bool bolt_mode) {
-  Display *dpy = XOpenDisplay(NULL);
-  EGLDisplay edpy = open_egl_display(dpy);
+static void ex_egl_context_churn(bool bolt_mode, bool force_surfaceless) {
+  Display *dpy = force_surfaceless ? NULL : XOpenDisplay(NULL);
+  EGLDisplay edpy = open_egl_display(dpy, force_surfaceless);
   if (edpy == EGL_NO_DISPLAY) {
     if (dpy) XCloseDisplay(dpy);
-    printf("  egl-ctx-churn: no display\n");
+    printf("  egl-ctx-churn (surfaceless=%d): no display\n", (int)force_surfaceless);
     return;
   }
 
-  EGLint maj, min;
+  EGLint maj = 0, min = 0;
   if (!eglInitialize(edpy, &maj, &min)) {
     if (dpy) XCloseDisplay(dpy);
-    printf("  egl-ctx-churn: init failed\n");
     return;
   }
 
-  int loops = bolt_mode ? 400 : 150;
-
-  /* Query strings extensively */
-  for (int i = 0; i < (bolt_mode ? 200 : 80); i++) {
+  int loops = bolt_mode ? 300 : 120;
+  for (int i = 0; i < (bolt_mode ? 150 : 60); i++) {
     (void)eglQueryString(edpy, EGL_VENDOR);
     (void)eglQueryString(edpy, EGL_VERSION);
     (void)eglQueryString(edpy, EGL_EXTENSIONS);
@@ -1024,55 +942,19 @@ static void ex_egl_context_churn(bool bolt_mode) {
     (void)eglGetError();
   }
 
-  /* Context churn for OpenGL API */
   EGLConfig cfg;
-  EGLint ncfg;
-  EGLint gl_attrs[] = {
-    EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
-    EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
-    EGL_NONE
-  };
-
-  if (eglChooseConfig(edpy, gl_attrs, &cfg, 1, &ncfg) && ncfg > 0) {
-    eglBindAPI(EGL_OPENGL_API);
-
-    EGLint pb[] = { EGL_WIDTH, 64, EGL_HEIGHT, 64, EGL_NONE };
-    EGLSurface surf = eglCreatePbufferSurface(edpy, cfg, pb);
-
-    printf("  egl-ctx-churn (GL): %d cycles\n", loops);
-    for (int i = 0; i < loops; i++) {
-      EGLContext ctx = eglCreateContext(edpy, cfg, EGL_NO_CONTEXT, NULL);
-      if (ctx != EGL_NO_CONTEXT) {
-        if (surf != EGL_NO_SURFACE) {
-          eglMakeCurrent(edpy, surf, surf, ctx);
-          (void)glGetString(GL_VENDOR);
-          (void)glGetString(GL_RENDERER);
-          glViewport(0, 0, 64, 64);
-          glClear(GL_COLOR_BUFFER_BIT);
-          eglMakeCurrent(edpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        }
-        eglDestroyContext(edpy, ctx);
-      }
-    }
-
-    if (surf != EGL_NO_SURFACE) eglDestroySurface(edpy, surf);
-  }
-
-  /* Context churn for GLES2 API */
+  EGLint ncfg = 0;
   EGLint es2_attrs[] = {
     EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
     EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
     EGL_NONE
   };
-
   if (eglChooseConfig(edpy, es2_attrs, &cfg, 1, &ncfg) && ncfg > 0) {
     eglBindAPI(EGL_OPENGL_ES_API);
-
     EGLint pb[] = { EGL_WIDTH, 64, EGL_HEIGHT, 64, EGL_NONE };
     EGLSurface surf = eglCreatePbufferSurface(edpy, cfg, pb);
     EGLint ctx_attrs[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
-
-    printf("  egl-ctx-churn (ES2): %d cycles\n", loops);
+    printf("  egl-ctx-churn (surfaceless=%d): %d cycles\n", (int)force_surfaceless, loops);
     for (int i = 0; i < loops; i++) {
       EGLContext ctx = eglCreateContext(edpy, cfg, EGL_NO_CONTEXT, ctx_attrs);
       if (ctx != EGL_NO_CONTEXT) {
@@ -1085,158 +967,21 @@ static void ex_egl_context_churn(bool bolt_mode) {
         eglDestroyContext(edpy, ctx);
       }
     }
-
     if (surf != EGL_NO_SURFACE) eglDestroySurface(edpy, surf);
   }
 
-  /* API binding churn */
-  printf("  egl-api-switch: %d cycles\n", bolt_mode ? 2000 : 800);
-  for (int i = 0; i < (bolt_mode ? 2000 : 800); i++) {
+  for (int i = 0; i < (bolt_mode ? 1500 : 600); i++) {
     eglBindAPI(EGL_OPENGL_API);
-    (void)eglGetError();
     eglBindAPI(EGL_OPENGL_ES_API);
-    (void)eglGetError();
     (void)eglGetCurrentContext();
     (void)eglGetCurrentDisplay();
     (void)eglGetCurrentSurface(EGL_READ);
     (void)eglGetCurrentSurface(EGL_DRAW);
   }
 
-  /* Config enumeration */
-  printf("  egl-config-enum: full enumeration\n");
-  for (int pass = 0; pass < (bolt_mode ? 50 : 20); pass++) {
-    EGLint total_configs = 0;
-    eglGetConfigs(edpy, NULL, 0, &total_configs);
-
-    if (total_configs > 0) {
-      EGLConfig *all_cfgs = calloc(total_configs, sizeof(EGLConfig));
-      if (all_cfgs) {
-        EGLint got = 0;
-        eglGetConfigs(edpy, all_cfgs, total_configs, &got);
-
-        static const EGLint query_attrs[] = {
-          EGL_CONFIG_ID, EGL_BUFFER_SIZE, EGL_RED_SIZE, EGL_GREEN_SIZE,
-          EGL_BLUE_SIZE, EGL_ALPHA_SIZE, EGL_DEPTH_SIZE, EGL_STENCIL_SIZE,
-          EGL_SURFACE_TYPE, EGL_RENDERABLE_TYPE, EGL_CONFORMANT,
-          EGL_NATIVE_RENDERABLE, EGL_SAMPLE_BUFFERS, EGL_SAMPLES,
-          EGL_MAX_PBUFFER_WIDTH, EGL_MAX_PBUFFER_HEIGHT, EGL_MAX_PBUFFER_PIXELS,
-          EGL_TRANSPARENT_TYPE, EGL_LEVEL, EGL_CONFIG_CAVEAT,
-          EGL_MIN_SWAP_INTERVAL, EGL_MAX_SWAP_INTERVAL,
-          EGL_NATIVE_VISUAL_ID, EGL_NATIVE_VISUAL_TYPE,
-          EGL_BIND_TO_TEXTURE_RGB, EGL_BIND_TO_TEXTURE_RGBA,
-          EGL_LUMINANCE_SIZE, EGL_ALPHA_MASK_SIZE,
-          EGL_COLOR_BUFFER_TYPE,
-        };
-        static const int nqa = sizeof(query_attrs)/sizeof(query_attrs[0]);
-
-        for (EGLint c = 0; c < got; c++) {
-          EGLint val;
-          for (int a = 0; a < nqa; a++)
-            eglGetConfigAttrib(edpy, all_cfgs[c], query_attrs[a], &val);
-        }
-
-        free(all_cfgs);
-      }
-    }
-  }
-
   eglTerminate(edpy);
   if (dpy) XCloseDisplay(dpy);
 }
-
-/* ── 8. EGL + GL rendering ──────────────────────────────────── */
-
-static void ex_egl_gl_rendering(bool bolt_mode) {
-  Display *dpy = XOpenDisplay(NULL);
-  EGLDisplay edpy = open_egl_display(dpy);
-  if (edpy == EGL_NO_DISPLAY) {
-    if (dpy) XCloseDisplay(dpy);
-    printf("  egl-gl-render: no display\n");
-    return;
-  }
-
-  EGLint maj, min;
-  if (!eglInitialize(edpy, &maj, &min)) {
-    if (dpy) XCloseDisplay(dpy);
-    return;
-  }
-
-  int loops = bolt_mode ? 800 : 300;
-
-  EGLConfig cfg; EGLint ncfg;
-  EGLint attrs[] = {
-    EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
-    EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
-    EGL_NONE
-  };
-
-  if (!eglChooseConfig(edpy, attrs, &cfg, 1, &ncfg) || ncfg < 1) {
-    eglTerminate(edpy); if (dpy) XCloseDisplay(dpy);
-    printf("  egl-gl-render: no config\n"); return;
-  }
-
-  eglBindAPI(EGL_OPENGL_API);
-  EGLint pb[] = { EGL_WIDTH, 320, EGL_HEIGHT, 240, EGL_NONE };
-  EGLSurface surf = eglCreatePbufferSurface(edpy, cfg, pb);
-  EGLContext ctx = eglCreateContext(edpy, cfg, EGL_NO_CONTEXT, NULL);
-
-  if (ctx == EGL_NO_CONTEXT || surf == EGL_NO_SURFACE) {
-    if (ctx != EGL_NO_CONTEXT) eglDestroyContext(edpy, ctx);
-    if (surf != EGL_NO_SURFACE) eglDestroySurface(edpy, surf);
-    eglTerminate(edpy); if (dpy) XCloseDisplay(dpy);
-    printf("  egl-gl-render: setup failed\n"); return;
-  }
-
-  eglMakeCurrent(edpy, surf, surf, ctx);
-
-  printf("  egl-gl-render: %d frames\n", loops);
-
-  for (int i = 0; i < loops; i++) {
-    (void)glGetString(GL_VENDOR);
-    (void)glGetString(GL_RENDERER);
-    (void)glGetString(GL_VERSION);
-    (void)glGetString(GL_EXTENSIONS);
-
-    GLint v;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &v);
-    glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &v);
-    glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &v);
-
-    (void)eglGetProcAddress("glFenceSync");
-    (void)eglGetProcAddress("glCreateShader");
-    (void)eglGetProcAddress("glMapBufferRange");
-    (void)eglGetProcAddress("glBindVertexArray");
-
-    glViewport(0, 0, 320, 240);
-    glClearColor(0.1f, (float)(i & 1), 0.4f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-    glBegin(GL_TRIANGLES);
-    glColor4f(1,0,0,0.5f); glVertex2f(-0.5f,-0.5f);
-    glColor4f(0,1,0,0.5f); glVertex2f( 0.5f,-0.5f);
-    glColor4f(0,0,1,0.5f); glVertex2f( 0.0f, 0.5f);
-    glEnd();
-
-    glDisable(GL_BLEND);
-
-    if ((i & 31) == 0) {
-      eglWaitGL();
-      eglWaitNative(EGL_CORE_NATIVE_ENGINE);
-      glFinish();
-    }
-  }
-
-  eglMakeCurrent(edpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-  eglDestroyContext(edpy, ctx);
-  eglDestroySurface(edpy, surf);
-  eglTerminate(edpy);
-  if (dpy) XCloseDisplay(dpy);
-}
-
-/* ── 9. EGL + GLES2 shader rendering ───────────────────────── */
 
 static GLuint compile_shader(GLenum type, const char *src) {
   GLuint s = glCreateShader(type);
@@ -1247,30 +992,21 @@ static GLuint compile_shader(GLenum type, const char *src) {
 
 static void ex_egl_gles2_rendering(bool bolt_mode) {
   Display *dpy = XOpenDisplay(NULL);
-  EGLDisplay edpy = open_egl_display(dpy);
-  if (edpy == EGL_NO_DISPLAY) {
-    if (dpy) XCloseDisplay(dpy);
-    printf("  egl-gles2-render: no display\n"); return;
-  }
+  EGLDisplay edpy = open_egl_display(dpy, false);
+  if (edpy == EGL_NO_DISPLAY) { if (dpy) XCloseDisplay(dpy); return; }
 
-  EGLint maj, min;
-  if (!eglInitialize(edpy, &maj, &min)) {
-    if (dpy) XCloseDisplay(dpy);
-    return;
-  }
+  EGLint maj = 0, min = 0;
+  if (!eglInitialize(edpy, &maj, &min)) { if (dpy) XCloseDisplay(dpy); return; }
 
-  int loops = bolt_mode ? 1000 : 400;
-
-  EGLConfig cfg; EGLint ncfg;
+  int loops = bolt_mode ? 600 : 300;
+  EGLConfig cfg; EGLint ncfg = 0;
   EGLint attrs[] = {
     EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
     EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
     EGL_NONE
   };
-
   if (!eglChooseConfig(edpy, attrs, &cfg, 1, &ncfg) || ncfg < 1) {
-    eglTerminate(edpy); if (dpy) XCloseDisplay(dpy);
-    printf("  egl-gles2-render: no config\n"); return;
+    eglTerminate(edpy); if (dpy) XCloseDisplay(dpy); return;
   }
 
   eglBindAPI(EGL_OPENGL_ES_API);
@@ -1278,26 +1014,19 @@ static void ex_egl_gles2_rendering(bool bolt_mode) {
   EGLSurface surf = eglCreatePbufferSurface(edpy, cfg, pb);
   EGLint ctx_a[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
   EGLContext ctx = eglCreateContext(edpy, cfg, EGL_NO_CONTEXT, ctx_a);
-
   if (ctx == EGL_NO_CONTEXT || surf == EGL_NO_SURFACE) {
     if (ctx != EGL_NO_CONTEXT) eglDestroyContext(edpy, ctx);
     if (surf != EGL_NO_SURFACE) eglDestroySurface(edpy, surf);
-    eglTerminate(edpy); if (dpy) XCloseDisplay(dpy);
-    printf("  egl-gles2-render: setup failed\n"); return;
+    eglTerminate(edpy); if (dpy) XCloseDisplay(dpy); return;
   }
 
   eglMakeCurrent(edpy, surf, surf, ctx);
-
   const char *vs =
-    "attribute vec2 aPos;\n"
-    "attribute vec3 aCol;\n"
-    "varying vec3 vCol;\n"
-    "void main() { gl_Position = vec4(aPos, 0.0, 1.0); vCol = aCol; }\n";
+    "attribute vec2 aPos; attribute vec3 aCol; varying vec3 vCol;\n"
+    "void main(){ gl_Position=vec4(aPos,0.0,1.0); vCol=aCol; }\n";
   const char *fs =
-    "precision mediump float;\n"
-    "varying vec3 vCol;\n"
-    "void main() { gl_FragColor = vec4(vCol, 1.0); }\n";
-
+    "precision mediump float; varying vec3 vCol;\n"
+    "void main(){ gl_FragColor=vec4(vCol,1.0); }\n";
   GLuint vsh = compile_shader(GL_VERTEX_SHADER, vs);
   GLuint fsh = compile_shader(GL_FRAGMENT_SHADER, fs);
   GLuint prog = glCreateProgram();
@@ -1308,43 +1037,25 @@ static void ex_egl_gles2_rendering(bool bolt_mode) {
   glLinkProgram(prog);
   glUseProgram(prog);
 
-  GLfloat verts[] = {
-    /* pos        color */
-    -0.5f,-0.5f,  1,0,0,
-     0.5f,-0.5f,  0,1,0,
-     0.0f, 0.5f,  0,0,1,
-    -0.8f,-0.8f,  1,1,0,
-     0.8f,-0.8f,  0,1,1,
-     0.0f, 0.8f,  1,0,1,
-  };
-
+  GLfloat verts[] = { -0.5f,-0.5f, 1,0,0,  0.5f,-0.5f, 0,1,0,  0.0f,0.5f, 0,0,1 };
   printf("  egl-gles2-render: %d frames\n", loops);
-
   for (int i = 0; i < loops; i++) {
     glViewport(0, 0, 320, 240);
     glClearColor(0.1f * (i & 3), 0.1f, 0.2f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
-
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 5*sizeof(float), verts);
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 5*sizeof(float), verts+2);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), verts);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), verts + 2);
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
     glDisableVertexAttribArray(0);
     glDisableVertexAttribArray(1);
-
-    (void)glGetString(GL_VENDOR);
-    (void)glGetString(GL_RENDERER);
-    (void)glGetString(GL_VERSION);
-    (void)glGetString(GL_SHADING_LANGUAGE_VERSION);
-
     if ((i & 31) == 0) glFinish();
   }
 
   glDeleteProgram(prog);
   glDeleteShader(vsh);
   glDeleteShader(fsh);
-
   eglMakeCurrent(edpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
   eglDestroyContext(edpy, ctx);
   eglDestroySurface(edpy, surf);
@@ -1352,86 +1063,59 @@ static void ex_egl_gles2_rendering(bool bolt_mode) {
   if (dpy) XCloseDisplay(dpy);
 }
 
-/* ── 10. GLES1 exerciser ─────────────────────────────────────── */
 #if HAVE_GLES1_API
 static void ex_egl_gles1_rendering(bool bolt_mode) {
   Display *dpy = XOpenDisplay(NULL);
-  EGLDisplay edpy = open_egl_display(dpy);
-  if (edpy == EGL_NO_DISPLAY) {
-    if (dpy) XCloseDisplay(dpy);
-    printf("  egl-gles1: no display\n"); return;
-  }
+  EGLDisplay edpy = open_egl_display(dpy, false);
+  if (edpy == EGL_NO_DISPLAY) { if (dpy) XCloseDisplay(dpy); return; }
+  EGLint maj = 0, min = 0;
+  if (!eglInitialize(edpy, &maj, &min)) { if (dpy) XCloseDisplay(dpy); return; }
 
-  EGLint maj, min;
-  if (!eglInitialize(edpy, &maj, &min)) {
-    if (dpy) XCloseDisplay(dpy);
-    return;
-  }
-
-  int loops = bolt_mode ? 600 : 200;
-
-  EGLConfig cfg; EGLint ncfg;
+  int loops = bolt_mode ? 400 : 150;
+  EGLConfig cfg; EGLint ncfg = 0;
   EGLint attrs[] = {
     EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
     EGL_RENDERABLE_TYPE, EGL_OPENGL_ES_BIT,
     EGL_NONE
   };
-
   if (!eglChooseConfig(edpy, attrs, &cfg, 1, &ncfg) || ncfg < 1) {
     eglTerminate(edpy); if (dpy) XCloseDisplay(dpy); return;
   }
 
   eglBindAPI(EGL_OPENGL_ES_API);
-  EGLint pb[] = { EGL_WIDTH, 320, EGL_HEIGHT, 240, EGL_NONE };
+  EGLint pb[] = { EGL_WIDTH, 160, EGL_HEIGHT, 120, EGL_NONE };
   EGLSurface surf = eglCreatePbufferSurface(edpy, cfg, pb);
   EGLint ctx_a[] = { EGL_CONTEXT_CLIENT_VERSION, 1, EGL_NONE };
   EGLContext ctx = eglCreateContext(edpy, cfg, EGL_NO_CONTEXT, ctx_a);
-
-  if (ctx == EGL_NO_CONTEXT || surf == EGL_NO_SURFACE) {
-    if (ctx != EGL_NO_CONTEXT) eglDestroyContext(edpy, ctx);
-    if (surf != EGL_NO_SURFACE) eglDestroySurface(edpy, surf);
-    eglTerminate(edpy); if (dpy) XCloseDisplay(dpy); return;
+  if (ctx != EGL_NO_CONTEXT && surf != EGL_NO_SURFACE) {
+    eglMakeCurrent(edpy, surf, surf, ctx);
+    GLfixed tri[] = { -32768,-32768, 32768,-32768, 0,32768 };
+    printf("  egl-gles1: %d frames\n", loops);
+    for (int i = 0; i < loops; i++) {
+      glViewport(0, 0, 160, 120);
+      glClearColorx(0x1000, 0x2000, 0x3000, 0x10000);
+      glClear(GL_COLOR_BUFFER_BIT);
+      glEnableClientState(GL_VERTEX_ARRAY);
+      glVertexPointer(2, GL_FIXED, 0, tri);
+      glDrawArrays(GL_TRIANGLES, 0, 3);
+      glDisableClientState(GL_VERTEX_ARRAY);
+    }
+    eglMakeCurrent(edpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
   }
-
-  eglMakeCurrent(edpy, surf, surf, ctx);
-
-  GLfixed tri[] = { -32768,-32768, 32768,-32768, 0,32768 };
-
-  printf("  egl-gles1: %d frames\n", loops);
-
-  for (int i = 0; i < loops; i++) {
-    glViewport(0, 0, 320, 240);
-    glClearColorx(0x1000, 0x2000, 0x3000, 0x10000);
-    glClear(GL_COLOR_BUFFER_BIT);
-    glEnableClientState(GL_VERTEX_ARRAY);
-    glVertexPointer(2, GL_FIXED, 0, tri);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
-    glDisableClientState(GL_VERTEX_ARRAY);
-    if ((i & 31) == 0) glFinish();
-  }
-
-  eglMakeCurrent(edpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-  eglDestroyContext(edpy, ctx);
-  eglDestroySurface(edpy, surf);
+  if (ctx != EGL_NO_CONTEXT) eglDestroyContext(edpy, ctx);
+  if (surf != EGL_NO_SURFACE) eglDestroySurface(edpy, surf);
   eglTerminate(edpy);
   if (dpy) XCloseDisplay(dpy);
 }
 #endif
 
-/* ── 11. Multi-threaded context + rendering ─────────────────── */
+/* 8. Multi-threaded GLX/EGL TLS dispatch contention */
+struct mt_arg { int tid; int loops; };
 
-struct mt_render_arg {
-  int thread_id;
-  int loops;
-  bool bolt_mode;
-};
-
-static void *mt_glx_render_thread(void *arg) {
-  struct mt_render_arg *a = (struct mt_render_arg *)arg;
-
+static void *mt_glx_thread(void *arg) {
+  struct mt_arg *a = (struct mt_arg *)arg;
   Display *dpy = XOpenDisplay(NULL);
   if (!dpy) return NULL;
-
   int screen = DefaultScreen(dpy);
   int attribs[] = {
     GLX_RENDER_TYPE, GLX_RGBA_BIT,
@@ -1441,372 +1125,106 @@ static void *mt_glx_render_thread(void *arg) {
   };
   int ncfg = 0;
   GLXFBConfig *cfgs = glXChooseFBConfig(dpy, screen, attribs, &ncfg);
-  if (!cfgs || ncfg < 1) {
-    if (cfgs) XFree(cfgs);
-    XCloseDisplay(dpy);
-    return NULL;
-  }
-
-  int pb_attrs[] = { GLX_PBUFFER_WIDTH, 64, GLX_PBUFFER_HEIGHT, 64, None };
-  GLXPbuffer pb = glXCreatePbuffer(dpy, cfgs[0], pb_attrs);
+  if (!cfgs || ncfg < 1) { if (cfgs) XFree(cfgs); XCloseDisplay(dpy); return NULL; }
+  int pb_a[] = { GLX_PBUFFER_WIDTH, 64, GLX_PBUFFER_HEIGHT, 64, None };
+  GLXPbuffer pb = glXCreatePbuffer(dpy, cfgs[0], pb_a);
   GLXContext ctx = glXCreateNewContext(dpy, cfgs[0], GLX_RGBA_TYPE, NULL, True);
-
-  if (!ctx || !pb) {
-    if (ctx) glXDestroyContext(dpy, ctx);
-    if (pb) glXDestroyPbuffer(dpy, pb);
-    XFree(cfgs);
-    XCloseDisplay(dpy);
-    return NULL;
+  if (ctx && pb) {
+    glXMakeContextCurrent(dpy, pb, pb, ctx);
+    for (int i = 0; i < a->loops; i++) {
+      GLint v[4] = {0};
+      (void)glGetString(GL_VENDOR);
+      glViewport(0, 0, 64, 64);
+      glClearColor((float)a->tid / 8.0f, (float)(i & 1), 0.5f, 1.0f);
+      glClear(GL_COLOR_BUFFER_BIT);
+      glGetIntegerv(GL_VIEWPORT, v);
+      (void)glXGetProcAddressARB((const GLubyte *)"glCreateShader");
+      (void)eglGetProcAddress("glFenceSync");
+      if ((i & 15) == 0) glFinish();
+    }
+    glXMakeContextCurrent(dpy, None, None, NULL);
   }
-
-  glXMakeContextCurrent(dpy, pb, pb, ctx);
-
-  for (int i = 0; i < a->loops; i++) {
-    (void)glGetString(GL_VENDOR);
-    (void)glGetString(GL_RENDERER);
-
-    glViewport(0, 0, 64, 64);
-    glClearColor((float)a->thread_id / 8.0f, (float)(i & 1), 0.5f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-
-    /* ProcAddress from thread context */
-    (void)glXGetProcAddressARB((const GLubyte*)"glCreateShader");
-    (void)glXGetProcAddressARB((const GLubyte*)"glBufferData");
-    (void)eglGetProcAddress("glFenceSync");
-
-    GLint v;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &v);
-
-    if ((i & 15) == 0) glFinish();
-  }
-
-  glXMakeContextCurrent(dpy, None, None, NULL);
-  glXDestroyContext(dpy, ctx);
-  glXDestroyPbuffer(dpy, pb);
+  if (ctx) glXDestroyContext(dpy, ctx);
+  if (pb) glXDestroyPbuffer(dpy, pb);
   XFree(cfgs);
   XCloseDisplay(dpy);
-
   return NULL;
 }
 
-static void ex_mt_glx_rendering(bool bolt_mode) {
-  int nthreads = 8;
-  int loops = bolt_mode ? 400 : 150;
-
+static void ex_mt_glx(bool bolt_mode) {
+  int nthreads = 8, loops = bolt_mode ? 300 : 120;
+  pthread_t th[8]; struct mt_arg args[8];
   printf("  mt-glx-render: %d threads x %d loops\n", nthreads, loops);
-
-  pthread_t threads[8];
-  struct mt_render_arg args[8];
-
   for (int i = 0; i < nthreads; i++) {
-    args[i].thread_id = i;
-    args[i].loops = loops;
-    args[i].bolt_mode = bolt_mode;
-    pthread_create(&threads[i], NULL, mt_glx_render_thread, &args[i]);
+    args[i].tid = i; args[i].loops = loops;
+    pthread_create(&th[i], NULL, mt_glx_thread, &args[i]);
   }
-
-  for (int i = 0; i < nthreads; i++)
-    pthread_join(threads[i], NULL);
+  for (int i = 0; i < nthreads; i++) pthread_join(th[i], NULL);
 }
-
-/* ── 12. Multi-threaded EGL rendering ───────────────────────── */
-
-static void *mt_egl_render_thread(void *arg) {
-  struct mt_render_arg *a = (struct mt_render_arg *)arg;
-
-  Display *dpy = XOpenDisplay(NULL);
-  EGLDisplay edpy = open_egl_display(dpy);
-  if (edpy == EGL_NO_DISPLAY) {
-    if (dpy) XCloseDisplay(dpy);
-    return NULL;
-  }
-
-  EGLint maj, min;
-  if (!eglInitialize(edpy, &maj, &min)) {
-    if (dpy) XCloseDisplay(dpy);
-    return NULL;
-  }
-
-  EGLConfig cfg; EGLint ncfg;
-  EGLint attrs[] = {
-    EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
-    EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-    EGL_NONE
-  };
-
-  if (!eglChooseConfig(edpy, attrs, &cfg, 1, &ncfg) || ncfg < 1) {
-    eglTerminate(edpy);
-    if (dpy) XCloseDisplay(dpy);
-    return NULL;
-  }
-
-  eglBindAPI(EGL_OPENGL_ES_API);
-  EGLint pb[] = { EGL_WIDTH, 64, EGL_HEIGHT, 64, EGL_NONE };
-  EGLSurface surf = eglCreatePbufferSurface(edpy, cfg, pb);
-  EGLint ctx_a[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
-  EGLContext ctx = eglCreateContext(edpy, cfg, EGL_NO_CONTEXT, ctx_a);
-
-  if (ctx == EGL_NO_CONTEXT || surf == EGL_NO_SURFACE) {
-    if (ctx != EGL_NO_CONTEXT) eglDestroyContext(edpy, ctx);
-    if (surf != EGL_NO_SURFACE) eglDestroySurface(edpy, surf);
-    eglTerminate(edpy);
-    if (dpy) XCloseDisplay(dpy);
-    return NULL;
-  }
-
-  eglMakeCurrent(edpy, surf, surf, ctx);
-
-  for (int i = 0; i < a->loops; i++) {
-    (void)glGetString(GL_VENDOR);
-    (void)glGetString(GL_RENDERER);
-
-    glViewport(0, 0, 64, 64);
-    glClearColor(0.5f, (float)a->thread_id / 8.0f, (float)(i & 1), 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-
-    (void)eglGetProcAddress("glCreateShader");
-    (void)eglGetProcAddress("glBufferData");
-    (void)eglGetProcAddress("glMapBufferRange");
-
-    if ((i & 15) == 0) glFinish();
-  }
-
-  eglMakeCurrent(edpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-  eglDestroyContext(edpy, ctx);
-  eglDestroySurface(edpy, surf);
-  eglTerminate(edpy);
-  if (dpy) XCloseDisplay(dpy);
-
-  return NULL;
-}
-
-static void ex_mt_egl_rendering(bool bolt_mode) {
-  int nthreads = 8;
-  int loops = bolt_mode ? 400 : 150;
-
-  printf("  mt-egl-render: %d threads x %d loops\n", nthreads, loops);
-
-  pthread_t threads[8];
-  struct mt_render_arg args[8];
-
-  for (int i = 0; i < nthreads; i++) {
-    args[i].thread_id = i;
-    args[i].loops = loops;
-    args[i].bolt_mode = bolt_mode;
-    pthread_create(&threads[i], NULL, mt_egl_render_thread, &args[i]);
-  }
-
-  for (int i = 0; i < nthreads; i++)
-    pthread_join(threads[i], NULL);
-}
-
-/* ── 13. EGL + GLX interleaved (compositor-like) ────────────── */
-
-static void ex_mixed_api_stress(bool bolt_mode) {
-  Display *dpy = XOpenDisplay(NULL);
-  if (!dpy) { printf("  mixed-api: no display\n"); return; }
-
-  int loops = bolt_mode ? 300 : 120;
-  int screen = DefaultScreen(dpy);
-
-  EGLDisplay edpy = open_egl_display(dpy);
-  if (edpy == EGL_NO_DISPLAY) {
-    XCloseDisplay(dpy);
-    printf("  mixed-api: no EGL display\n"); return;
-  }
-
-  EGLint maj, min;
-  if (!eglInitialize(edpy, &maj, &min)) {
-    XCloseDisplay(dpy);
-    printf("  mixed-api: EGL init failed\n"); return;
-  }
-
-  /* Setup GLX pbuffer */
-  int glx_attrs[] = {
-    GLX_RENDER_TYPE, GLX_RGBA_BIT,
-    GLX_DRAWABLE_TYPE, GLX_PBUFFER_BIT,
-    GLX_DOUBLEBUFFER, False,
-    None
-  };
-  int ncfg = 0;
-  GLXFBConfig *glx_cfgs = glXChooseFBConfig(dpy, screen, glx_attrs, &ncfg);
-  GLXPbuffer glx_pb = 0;
-  GLXContext glx_ctx = NULL;
-
-  if (glx_cfgs && ncfg > 0) {
-    int pb_a[] = { GLX_PBUFFER_WIDTH, 64, GLX_PBUFFER_HEIGHT, 64, None };
-    glx_pb = glXCreatePbuffer(dpy, glx_cfgs[0], pb_a);
-    glx_ctx = glXCreateNewContext(dpy, glx_cfgs[0], GLX_RGBA_TYPE, NULL, True);
-  }
-
-  /* Setup EGL pbuffer */
-  EGLConfig egl_cfg; EGLint encfg;
-  EGLint egl_attrs[] = {
-    EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
-    EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-    EGL_NONE
-  };
-  EGLSurface egl_surf = EGL_NO_SURFACE;
-  EGLContext egl_ctx = EGL_NO_CONTEXT;
-
-  if (eglChooseConfig(edpy, egl_attrs, &egl_cfg, 1, &encfg) && encfg > 0) {
-    eglBindAPI(EGL_OPENGL_ES_API);
-    EGLint pb[] = { EGL_WIDTH, 64, EGL_HEIGHT, 64, EGL_NONE };
-    egl_surf = eglCreatePbufferSurface(edpy, egl_cfg, pb);
-    EGLint ctx_a[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
-    egl_ctx = eglCreateContext(edpy, egl_cfg, EGL_NO_CONTEXT, ctx_a);
-  }
-
-  printf("  mixed-api: %d interleaved GLX/EGL cycles\n", loops);
-
-  for (int i = 0; i < loops; i++) {
-    /* GLX render */
-    if (glx_ctx && glx_pb) {
-      glXMakeContextCurrent(dpy, glx_pb, glx_pb, glx_ctx);
-      (void)glGetString(GL_VENDOR);
-      glClearColor(1,0,0,1);
-      glClear(GL_COLOR_BUFFER_BIT);
-      (void)glXGetProcAddressARB((const GLubyte*)"glFenceSync");
-      glXMakeContextCurrent(dpy, None, None, NULL);
-    }
-
-    /* EGL render */
-    if (egl_ctx != EGL_NO_CONTEXT && egl_surf != EGL_NO_SURFACE) {
-      eglMakeCurrent(edpy, egl_surf, egl_surf, egl_ctx);
-      (void)glGetString(GL_VENDOR);
-      glClearColor(0,1,0,1);
-      glClear(GL_COLOR_BUFFER_BIT);
-      (void)eglGetProcAddress("glCreateShader");
-      eglMakeCurrent(edpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    }
-
-    if ((i & 15) == 0) {
-      /* Query from no-context state */
-      (void)glXGetCurrentContext();
-      (void)eglGetCurrentContext();
-      (void)eglGetCurrentDisplay();
-    }
-  }
-
-  if (glx_ctx) glXDestroyContext(dpy, glx_ctx);
-  if (glx_pb) glXDestroyPbuffer(dpy, glx_pb);
-  if (glx_cfgs) XFree(glx_cfgs);
-  if (egl_ctx != EGL_NO_CONTEXT) eglDestroyContext(edpy, egl_ctx);
-  if (egl_surf != EGL_NO_SURFACE) eglDestroySurface(edpy, egl_surf);
-
-  eglTerminate(edpy);
-  XCloseDisplay(dpy);
-}
-
-/* ── 14. eglReleaseThread stress ─────────────────────────────── */
 
 static void *release_thread_fn(void *arg) {
-  int loops = *(int*)arg;
-
+  int loops = *(int *)arg;
   for (int i = 0; i < loops; i++) {
-    /* ProcAddress lookups generate TLS state */
     (void)eglGetProcAddress("glCreateShader");
-    (void)glXGetProcAddressARB((const GLubyte*)"glBufferData");
-    (void)eglGetProcAddress("eglCreateImage");
-
-    /* Release TLS state */
+    (void)glXGetProcAddressARB((const GLubyte *)"glBufferData");
     eglReleaseThread();
   }
-
   return NULL;
 }
 
 static void ex_release_thread_stress(bool bolt_mode) {
-  int nthreads = 8;
-  int loops = bolt_mode ? 500 : 200;
-
+  int nthreads = 8, loops = bolt_mode ? 400 : 150;
+  pthread_t th[8];
   printf("  release-thread: %d threads x %d loops\n", nthreads, loops);
-
-  pthread_t threads[8];
   for (int i = 0; i < nthreads; i++)
-    pthread_create(&threads[i], NULL, release_thread_fn, &loops);
+    pthread_create(&th[i], NULL, release_thread_fn, &loops);
   for (int i = 0; i < nthreads; i++)
-    pthread_join(threads[i], NULL);
+    pthread_join(th[i], NULL);
 }
 
-/* ── Main ────────────────────────────────────────────────────── */
-
 int main(int argc, char **argv) {
+  bool bolt_mode = (argc > 1 && strcmp(argv[1], "--bolt-mode") == 0);
   setvbuf(stdout, NULL, _IONBF, 0);
   setvbuf(stderr, NULL, _IONBF, 0);
 
-  bool bolt_mode = false;
-  if (argc > 1 && strcmp(argv[1], "--bolt-mode") == 0)
-    bolt_mode = true;
+  printf("glvnd PGO helper start (mode=%s, DISPLAY=%s, syms=%d)\n",
+         bolt_mode ? "bolt" : "normal",
+         getenv("DISPLAY") ? getenv("DISPLAY") : "(unset)",
+         g_nprocaddr_syms);
 
-  printf("glvnd PGO helper start\n");
-  printf("  mode: %s\n", bolt_mode ? "bolt" : "normal");
-  printf("  DISPLAY=%s\n", getenv("DISPLAY") ? getenv("DISPLAY") : "(unset)");
-  printf("  symbols to probe: %d\n", g_nprocaddr_syms);
-
-  /* Xlib thread safety — required for multi-threaded X11 usage */
   XInitThreads();
-
   print_loaded_libs();
 
   double t0 = now_sec();
-
-  /* Phase 1: Library loading/unloading */
-  ex_dlopen_churn(bolt_mode ? 400 : 150);
-
-  /* Phase 2: GetProcAddress resolution (THE hottest path) */
+  ex_dlopen_churn(bolt_mode ? 250 : 100);
   ex_procaddr_stress(bolt_mode);
-
-  /* Phase 3: GLX dispatch paths */
   ex_glx_context_churn(bolt_mode);
   ex_glx_fbconfig_enumerate(bolt_mode);
   ex_glx_context_switch(bolt_mode);
   ex_glx_rendering(bolt_mode);
-
-  /* Phase 4: EGL dispatch paths */
-  ex_egl_context_churn(bolt_mode);
-  ex_egl_gl_rendering(bolt_mode);
+  ex_egl_context_churn(bolt_mode, false);
+  ex_egl_context_churn(bolt_mode, true);
   ex_egl_gles2_rendering(bolt_mode);
-
 #if HAVE_GLES1_API
   ex_egl_gles1_rendering(bolt_mode);
-#else
-  printf("  egl-gles1: unavailable at build time\n");
 #endif
-
-  /* Phase 5: Multi-threaded rendering (TLS dispatch contention) */
-  ex_mt_glx_rendering(bolt_mode);
-  ex_mt_egl_rendering(bolt_mode);
-
-  /* Phase 6: Mixed API stress (compositor-like) */
-  ex_mixed_api_stress(bolt_mode);
-
-  /* Phase 7: Thread lifecycle stress */
+  ex_mt_glx(bolt_mode);
   ex_release_thread_stress(bolt_mode);
 
-  double elapsed = now_sec() - t0;
-  printf("glvnd PGO helper end (%.2fs)\n", elapsed);
-
+  printf("glvnd PGO helper end (%.2fs)\n", now_sec() - t0);
   return 0;
 }
 CEOF
 }
 
-# ──────────────────────────────────────────────────────────────────────
-# Workload build and execution
-# ──────────────────────────────────────────────────────────────────────
-
 build_workload_helper() {
-  local stage="$1"
-  local incdir="$2"
-  local libdir="$3"
-  local outpath="$4"
-
+  local incdir="$1"
+  local libdir="$2"
+  local outpath="$3"
+  local -a _cc_cmd=(${CC:-cc})
   local have_gles1=0
-  detect_glvnd_optional_apis "$incdir" "$libdir" have_gles1
 
-  echo "  -> Building libglvnd workload helper: $outpath"
-  echo "     optional APIs: gles1=$have_gles1"
+  detect_glvnd_optional_apis "$incdir" "$libdir" have_gles1
 
   local -a link_libs=(
     -lGL -lGLX -lOpenGL -lEGL -lGLESv2
@@ -1815,7 +1233,7 @@ build_workload_helper() {
   )
   (( have_gles1 )) && link_libs+=(-lGLESv1_CM)
 
-  clang -std=gnu17 -O2 -pipe \
+  "${_cc_cmd[@]}" -std=gnu17 -O2 -pipe \
     -DHAVE_GLES1_API="$have_gles1" \
     -I"$incdir" -I/usr/include \
     "${srcdir}/glvnd_pgo_workload.c" \
@@ -1823,6 +1241,21 @@ build_workload_helper() {
     -Wl,-rpath-link,"$libdir" \
     "${link_libs[@]}" \
     -o "$outpath"
+}
+
+run_tool_supplement() {
+  local stage="$1"
+  local libdir="$2"
+
+  export LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  export LD_BIND_NOW=1
+
+  if [[ -n "${DISPLAY:-}" ]]; then
+    command -v glxinfo  >/dev/null 2>&1 && { timeout 6s glxinfo -B >/dev/null 2>&1 || true; timeout 6s glxinfo >/dev/null 2>&1 || true; }
+    command -v glxgears >/dev/null 2>&1 && { timeout 3s glxgears >/dev/null 2>&1 || true; }
+    command -v glmark2  >/dev/null 2>&1 && { timeout 8s glmark2 --size 800x600 -b "build:duration=2000" >/dev/null 2>&1 || true; }
+  fi
+  command -v eglinfo >/dev/null 2>&1 && { timeout 6s eglinfo >/dev/null 2>&1 || true; }
 }
 
 run_glvnd_workload() {
@@ -1834,67 +1267,27 @@ run_glvnd_workload() {
   local logfile="${srcdir}/glvnd-training-$(stage_slug "$stage").log"
 
   echo "-> ${stage}: Running libglvnd dispatch workload..."
-  echo "  -> helper: $helper"
-  echo "  -> mode: $mode"
-  echo "  -> libdir: $libdir"
-
   (
     export LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     export LD_BIND_NOW=1
     set -o pipefail
 
     if [[ "$mode" == bolt ]]; then
-      "$helper" --bolt-mode 2>&1 | tee "$logfile"
+      timeout --kill-after=5 180 "$helper" --bolt-mode 2>&1 | tee "$logfile"
     else
-      "$helper" 2>&1 | tee "$logfile"
+      timeout --kill-after=5 180 "$helper" 2>&1 | tee "$logfile"
     fi
   ) || {
     echo "Error: workload failed during ${stage}." >&2
     return 1
   }
 
-  # Supplemental tools — ONLY for PGO stages (not BOLT, where they segfault)
-  if [[ "$mode" != bolt ]]; then
-    run_tool_supplement "$stage" "$libdir" "$mode" 2>&1 | tee -a "$logfile" || true
-  fi
+  # Safe in BOLT mode too now that wtext/WX stub libs are excluded from BOLT.
+  ( run_tool_supplement "$stage" "$libdir" ) 2>&1 | tee -a "$logfile" || true
 
-  if [[ -n "$profdir" ]]; then
-    show_generated_profiles "$profdir" "$stage"
-  fi
+  [[ -n "$profdir" ]] && show_generated_profiles "$profdir" "$stage"
+  return 0
 }
-
-run_tool_supplement() {
-  local stage="$1"
-  local libdir="$2"
-  local mode="$3"
-
-  export LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-  export LD_BIND_NOW=1
-
-  if [[ -n "${DISPLAY:-}" ]]; then
-    if command -v glxinfo >/dev/null 2>&1; then
-      echo "  -> ${stage}: supplemental glxinfo"
-      timeout 6s glxinfo -B >/dev/null 2>&1 || true
-      timeout 6s glxinfo >/dev/null 2>&1 || true
-    fi
-    if command -v glxgears >/dev/null 2>&1; then
-      echo "  -> ${stage}: supplemental glxgears"
-      timeout 3s glxgears >/dev/null 2>&1 || true
-    fi
-    if command -v glmark2 >/dev/null 2>&1; then
-      echo "  -> ${stage}: supplemental glmark2"
-      timeout 8s glmark2 --size 800x600 -b "build:duration=2000" >/dev/null 2>&1 || true
-    fi
-  fi
-  if command -v eglinfo >/dev/null 2>&1; then
-    echo "  -> ${stage}: supplemental eglinfo"
-    timeout 6s eglinfo >/dev/null 2>&1 || true
-  fi
-}
-
-# ──────────────────────────────────────────────────────────────────────
-# Meson helpers
-# ──────────────────────────────────────────────────────────────────────
 
 meson_stage_setup() {
   local srcroot_local="$1"
@@ -1904,10 +1297,9 @@ meson_stage_setup() {
   local ldflags_local="$5"
 
   rm -rf "$builddir_local"
-
   env \
-    CC="$CC" CXX="$CXX" AR="$AR" NM="$NM" \
-    RANLIB="$RANLIB" STRIP="$STRIP" \
+    CC="$CC" CXX="$CXX" AR="${AR:-ar}" NM="${NM:-nm}" \
+    RANLIB="${RANLIB:-ranlib}" STRIP="${STRIP:-strip}" \
     CFLAGS="$cflags_local" \
     CXXFLAGS="$cxxflags_local" \
     LDFLAGS="$ldflags_local" \
@@ -1920,256 +1312,268 @@ meson_stage_setup() {
       -Db_pie=false
 }
 
-# ──────────────────────────────────────────────────────────────────────
-# PKGBUILD functions
-# ──────────────────────────────────────────────────────────────────────
-
 prepare() {
   create_glvnd_workload_source
 }
 
 build() {
-  setup_llvm_toolchain
+  local _cc_kind
+  _cc_kind="$(_detect_cc_kind)"
+  setup_toolchain "$_cc_kind"
+  msg2 "Detected compiler family: ${_cc_kind} (CC=${CC}, NM=${NM:-nm})"
 
   local srcroot="${srcdir}/${_pkgname}"
   local build_pgo="${srcdir}/build-pgo"
   local build_cs="${srcdir}/build-cs"
   local build_final="${srcdir}/build-final"
-
   local inst_pgo="${srcdir}/inst-pgo"
   local inst_cs="${srcdir}/inst-cs"
   local inst_final="${srcdir}/inst-final"
   local inst_bolt="${srcdir}/inst-bolt"
   local inst_verify="${srcdir}/inst-verify"
-
   local pgo_dir="${srcdir}/pgo"
   local cs_dir="${srcdir}/cspgo"
   local bolt_dir="${srcdir}/bolt"
 
-  rm -rf "$build_pgo" "$build_cs" "$build_final"
-  rm -rf "$inst_pgo" "$inst_cs" "$inst_final" "$inst_bolt" "$inst_verify"
-  rm -rf "$pgo_dir" "$cs_dir" "$bolt_dir"
+  rm -rf "$build_pgo" "$build_cs" "$build_final" \
+         "$inst_pgo" "$inst_cs" "$inst_final" "$inst_bolt" "$inst_verify" \
+         "$pgo_dir" "$cs_dir" "$bolt_dir" \
+         "${srcdir}/standard.profdata" "${srcdir}/merged.profdata"
   mkdir -p "$pgo_dir" "$cs_dir" "$bolt_dir"
 
-  local orig_cflags="$CFLAGS"
-  local orig_cxxflags="$CXXFLAGS"
-  local orig_ldflags="$LDFLAGS"
+  local orig_cflags orig_cxxflags orig_ldflags
+  orig_cflags="${CPPFLAGS:+${CPPFLAGS} }$(_sanitize_cflags "$_cc_kind" "${CFLAGS:-}")"
+  orig_cxxflags="${CPPFLAGS:+${CPPFLAGS} }$(_sanitize_cflags "$_cc_kind" "${CXXFLAGS:-}")"
+  orig_ldflags="$(_sanitize_ldflags "$_cc_kind" "${LDFLAGS:-}")"
 
-  local -a instr_flags=(
-    -g3
-    -fno-omit-frame-pointer
-    -Xclang -mllvm -Xclang -vp-counters-per-site=64
-    -Xclang -mllvm -Xclang -runtime-counter-relocation
-    -Xclang -mllvm -Xclang -enable-value-profiling
-  )
+  case "$_cc_kind" in
+    clang)
+      if ! command -v llvm-profdata >/dev/null 2>&1; then
+        warning "llvm-profdata not found; building without PGO"
+        meson_stage_setup "$srcroot" "$build_final" "$orig_cflags" "$orig_cxxflags" "$orig_ldflags"
+        meson compile -C "$build_final"
+        return 0
+      fi
 
-  local -a profile_warnings=(
-    -Wno-profile-instr-out-of-date
-    -Wno-profile-instr-unprofiled
-  )
+      local _vp_flags="-mllvm -vp-counters-per-site=16 -mllvm -runtime-counter-relocation -mllvm -enable-value-profiling"
+      local _silence_cf="-Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -Wno-backend-plugin -mllvm -no-pgo-warn-mismatch=true -mllvm -pgo-warn-missing-function=false"
+      local _silence_lf=""
+      [[ " $CC $orig_ldflags " == *" -fuse-ld=lld"* ]] && _silence_lf="-Wl,--no-lto-pgo-warn-mismatch"
+      local _final_prof=""
 
-  local -a prefix_maps=(
-    "-ffile-prefix-map=$srcdir=/usr/src/debug/$pkgname"
-    "-fdebug-prefix-map=$srcdir=/usr/src/debug/$pkgname"
-    "-fmacro-prefix-map=$srcdir=/usr/src/debug/$pkgname"
-  )
+      # Stage 1: Standard IR-PGO instrumentation
+      echo "=== LLVM PGO Stage 1/3: IR instrumentation ==="
+      meson_stage_setup "$srcroot" "$build_pgo" \
+        "${orig_cflags} -fprofile-generate=${pgo_dir} -fprofile-update=atomic ${_vp_flags}" \
+        "${orig_cxxflags} -fprofile-generate=${pgo_dir} -fprofile-update=atomic ${_vp_flags}" \
+        "${orig_ldflags} -fprofile-generate=${pgo_dir}"
+      meson compile -C "$build_pgo"
+      stage_install "$build_pgo" "$inst_pgo"
 
-  # ── Stage 1: PGO instrumented build ────────────────────────────
-  echo "=== Stage 1: Standard PGO instrumentation ==="
+      local pgo_libdir
+      get_stage_libdir "$inst_pgo" pgo_libdir || { echo "Error: Stage 1 libdir not found." >&2; return 1; }
+      build_workload_helper "${inst_pgo}/usr/include" "$pgo_libdir" "${srcdir}/glvnd-workload-stage1"
 
-  local cflags_s1="${orig_cflags} ${prefix_maps[*]} -fprofile-generate=${pgo_dir} ${instr_flags[*]}"
-  local cxxflags_s1="${orig_cxxflags} ${prefix_maps[*]} -fprofile-generate=${pgo_dir} ${instr_flags[*]}"
-  local ldflags_s1="${orig_ldflags} -fprofile-generate=${pgo_dir}"
+      export LLVM_PROFILE_FILE="${pgo_dir}/%16m.profraw"
+      run_glvnd_workload "Stage 1" "$pgo_libdir" "$pgo_dir" "${srcdir}/glvnd-workload-stage1" normal || return 1
+      unset LLVM_PROFILE_FILE
 
-  meson_stage_setup "$srcroot" "$build_pgo" "$cflags_s1" "$cxxflags_s1" "$ldflags_s1"
-  meson compile -C "$build_pgo"
-  stage_install "$build_pgo" "$inst_pgo"
+      local -a pgo_raws=()
+      shopt -s nullglob; pgo_raws=("${pgo_dir}"/*.profraw); shopt -u nullglob
+      (( ${#pgo_raws[@]} )) || { echo "Error: no Stage 1 profiles." >&2; return 1; }
+      llvm-profdata merge -num-threads="$(nproc)" --failure-mode=all -sparse \
+        -output="${srcdir}/standard.profdata" "${pgo_raws[@]}"
+      _final_prof="${srcdir}/standard.profdata"
 
-  local pgo_incdir="${inst_pgo}/usr/include"
-  local pgo_libdir
-  get_stage_libdir "$inst_pgo" pgo_libdir || { echo "Error: Stage 1 libdir not found." >&2; return 1; }
+      # Stage 2: CS-PGO instrumentation
+      if _cc_supports_flag "-fcs-profile-generate=${cs_dir}" "$orig_ldflags"; then
+        echo "=== LLVM PGO Stage 2/3: CS-PGO instrumentation ==="
+        meson_stage_setup "$srcroot" "$build_cs" \
+          "${orig_cflags} -fprofile-use=${srcdir}/standard.profdata -fcs-profile-generate=${cs_dir} -fprofile-update=atomic ${_vp_flags} ${_silence_cf}" \
+          "${orig_cxxflags} -fprofile-use=${srcdir}/standard.profdata -fcs-profile-generate=${cs_dir} -fprofile-update=atomic ${_vp_flags} ${_silence_cf}" \
+          "${orig_ldflags} -fprofile-use=${srcdir}/standard.profdata -fcs-profile-generate=${cs_dir}${_silence_lf:+ ${_silence_lf}}"
+        meson compile -C "$build_cs"
+        stage_install "$build_cs" "$inst_cs"
 
-  local helper_pgo="${srcdir}/glvnd-workload-stage1"
-  build_workload_helper stage1 "$pgo_incdir" "$pgo_libdir" "$helper_pgo"
+        local cs_libdir
+        get_stage_libdir "$inst_cs" cs_libdir || { echo "Error: Stage 2 libdir not found." >&2; return 1; }
+        build_workload_helper "${inst_cs}/usr/include" "$cs_libdir" "${srcdir}/glvnd-workload-stage2"
 
-  export LLVM_PROFILE_FILE="${pgo_dir}/glvnd-%m-%p.profraw"
-  run_glvnd_workload "Stage 1" "$pgo_libdir" "$pgo_dir" "$helper_pgo" normal || return 1
-  unset LLVM_PROFILE_FILE
+        export LLVM_PROFILE_FILE="${cs_dir}/%16m.profraw"
+        run_glvnd_workload "Stage 2" "$cs_libdir" "$cs_dir" "${srcdir}/glvnd-workload-stage2" normal || return 1
+        unset LLVM_PROFILE_FILE
 
-  local -a pgo_raws=()
-  shopt -s nullglob; pgo_raws=("${pgo_dir}"/*.profraw); shopt -u nullglob
-  (( ${#pgo_raws[@]} )) || { echo "Error: no Stage 1 profiles." >&2; return 1; }
-
-  llvm-profdata merge -sparse -output="${srcdir}/standard.profdata" "${pgo_raws[@]}"
-
-  # ── Stage 2: Context-Sensitive PGO ─────────────────────────────
-  echo "=== Stage 2: Context-Sensitive PGO instrumentation ==="
-
-  local cflags_s2="${orig_cflags} ${prefix_maps[*]} -fprofile-use=${srcdir}/standard.profdata -fcs-profile-generate=${cs_dir} ${profile_warnings[*]} ${instr_flags[*]}"
-  local cxxflags_s2="${orig_cxxflags} ${prefix_maps[*]} -fprofile-use=${srcdir}/standard.profdata -fcs-profile-generate=${cs_dir} ${profile_warnings[*]} ${instr_flags[*]}"
-  local ldflags_s2="${orig_ldflags} -fprofile-use=${srcdir}/standard.profdata -fcs-profile-generate=${cs_dir}"
-
-  meson_stage_setup "$srcroot" "$build_cs" "$cflags_s2" "$cxxflags_s2" "$ldflags_s2"
-  meson compile -C "$build_cs"
-  stage_install "$build_cs" "$inst_cs"
-
-  local cs_incdir="${inst_cs}/usr/include"
-  local cs_libdir
-  get_stage_libdir "$inst_cs" cs_libdir || { echo "Error: Stage 2 libdir not found." >&2; return 1; }
-
-  local helper_cs="${srcdir}/glvnd-workload-stage2"
-  build_workload_helper stage2 "$cs_incdir" "$cs_libdir" "$helper_cs"
-
-  export LLVM_PROFILE_FILE="${cs_dir}/glvnd-cs-%m-%p.profraw"
-  run_glvnd_workload "Stage 2" "$cs_libdir" "$cs_dir" "$helper_cs" normal || return 1
-  unset LLVM_PROFILE_FILE
-
-  local -a cs_raws=()
-  shopt -s nullglob; cs_raws=("${cs_dir}"/*.profraw); shopt -u nullglob
-  (( ${#cs_raws[@]} )) || { echo "Error: no Stage 2 profiles." >&2; return 1; }
-
-  llvm-profdata merge -sparse \
-    -output="${srcdir}/merged.profdata" \
-    "${srcdir}/standard.profdata" "${cs_raws[@]}"
-
-  # ── Stage 3: Final PGO-optimized build ─────────────────────────
-  echo "=== Stage 3: Final optimized build ==="
-
-  local cflags_s3="${orig_cflags} ${prefix_maps[*]} -fprofile-use=${srcdir}/merged.profdata ${profile_warnings[*]}"
-  local cxxflags_s3="${orig_cxxflags} ${prefix_maps[*]} -fprofile-use=${srcdir}/merged.profdata ${profile_warnings[*]}"
-  local ldflags_s3="${orig_ldflags} -fprofile-use=${srcdir}/merged.profdata -Wl,--emit-relocs"
-
-  meson_stage_setup "$srcroot" "$build_final" "$cflags_s3" "$cxxflags_s3" "$ldflags_s3"
-  meson compile -C "$build_final"
-  stage_install "$build_final" "$inst_final"
-
-  local final_libdir
-  get_stage_libdir "$inst_final" final_libdir || { echo "Error: Stage 3 libdir not found." >&2; return 1; }
-  verify_expected_sonames "$final_libdir" || return 1
-
-  echo "=== Stage 3 complete ==="
-  find "$build_final" -type f -name '*.so*' | sort
-
-  # ── Stage 4: BOLT ──────────────────────────────────────────────
-  if command -v llvm-bolt >/dev/null 2>&1; then
-    echo "=== Stage 4: BOLT post-link optimization ==="
-
-    local -a bolt_targets=()
-    collect_bolt_targets "$build_final" bolt_targets
-
-    if (( ${#bolt_targets[@]} )); then
-      local target so_name bolt_any=0
-
-      for target in "${bolt_targets[@]}"; do
-        so_name="$(basename "$target")"
-        echo "  -> Instrumenting ${so_name}..."
-        cp -f "$target" "${bolt_dir}/${so_name}.orig"
-
-        if llvm-bolt "${bolt_dir}/${so_name}.orig" \
-            --instrument \
-            --lite=true \
-            --instrumentation-file-append-pid \
-            --instrumentation-file="${bolt_dir}/${so_name}.fdata" \
-            -o "${bolt_dir}/${so_name}.instr" 2>/dev/null; then
-          cp -f "${bolt_dir}/${so_name}.instr" "$target"
-          bolt_any=1
+        local -a cs_raws=()
+        shopt -s nullglob; cs_raws=("${cs_dir}"/*.profraw); shopt -u nullglob
+        if (( ${#cs_raws[@]} )); then
+          # Merge order per LLVM CS-PGO docs: stage-1 .profdata FIRST.
+          llvm-profdata merge -num-threads="$(nproc)" --failure-mode=all -sparse \
+            -output="${srcdir}/merged.profdata" "${srcdir}/standard.profdata" "${cs_raws[@]}"
+          _final_prof="${srcdir}/merged.profdata"
         else
-          echo "  -> BOLT instrumentation failed for ${so_name}; restoring."
-          cp -f "${bolt_dir}/${so_name}.orig" "$target"
+          warning "No CS-PGO profiles generated; using stage-1 IR profile."
         fi
-      done
+      fi
 
-      if (( bolt_any )); then
-        stage_install "$build_final" "$inst_bolt"
+      # Stage 3: Final PGO-optimized build
+      echo "=== LLVM PGO Stage 3/3: Final optimized build ==="
+      local _emit_relocs=""
+      command -v llvm-bolt >/dev/null 2>&1 && _emit_relocs="-Wl,--emit-relocs"
 
-        local bolt_incdir="${inst_bolt}/usr/include"
-        local bolt_libdir
-        get_stage_libdir "$inst_bolt" bolt_libdir || { echo "Error: BOLT libdir not found." >&2; return 1; }
+      meson_stage_setup "$srcroot" "$build_final" \
+        "${orig_cflags} -fprofile-use=${_final_prof} ${_silence_cf}" \
+        "${orig_cxxflags} -fprofile-use=${_final_prof} ${_silence_cf}" \
+        "${orig_ldflags} -fprofile-use=${_final_prof}${_silence_lf:+ ${_silence_lf}}${_emit_relocs:+ ${_emit_relocs}}"
+      meson compile -C "$build_final"
+      stage_install "$build_final" "$inst_final"
 
-        local helper_bolt="${srcdir}/glvnd-workload-bolt"
-        build_workload_helper bolt "$bolt_incdir" "$bolt_libdir" "$helper_bolt"
+      local final_libdir
+      get_stage_libdir "$inst_final" final_libdir || { echo "Error: Stage 3 libdir not found." >&2; return 1; }
+      verify_expected_sonames "$final_libdir" || return 1
 
-        # 5 BOLT training passes for maximum fdata coverage
-        for pass in 1 2 3 4 5; do
-          run_glvnd_workload "Stage 4 BOLT pass${pass}" "$bolt_libdir" "" "$helper_bolt" bolt || return 1
-        done
+      # Stage 4: BOLT strictly on pure-C libs without wtext/WX self-modifying stubs
+      if command -v llvm-bolt >/dev/null 2>&1; then
+        echo "=== Stage 4: BOLT post-link optimization (non-wtext targets only) ==="
+        local -a bolt_targets=()
+        collect_bolt_targets "$build_final" bolt_targets
 
-        for target in "${bolt_targets[@]}"; do
-          so_name="$(basename "$target")"
-          show_bolt_fdata "$bolt_dir" "$so_name"
-
-          local -a fdata_files=()
-          shopt -s nullglob; fdata_files=("${bolt_dir}/${so_name}".fdata*); shopt -u nullglob
-
-          if (( ! ${#fdata_files[@]} )); then
-            echo "  -> No BOLT fdata for ${so_name}; restoring."
-            cp -f "${bolt_dir}/${so_name}.orig" "$target"
-            continue
-          fi
-
-          local merged_fdata="${bolt_dir}/${so_name}.merged.fdata"
-          if command -v merge-fdata >/dev/null 2>&1; then
-            merge-fdata "${fdata_files[@]}" > "$merged_fdata" 2>/dev/null || \
-              cat "${fdata_files[@]}" > "$merged_fdata"
-          else
-            cat "${fdata_files[@]}" > "$merged_fdata"
-          fi
-
-          if [[ ! -s "$merged_fdata" ]]; then
-            echo "  -> Empty fdata for ${so_name}; restoring."
-            cp -f "${bolt_dir}/${so_name}.orig" "$target"
-            continue
-          fi
-
-          echo "  -> Applying BOLT to ${so_name}..."
-
-          if llvm-bolt "${bolt_dir}/${so_name}.orig" \
-              --data="$merged_fdata" \
-              --lite=true \
-              --relocs \
-              --reorder-blocks=ext-tsp \
-              --reorder-functions=cdsort \
-              --split-functions --split-all-cold --split-eh \
-              --x86-strip-redundant-address-size \
-              --split-strategy=cdsplit \
-              --icf=all \
-              --indirect-call-promotion=all \
-              --jump-tables=aggressive \
-              --peepholes=all \
-              --plt=hot \
-              --dyno-stats \
-              -o "${bolt_dir}/${so_name}.bolt" 2>&1; then
-            if [[ -s "${bolt_dir}/${so_name}.bolt" ]]; then
-              cp -f "${bolt_dir}/${so_name}.bolt" "$target"
-              echo "  -> BOLT successful for ${so_name}."
+        if (( ${#bolt_targets[@]} )); then
+          local target so_name bolt_any=0
+          for target in "${bolt_targets[@]}"; do
+            so_name="$(basename "$target")"
+            cp -f "$target" "${bolt_dir}/${so_name}.orig"
+            if llvm-bolt "${bolt_dir}/${so_name}.orig" \
+                 --instrument \
+                 --instrumentation-file-append-pid \
+                 --instrumentation-file="${bolt_dir}/${so_name}.fdata" \
+                 -o "${bolt_dir}/${so_name}.instr"; then
+              cp -f "${bolt_dir}/${so_name}.instr" "$target"
+              bolt_any=1
             else
+              warning "BOLT instrumentation failed for ${so_name}; restoring original."
               cp -f "${bolt_dir}/${so_name}.orig" "$target"
             fi
-          else
-            echo "  -> BOLT failed for ${so_name}; restoring."
-            cp -f "${bolt_dir}/${so_name}.orig" "$target"
+          done
+
+          if (( bolt_any )); then
+            stage_install "$build_final" "$inst_bolt"
+            local bolt_libdir
+            get_stage_libdir "$inst_bolt" bolt_libdir || { echo "Error: BOLT libdir not found." >&2; return 1; }
+            build_workload_helper "${inst_bolt}/usr/include" "$bolt_libdir" "${srcdir}/glvnd-workload-bolt"
+            run_glvnd_workload "Stage 4 BOLT" "$bolt_libdir" "" "${srcdir}/glvnd-workload-bolt" bolt || return 1
+
+            for target in "${bolt_targets[@]}"; do
+              so_name="$(basename "$target")"
+              show_bolt_fdata "$bolt_dir" "$so_name"
+              local -a fdata_files=()
+              shopt -s nullglob; fdata_files=("${bolt_dir}/${so_name}".fdata*); shopt -u nullglob
+              if (( ! ${#fdata_files[@]} )); then
+                cp -f "${bolt_dir}/${so_name}.orig" "$target"
+                continue
+              fi
+
+              local merged_fdata="${bolt_dir}/${so_name}.merged.fdata"
+              if command -v merge-fdata >/dev/null 2>&1; then
+                merge-fdata "${fdata_files[@]}" > "$merged_fdata" 2>/dev/null || cat "${fdata_files[@]}" > "$merged_fdata"
+              else
+                cat "${fdata_files[@]}" > "$merged_fdata"
+              fi
+              [[ -s "$merged_fdata" ]] || { cp -f "${bolt_dir}/${so_name}.orig" "$target"; continue; }
+
+              if llvm-bolt "${bolt_dir}/${so_name}.orig" \
+                   --data="$merged_fdata" \
+                   --relocs \
+                   --reorder-blocks=ext-tsp \
+                   --reorder-functions=cdsort \
+                   --icf=none \
+                   --indirect-call-promotion=all \
+                   --jump-tables=aggressive \
+                   --peepholes=all \
+                   --plt=hot \
+                   --x86-strip-redundant-address-size \
+                   --dyno-stats \
+                   -o "${bolt_dir}/${so_name}.bolt" 2>&1 && [[ -s "${bolt_dir}/${so_name}.bolt" ]]; then
+                # Localize BOLT's __hot_start/__hot_end markers so symbols-check.py
+                # does not see unexpected global symbols in .symtab.
+                "${OBJCOPY:-objcopy}" --localize-symbol=__hot_start --localize-symbol=__hot_end \
+                  "${bolt_dir}/${so_name}.bolt" 2>/dev/null || true
+                install -m755 "${bolt_dir}/${so_name}.bolt" "$target"
+                msg2 "BOLT applied to ${so_name}"
+              else
+                warning "BOLT optimization failed for ${so_name}; restoring original."
+                cp -f "${bolt_dir}/${so_name}.orig" "$target"
+              fi
+            done
           fi
-        done
+        else
+          msg2 "No non-wtext BOLT targets found; keeping CS-PGO output for all libraries."
+        fi
       fi
-    fi
-  else
-    echo "=== Stage 4: llvm-bolt not found; skipping ==="
-  fi
+      ;;
 
-  # ── Stage 5: Verification ─────────────────────────────────────
-  echo "=== Stage 5: Final end-to-end verification ==="
+    gcc)
+      local _gcc_gen="-fprofile-generate=${pgo_dir} -fprofile-update=atomic -fprofile-correction -fprofile-reproducible=parallel-runs"
+      local _gcc_use_cf="-fprofile-use=${pgo_dir} -fprofile-correction -fprofile-reproducible=parallel-runs -fprofile-partial-training -Wno-coverage-mismatch -Wno-missing-profile"
+      local _gcc_use_lf="-fprofile-use=${pgo_dir} -fprofile-correction -fprofile-reproducible=parallel-runs"
 
+      echo "=== GCC PGO Stage 1/2: Instrumented build ==="
+      meson_stage_setup "$srcroot" "$build_pgo" \
+        "${orig_cflags} ${_gcc_gen}" "${orig_cxxflags} ${_gcc_gen}" "${orig_ldflags} ${_gcc_gen}"
+      meson compile -C "$build_pgo"
+      stage_install "$build_pgo" "$inst_pgo"
+
+      local pgo_libdir
+      get_stage_libdir "$inst_pgo" pgo_libdir || { echo "Error: Stage 1 libdir not found." >&2; return 1; }
+      build_workload_helper "${inst_pgo}/usr/include" "$pgo_libdir" "${srcdir}/glvnd-workload-stage1"
+      run_glvnd_workload "Stage 1 (GCC)" "$pgo_libdir" "" "${srcdir}/glvnd-workload-stage1" normal || return 1
+
+      if (( $(find "$pgo_dir" -type f -name '*.gcda' 2>/dev/null | wc -l) > 0 )); then
+        echo "=== GCC PGO Stage 2/2: Final optimized build ==="
+        meson_stage_setup "$srcroot" "$build_final" \
+          "${orig_cflags} ${_gcc_use_cf}" "${orig_cxxflags} ${_gcc_use_cf}" "${orig_ldflags} ${_gcc_use_lf}"
+      else
+        warning "No .gcda files produced; falling back to non-PGO build."
+        meson_stage_setup "$srcroot" "$build_final" "$orig_cflags" "$orig_cxxflags" "$orig_ldflags"
+      fi
+      meson compile -C "$build_final"
+      ;;
+
+    *)
+      warning "Unrecognized compiler (${CC}); building without PGO"
+      meson_stage_setup "$srcroot" "$build_final" "$orig_cflags" "$orig_cxxflags" "$orig_ldflags"
+      meson compile -C "$build_final"
+      ;;
+  esac
+
+  # Stage 5: Final end-to-end verification (auto-rolls back BOLT on failure)
+  echo "=== Stage 5: Final verification ==="
   stage_install "$build_final" "$inst_verify"
-
   local verify_libdir
   get_stage_libdir "$inst_verify" verify_libdir || { echo "Error: verify libdir not found." >&2; return 1; }
   verify_expected_sonames "$verify_libdir" || return 1
 
-  local helper_verify="${srcdir}/glvnd-workload-final"
-  build_workload_helper final "${inst_verify}/usr/include" "$verify_libdir" "$helper_verify"
-  run_glvnd_workload "Stage 5 verification" "$verify_libdir" "" "$helper_verify" normal || return 1
+  build_workload_helper "${inst_verify}/usr/include" "$verify_libdir" "${srcdir}/glvnd-workload-final"
+  if ! run_glvnd_workload "Stage 5 verification" "$verify_libdir" "" "${srcdir}/glvnd-workload-final" normal; then
+    if [[ -d "$bolt_dir" ]] && compgen -G "${bolt_dir}/*.orig" >/dev/null; then
+      warning "Stage 5 failed on BOLTed libs; rolling back to CS-PGO originals."
+      local -a _rb_targets=()
+      collect_bolt_targets "$build_final" _rb_targets
+      for target in "${_rb_targets[@]}"; do
+        so_name="$(basename "$target")"
+        [[ -f "${bolt_dir}/${so_name}.orig" ]] && cp -f "${bolt_dir}/${so_name}.orig" "$target"
+      done
+      stage_install "$build_final" "$inst_verify"
+      get_stage_libdir "$inst_verify" verify_libdir || return 1
+      verify_expected_sonames "$verify_libdir" || return 1
+      run_glvnd_workload "Stage 5 rollback verification" "$verify_libdir" "" "${srcdir}/glvnd-workload-final" normal || return 1
+    else
+      return 1
+    fi
+  fi
+}
 
-  echo "=== All stages completed successfully ==="
+check() {
+  meson test -C "${srcdir}/build-final" --print-errorlogs
 }
 
 package() {
@@ -2183,18 +1587,16 @@ package() {
 
   verify_expected_sonames "$pkgdir/usr/lib"
 
-  local lic_src=
+  local lic_src= licfile
   for licfile in LICENSE COPYING NOTICE README.md; do
     if [[ -f "${srcdir}/${_pkgname}/${licfile}" ]]; then
       lic_src="${srcdir}/${_pkgname}/${licfile}"
       break
     fi
   done
-
-  if [[ -z "$lic_src" ]]; then
-    echo "WARNING: No license file found!" >&2
-    return 1
-  fi
-
+  [[ -n "$lic_src" ]] || { echo "Error: No license file found!" >&2; return 1; }
   install -Dm644 "$lic_src" "$pkgdir/usr/share/licenses/${pkgname}/LICENSE"
+
+  # Defensive: never ship PGO/BOLT artifacts
+  find "$pkgdir" \( -name '*.gcda' -o -name '*.gcno' -o -name '*.profraw' -o -name '*.profdata' -o -name '*.fdata*' \) -delete 2>/dev/null || true
 }
