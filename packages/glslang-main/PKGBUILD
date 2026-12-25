@@ -1,122 +1,757 @@
 # Maintainer: ms178
+# Perfected compiler-agnostic PGO/CS-PGO build (GCC 2-stage / LLVM 3-stage CS-PGO)
+# Training workload tuned for modern Vulkan 1.3/1.4 & OpenGL 4.6 gaming on AMD Vega (GFX9/Wave64/FP16)
+
 pkgname=glslang
+epoch=1
 pkgver=1.4.370.0
-pkgrel=1.1
-pkgdesc="OpenGL and OpenGL ES shader front end and validator"
+pkgrel=1.2
+pkgdesc='OpenGL and OpenGL ES shader front end and validator (compiler-agnostic PGO, Vega-tuned)'
 arch=('x86_64')
 url='https://github.com/KhronosGroup/glslang'
 license=('BSD-3-Clause' 'GPL-3.0-or-later' 'MIT')
-depends=('glibc' 'libstdc++' 'spirv-tools')
-makedepends=('cmake' 'ninja' 'spirv-headers' 'python' 'llvm' 'clang' 'lld')
-options=('staticlibs')
+depends=('glibc' 'libgcc' 'libstdc++' 'spirv-tools')
+# clang/llvm/lld are only needed when building with CC=clang; gcc is in base-devel.
+makedepends=('cmake' 'git' 'ninja' 'python' 'spirv-headers')
+options=('!debug')
 source=("git+${url}.git#tag=vulkan-sdk-${pkgver}")
 sha256sums=('SKIP')
+
+_detect_cc_kind() {
+  local -a _cc_cmd=(${CC:-cc})
+  local _ver
+  _ver="$("${_cc_cmd[@]}" --version 2>/dev/null | head -n1 || true)"
+  if [[ "$_ver" == *clang* || "$_ver" == *LLVM* ]]; then
+    printf 'clang'
+  elif [[ "$_ver" == *gcc* || "$_ver" == *GCC* || "$_ver" == *"Free Software Foundation"* ]]; then
+    printf 'gcc'
+  else
+    printf 'unknown'
+  fi
+}
+
+_setup_toolchain() {
+  local _kind="$1"
+  local _cand _ar_name _nm_name _ranlib_name _cc_base
+  export CC="${CC:-cc}"
+  export CXX="${CXX:-c++}"
+
+  case "$_kind" in
+    clang)
+      command -v llvm-ar      >/dev/null 2>&1 && export AR="$(command -v llvm-ar)"
+      command -v llvm-nm      >/dev/null 2>&1 && export NM="$(command -v llvm-nm)"
+      command -v llvm-ranlib  >/dev/null 2>&1 && export RANLIB="$(command -v llvm-ranlib)"
+      command -v llvm-strip   >/dev/null 2>&1 && export STRIP="$(command -v llvm-strip)"
+      command -v llvm-objcopy >/dev/null 2>&1 && export OBJCOPY="$(command -v llvm-objcopy)"
+      command -v llvm-objdump >/dev/null 2>&1 && export OBJDUMP="$(command -v llvm-objdump)"
+      command -v llvm-readelf >/dev/null 2>&1 && export READELF="$(command -v llvm-readelf)"
+      if [[ " ${LDFLAGS:-} " != *" -fuse-ld="* ]] && command -v ld.lld >/dev/null 2>&1; then
+        export LDFLAGS="${LDFLAGS:+${LDFLAGS} }-fuse-ld=lld"
+      fi
+      ;;
+    gcc)
+      _cc_base="$(basename "${CC%% *}")"
+      case "$_cc_base" in
+        gcc-*)
+          _ar_name="${_cc_base/gcc/gcc-ar}"
+          _nm_name="${_cc_base/gcc/gcc-nm}"
+          _ranlib_name="${_cc_base/gcc/gcc-ranlib}"
+          ;;
+        *)
+          _ar_name=gcc-ar
+          _nm_name=gcc-nm
+          _ranlib_name=gcc-ranlib
+          ;;
+      esac
+      for _cand in "$_ar_name" gcc-ar; do
+        command -v "$_cand" >/dev/null 2>&1 && { export AR="$(command -v "$_cand")"; break; }
+      done
+      for _cand in "$_nm_name" gcc-nm; do
+        command -v "$_cand" >/dev/null 2>&1 && { export NM="$(command -v "$_cand")"; break; }
+      done
+      for _cand in "$_ranlib_name" gcc-ranlib; do
+        command -v "$_cand" >/dev/null 2>&1 && { export RANLIB="$(command -v "$_cand")"; break; }
+      done
+      ;;
+  esac
+}
+
+# Pure-Bash flag sanitizers. Note: keeps -fwhole-program-vtables/-fsplit-lto-unit
+# when LTO is active because glslang is C++ with virtual AST traversers.
+_sanitize_cflags() {
+  local _kind="$1" _in="$2"
+  local -a _toks _out=()
+  read -r -a _toks <<< "$_in"
+  local _i=0 _n="${#_toks[@]}" _t _nxt
+
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+    if [[ "$_kind" == clang && "$_t" == "-mllvm" ]]; then
+      case "$_nxt" in
+        -polly*|-enable-dfa-jump-thread*|-enable-gvn-hoist*|-adce-remove-loops*)
+          _i=$(( _i + 2 ))
+          continue
+          ;;
+      esac
+    fi
+    case "$_t" in
+      -fopenmp|-fopenmp-version=*|-fmerge-all-constants)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+    esac
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  if [[ "$_kind" == clang ]]; then
+    # Explicitly disable LLVM default-on DFAJumpThreading (llvm-project#231864).
+    _out+=(-mllvm -enable-dfa-jump-thread=false)
+  fi
+
+  printf '%s' "${_out[*]}"
+}
+
+_sanitize_ldflags() {
+  local _kind="$1" _in="$2"
+  local -a _toks _out=()
+  read -r -a _toks <<< "$_in"
+  local _i=0 _j _n="${#_toks[@]}" _t _nxt _has_mimalloc
+
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+    if [[ "$_t" == "-Wl,--push-state" ]]; then
+      _j=$(( _i + 1 ))
+      _has_mimalloc=0
+      while (( _j < _n )) && [[ "${_toks[_j]}" != "-Wl,--pop-state" ]]; do
+        [[ "${_toks[_j]}" == "-lmimalloc" ]] && _has_mimalloc=1
+        _j=$(( _j + 1 ))
+      done
+      if (( _j < _n && _has_mimalloc )); then
+        _i=$(( _j + 1 ))
+        continue
+      fi
+    fi
+    if [[ "$_kind" == clang && "$_t" == "-Wl,-mllvm" ]]; then
+      case "$_nxt" in
+        -Wl,-polly*|-Wl,-enable-dfa-jump-thread*|-Wl,-enable-gvn-hoist*|-Wl,-adce-remove-loops*)
+          _i=$(( _i + 2 ))
+          continue
+          ;;
+      esac
+    fi
+    case "$_t" in
+      -lmimalloc|-lpthread|-lstdc++|-lm|-ldl|-fopenmp|-fopenmp-version=*|-fmerge-all-constants)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+      -Wl,--icf=all)
+        _out+=("-Wl,--icf=safe")
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+    esac
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  if [[ "$_kind" == clang && " ${_out[*]} " == *" -fuse-ld=lld "* ]]; then
+    _out+=(-Wl,-mllvm -Wl,-enable-dfa-jump-thread=false)
+  fi
+
+  printf '%s' "${_out[*]}"
+}
+
+_cc_supports_flag() {
+  local _flag="$1" _ldflags="${2:-}" _tdir _rc
+  local -a _cc_cmd=(${CC:-cc})
+  _tdir="$(mktemp -d "${srcdir:-.}/.glslang-check.XXXXXX")"
+  printf 'int main(void){return 0;}\n' > "$_tdir/x.c"
+  "${_cc_cmd[@]}" "$_tdir/x.c" -o "$_tdir/x" $_ldflags "$_flag" >/dev/null 2>&1
+  _rc=$?
+  rm -rf "$_tdir"
+  return $_rc
+}
 
 _generate_shaders() {
   local out="$1"
   rm -rf "$out"
-  mkdir -p "$out"
+  mkdir -p "$out/valid" "$out/hlsl" "$out/errors"
 
-  # Base PBR Vert
-  cat > "$out/pbr.vert" << 'EOF'
+  # 1) Skeletal Skinning + Instancing + Multiview Vertex Shader
+  cat > "$out/valid/skinning.vert" << 'EOF'
 #version 460 core
 #extension GL_EXT_multiview : enable
+#extension GL_EXT_scalar_block_layout : enable
+
 layout(location = 0) in vec3 inPos;
 layout(location = 1) in vec3 inNormal;
-layout(location = 2) in vec2 inUV;
-layout(location = 0) out vec3 fragNormal;
-layout(location = 1) out vec2 fragUV;
-layout(push_constant) uniform PC { mat4 m, v, p; } pc;
+layout(location = 2) in vec4 inTangent;
+layout(location = 3) in vec2 inUV;
+layout(location = 4) in uvec4 inJoints;
+layout(location = 5) in vec4 inWeights;
+
+layout(location = 0) out vec3 outWorldPos;
+layout(location = 1) out vec3 outNormal;
+layout(location = 2) out vec4 outTangent;
+layout(location = 3) out vec2 outUV;
+layout(location = 4) out vec4 outCurrClip;
+layout(location = 5) out vec4 outPrevClip;
+layout(location = 6) flat out uint outMaterialID;
+
+layout(set = 0, binding = 0, std140) uniform CameraUBO {
+    mat4 viewProj[2];
+    mat4 prevViewProj;
+    vec4 cameraPos;
+} uCam;
+
+layout(set = 0, binding = 1, scalar) readonly buffer InstanceBuf {
+    mat4 model[];
+} uInst;
+
+layout(set = 0, binding = 2, scalar) readonly buffer BoneBuf {
+    mat4 bones[];
+} uBones;
+
+layout(push_constant) uniform PC {
+    uint baseInstance;
+    uint boneOffset;
+    uint materialID;
+} pc;
+
+invariant gl_Position;
+
 void main() {
-    fragNormal = mat3(pc.m) * inNormal;
-    fragUV = inUV;
-    gl_Position = pc.p * pc.v * pc.m * vec4(inPos, 1.0);
+    mat4 skin =
+        inWeights.x * uBones.bones[pc.boneOffset + inJoints.x] +
+        inWeights.y * uBones.bones[pc.boneOffset + inJoints.y] +
+        inWeights.z * uBones.bones[pc.boneOffset + inJoints.z] +
+        inWeights.w * uBones.bones[pc.boneOffset + inJoints.w];
+
+    mat4 model = uInst.model[pc.baseInstance + uint(gl_InstanceIndex)];
+    vec4 localPos = skin * vec4(inPos, 1.0);
+    vec4 worldPos = model * localPos;
+    mat3 nmat = mat3(model) * mat3(skin);
+
+    outWorldPos = worldPos.xyz;
+    outNormal = normalize(nmat * inNormal);
+    outTangent = vec4(normalize(nmat * inTangent.xyz), inTangent.w);
+    outUV = inUV;
+    outMaterialID = pc.materialID + uint(gl_InstanceIndex);
+
+#ifdef GL_EXT_multiview
+    vec4 clip = uCam.viewProj[gl_ViewIndex & 1] * worldPos;
+#else
+    vec4 clip = uCam.viewProj[0] * worldPos;
+#endif
+    outCurrClip = clip;
+    outPrevClip = uCam.prevViewProj * worldPos;
+    gl_Position = clip;
 }
 EOF
 
-  # Base PBR Frag
-  cat > "$out/pbr.frag" << 'EOF'
+  # 2) AAA GGX PBR Uber-Shader (Bindless, Normal Map, PCF Shadows, IBL, ACES, Macro Permutations)
+  cat > "$out/valid/pbr_uber.frag" << 'EOF'
 #version 460 core
 #extension GL_EXT_nonuniform_qualifier : enable
-layout(location = 0) in vec3 fragNormal;
-layout(location = 1) in vec2 fragUV;
-layout(location = 0) out vec4 outColor;
-layout(set = 0, binding = 0) uniform sampler2D samplers[];
-void main() {
-    vec3 n = normalize(fragNormal);
-    vec3 l = normalize(vec3(1.0));
-    float ndotl = max(dot(n, l), 0.0);
-    vec4 albedo = texture(samplers[nonuniformEXT(0)], fragUV);
-    outColor = vec4(albedo.rgb * ndotl, 1.0);
-}
-EOF
-
-  # Compute (Particles, Subgroups, Shared Mem, Atomics)
-  cat > "$out/particle.comp" << 'EOF'
-#version 460 core
-#extension GL_KHR_shader_subgroup_arithmetic : enable
-#extension GL_EXT_buffer_reference : enable
 #extension GL_EXT_scalar_block_layout : enable
-layout(local_size_x = 256) in;
-layout(buffer_reference, scalar) buffer Node { int id; float val; };
-layout(set = 0, binding = 0, scalar) buffer Data { Node nodes[]; };
-shared float shared_sum;
-void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    Node n = nodes[idx];
-    float sg_sum = subgroupAdd(n.val);
-    if (subgroupElect()) {
-        atomicAdd(shared_sum, sg_sum);
-    }
-    barrier();
-    if (gl_LocalInvocationID.x == 0) n.val = shared_sum;
-}
-EOF
+#extension GL_EXT_demote_to_helper_invocation : enable
+#extension GL_AMD_shader_trinary_minmax : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 
-  # Mesh Shader
-  cat > "$out/draw.mesh" << 'EOF'
-#version 460 core
-#extension GL_EXT_mesh_shader : require
-layout(local_size_x = 32) in;
-layout(triangles, max_vertices = 64, max_primitives = 126) out;
-layout(location = 0) out vec4 v_color[];
-void main() {
-    uint i = gl_LocalInvocationID.x;
-    SetMeshOutputsEXT(64, 126);
-    gl_MeshVerticesEXT[i].gl_Position = vec4(float(i), float(i), 0.0, 1.0);
-    v_color[i] = vec4(1.0);
-    if (i < 126) {
-        gl_PrimitiveTriangleIndicesEXT[i] = uvec3(0, 1, 2);
-    }
-}
-EOF
+#ifndef QUALITY
+#define QUALITY 2
+#endif
+#ifndef HAS_SHADOWS
+#define HAS_SHADOWS 1
+#endif
+#ifndef HAS_FOG
+#define HAS_FOG 1
+#endif
+#ifndef USE_FP16
+#define USE_FP16 0
+#endif
 
-  # Raygen & RayQuery
-  cat > "$out/trace.rgen" << 'EOF'
-#version 460 core
-#extension GL_EXT_ray_tracing : require
-#extension GL_EXT_ray_query : require
-layout(location = 0) rayPayloadEXT vec3 payload;
-layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
-layout(set = 0, binding = 1, rgba8) uniform image2D imgOut;
-void main() {
-    vec2 uv = vec2(gl_LaunchIDEXT.xy) / vec2(gl_LaunchSizeEXT.xy);
-    vec3 origin = vec3(uv * 2.0 - 1.0, -1.0);
-    vec3 dir = vec3(0.0, 0.0, 1.0);
-    traceRayEXT(tlas, gl_RayFlagsOpaqueEXT, 0xff, 0, 0, 0, origin, 0.001, dir, 10000.0, 0);
-    rayQueryEXT rq;
-    rayQueryInitializeEXT(rq, tlas, gl_RayFlagsOpaqueEXT, 0xFF, origin, 0.1, dir, 100.0);
-    while(rayQueryProceedEXT(rq)) {
-        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
-            rayQueryConfirmIntersectionEXT(rq);
+layout(constant_id = 0) const uint MAX_LIGHTS = 16u;
+layout(constant_id = 1) const bool ENABLE_ALPHA_TEST = false;
+
+layout(location = 0) in vec3 inWorldPos;
+layout(location = 1) in vec3 inNormal;
+layout(location = 2) in vec4 inTangent;
+layout(location = 3) in vec2 inUV;
+layout(location = 4) in vec4 inCurrClip;
+layout(location = 5) in vec4 inPrevClip;
+layout(location = 6) flat in uint inMaterialID;
+
+layout(location = 0) out vec4 outColor;
+layout(location = 1) out vec2 outVelocity;
+
+struct Light {
+    vec4 posRadius;
+    vec4 colorIntensity;
+};
+
+struct Material {
+    vec4 baseColor;
+    uvec4 texIndices; // x=albedo, y=normal, z=orm, w=emissive
+    vec4 params;      // x=roughness, y=metallic, z=alphaCutoff, w=ao
+};
+
+layout(set = 0, binding = 0, std140) uniform FrameUBO {
+    vec4 camPos;
+    vec4 sunDir;
+    vec4 sunColor;
+    vec4 fogColor;
+    vec4 fogParams;
+    uint lightCount;
+    float time;
+} uFrame;
+
+layout(set = 0, binding = 1, scalar) readonly buffer LightBuf { Light lights[]; } uLights;
+layout(set = 0, binding = 2, scalar) readonly buffer MatBuf { Material mats[]; } uMats;
+layout(set = 1, binding = 0) uniform sampler2D uTextures[];
+layout(set = 1, binding = 1) uniform samplerCube uEnvMap;
+layout(set = 1, binding = 2) uniform sampler2DArrayShadow uShadowMap;
+
+const float PI = 3.14159265359;
+
+float D_GGX(float ndoth, float rough) {
+    float a = rough * rough;
+    float a2 = a * a;
+    float denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * denom * denom, 1e-6);
+}
+
+float G_Smith(float ndotv, float ndotl, float rough) {
+    float r = rough + 1.0;
+    float k = (r * r) * 0.125;
+    float gv = ndotv / max(ndotv * (1.0 - k) + k, 1e-5);
+    float gl = ndotl / max(ndotl * (1.0 - k) + k, 1e-5);
+    return gv * gl;
+}
+
+vec3 F_Schlick(float cosTheta, vec3 F0) {
+    return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+vec3 ACESFilm(vec3 x) {
+#if USE_FP16 && defined(GL_EXT_shader_explicit_arithmetic_types_float16)
+    f16vec3 hx = f16vec3(x);
+    f16vec3 r = clamp((hx * (float16_t(2.51) * hx + float16_t(0.03))) /
+                      (hx * (float16_t(2.43) * hx + float16_t(0.59)) + float16_t(0.14)),
+                      f16vec3(0.0), f16vec3(1.0));
+    return vec3(r);
+#else
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+#endif
+}
+
+float sampleShadowPCF(vec3 uvz, int radius) {
+    float sum = 0.0;
+    float count = 0.0;
+    for (int y = -radius; y <= radius; ++y) {
+        for (int x = -radius; x <= radius; ++x) {
+            sum += texture(uShadowMap, vec4(uvz.xy + vec2(x, y) * 0.0005, 0.0, uvz.z));
+            count += 1.0;
         }
     }
-    imageStore(imgOut, ivec2(gl_LaunchIDEXT.xy), vec4(payload, 1.0));
+    return sum / max(count, 1.0);
+}
+
+void main() {
+    Material m = uMats.mats[inMaterialID & 255u];
+    vec4 albedo = textureGrad(uTextures[nonuniformEXT(m.texIndices.x)], inUV, dFdxFine(inUV), dFdyFine(inUV)) * m.baseColor;
+
+    if (ENABLE_ALPHA_TEST && albedo.a < m.params.z) {
+#ifdef GL_EXT_demote_to_helper_invocation
+        demote;
+#else
+        discard;
+#endif
+    }
+
+    vec3 nrmSample = texture(uTextures[nonuniformEXT(m.texIndices.y)], inUV).xyz * 2.0 - 1.0;
+    vec3 bitan = cross(inNormal, inTangent.xyz) * inTangent.w;
+    vec3 N = normalize(inTangent.xyz * nrmSample.x + bitan * nrmSample.y + inNormal * nrmSample.z);
+    vec3 V = normalize(uFrame.camPos.xyz - inWorldPos);
+    vec3 orm = texture(uTextures[nonuniformEXT(m.texIndices.z)], inUV).rgb;
+    float ao = orm.r * m.params.w;
+    float rough = clamp(orm.g * m.params.x, 0.04, 1.0);
+    float metal = clamp(orm.b * m.params.y, 0.0, 1.0);
+    vec3 F0 = mix(vec3(0.04), albedo.rgb, metal);
+
+    vec3 Lo = vec3(0.0);
+    float ndotv = max(dot(N, V), 1e-4);
+
+    // Sun direct light
+    {
+        vec3 L = normalize(uFrame.sunDir.xyz);
+        vec3 H = normalize(V + L);
+        float ndotl = max(dot(N, L), 0.0);
+        float ndoth = max(dot(N, H), 0.0);
+        float D = D_GGX(ndoth, rough);
+        float G = G_Smith(ndotv, ndotl, rough);
+        vec3 F = F_Schlick(max(dot(H, V), 0.0), F0);
+        vec3 kD = (1.0 - F) * (1.0 - metal);
+        vec3 spec = (D * G * F) / max(4.0 * ndotv * ndotl, 1e-4);
+        float shadow = 1.0;
+#if HAS_SHADOWS
+        shadow = sampleShadowPCF(vec3(inUV, 0.5), QUALITY >= 2 ? 2 : 1);
+#endif
+        Lo += (kD * albedo.rgb / PI + spec) * uFrame.sunColor.rgb * ndotl * shadow;
+    }
+
+    // Dynamic point lights
+    uint count = min(uFrame.lightCount, MAX_LIGHTS);
+    for (uint i = 0u; i < count; ++i) {
+        Light lt = uLights.lights[i];
+        vec3 delta = lt.posRadius.xyz - inWorldPos;
+        float dist2 = max(dot(delta, delta), 1e-4);
+        float invDist = inversesqrt(dist2);
+        vec3 L = delta * invDist;
+        float att = clamp(1.0 - dist2 / max(lt.posRadius.w * lt.posRadius.w, 1e-4), 0.0, 1.0);
+        att *= att;
+        vec3 H = normalize(V + L);
+        float ndotl = max(dot(N, L), 0.0);
+        vec3 F = F_Schlick(max(dot(H, V), 0.0), F0);
+        float D = D_GGX(max(dot(N, H), 0.0), rough);
+        float G = G_Smith(ndotv, ndotl, rough);
+        vec3 spec = (D * G * F) / max(4.0 * ndotv * ndotl, 1e-4);
+        vec3 kD = (1.0 - F) * (1.0 - metal);
+        Lo += (kD * albedo.rgb / PI + spec) * lt.colorIntensity.rgb * lt.colorIntensity.w * att * ndotl;
+    }
+
+    vec3 env = textureLod(uEnvMap, reflect(-V, N), rough * 7.0).rgb;
+    vec3 emissive = texture(uTextures[nonuniformEXT(m.texIndices.w)], inUV).rgb;
+    vec3 color = Lo + env * F0 * ao + emissive;
+
+#if HAS_FOG
+    float fogDist = length(uFrame.camPos.xyz - inWorldPos);
+    float fogFactor = clamp(exp2(-fogDist * uFrame.fogParams.x), 0.0, 1.0);
+    color = mix(uFrame.fogColor.rgb, color, fogFactor);
+#endif
+
+    outColor = vec4(ACESFilm(color), albedo.a);
+    vec2 currNDC = inCurrClip.xy / max(inCurrClip.w, 1e-5);
+    vec2 prevNDC = inPrevClip.xy / max(inPrevClip.w, 1e-5);
+    outVelocity = (currNDC - prevNDC) * 0.5;
 }
 EOF
 
-  # Tessellation Control
-  cat > "$out/tess.tesc" << 'EOF'
+  # 3) AMD Vega Wave64 Forward+ Clustered Light Culling Compute Shader
+  cat > "$out/valid/tiled_cull.comp" << 'EOF'
+#version 460 core
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_KHR_shader_subgroup_shuffle_relative : enable
+#extension GL_KHR_shader_subgroup_clustered : enable
+#extension GL_KHR_shader_subgroup_quad : enable
+#extension GL_EXT_scalar_block_layout : enable
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct PointLight {
+    vec4 posRadius;
+    vec4 color;
+};
+
+layout(set = 0, binding = 0) uniform sampler2D uDepth;
+layout(set = 0, binding = 1, scalar) readonly buffer LightIn { PointLight lights[]; } uLights;
+layout(set = 0, binding = 2, scalar) buffer TileIndices { uint indices[]; } uOutIdx;
+layout(set = 0, binding = 3, scalar) buffer TileCounts { uvec2 meta[]; } uMeta;
+
+layout(push_constant) uniform PC {
+    uint lightCount;
+    uint tilesX;
+    uint tilesY;
+    float nearZ;
+} pc;
+
+shared uint sMinZ;
+shared uint sMaxZ;
+shared uint sCount;
+shared uint sList[256];
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        sMinZ = 0xffffffffu;
+        sMaxZ = 0u;
+        sCount = 0u;
+    }
+    barrier();
+
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    float d = texelFetch(uDepth, px, 0).r;
+    float sgMin = subgroupMin(d);
+    float sgMax = subgroupMax(d);
+    if (subgroupElect()) {
+        atomicMin(sMinZ, floatBitsToUint(sgMin));
+        atomicMax(sMaxZ, floatBitsToUint(sgMax));
+    }
+    barrier();
+
+    float zMin = uintBitsToFloat(sMinZ);
+    float zMax = uintBitsToFloat(sMaxZ);
+    uint localCount = 0u;
+
+    for (uint i = gl_LocalInvocationIndex; i < pc.lightCount; i += 64u) {
+        PointLight l = uLights.lights[i];
+        bool hit = (l.posRadius.z + l.posRadius.w >= zMin) && (l.posRadius.z - l.posRadius.w <= zMax);
+        uvec4 ballot = subgroupBallot(hit);
+        uint maskHits = subgroupBallotBitCount(ballot);
+        uint laneOff = subgroupBallotExclusiveBitCount(ballot);
+        uint baseSlot = 0u;
+        if (subgroupElect()) {
+            baseSlot = atomicAdd(sCount, maskHits);
+        }
+        baseSlot = subgroupBroadcastFirst(baseSlot);
+        if (hit && (baseSlot + laneOff) < 256u) {
+            sList[baseSlot + laneOff] = i;
+            localCount++;
+        }
+    }
+    barrier();
+
+    uint total = min(sCount, 256u);
+    uint tileId = gl_WorkGroupID.y * pc.tilesX + gl_WorkGroupID.x;
+    uint outBase = tileId * 256u;
+    for (uint i = gl_LocalInvocationIndex; i < total; i += 64u) {
+        uOutIdx.indices[outBase + i] = sList[i];
+    }
+    if (gl_LocalInvocationIndex == 0u) {
+        uMeta.meta[tileId] = uvec2(outBase, total + subgroupClusteredAdd(localCount, 4u));
+    }
+}
+EOF
+
+  # 4) AMD Vega FP16 Rapid Packed Math FSR / CAS / SPD-style Compute Shader
+  cat > "$out/valid/fsr_fp16_spd.comp" << 'EOF'
+#version 460 core
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : enable
+#extension GL_EXT_shader_subgroup_extended_types_float16 : enable
+#extension GL_KHR_shader_subgroup_quad : enable
+#extension GL_KHR_shader_subgroup_shuffle_relative : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_AMD_shader_trinary_minmax : enable
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uInput;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D uOutMip0;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D uOutMip1;
+
+layout(push_constant) uniform PC {
+    vec2 invSize;
+    float sharpness;
+    float pad;
+} pc;
+
+shared f16vec4 sTile[16][16];
+
+f16vec3 casFilter(f16vec3 a, f16vec3 b, f16vec3 c, f16vec3 d, f16vec3 e, f16vec3 f, f16vec3 g, f16vec3 h, f16vec3 i, float16_t sharp) {
+    f16vec3 mn = min3(min3(b, d, e), min3(f, h, e), e);
+    f16vec3 mx = max3(max3(b, d, e), max3(f, h, e), e);
+    f16vec3 mn2 = min(mn, min3(a, c, min(g, i)));
+    f16vec3 mx2 = max(mx, max3(a, c, max(g, i)));
+    mn = float16_t(0.5) * (mn + mn2);
+    mx = float16_t(0.5) * (mx + mx2);
+    f16vec3 amp = sqrt(clamp(min(mn, f16vec3(1.0) - mx) / max(mx, f16vec3(1e-4)), f16vec3(0.0), f16vec3(1.0)));
+    f16vec3 w = amp * sharp;
+    f16vec3 num = (b + d + f + h) * w + e;
+    f16vec3 den = f16vec3(1.0) + float16_t(4.0) * w;
+    return clamp(num / max(den, f16vec3(1e-4)), f16vec3(0.0), f16vec3(1.0));
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    vec2 uv = (vec2(coord) + 0.5) * pc.invSize;
+    f16vec3 a = f16vec3(textureOffset(uInput, uv, ivec2(-1, -1)).rgb);
+    f16vec3 b = f16vec3(textureOffset(uInput, uv, ivec2( 0, -1)).rgb);
+    f16vec3 c = f16vec3(textureOffset(uInput, uv, ivec2( 1, -1)).rgb);
+    f16vec3 d = f16vec3(textureOffset(uInput, uv, ivec2(-1,  0)).rgb);
+    f16vec3 e = f16vec3(texture(uInput, uv).rgb);
+    f16vec3 f = f16vec3(textureOffset(uInput, uv, ivec2( 1,  0)).rgb);
+    f16vec3 g = f16vec3(textureOffset(uInput, uv, ivec2(-1,  1)).rgb);
+    f16vec3 h = f16vec3(textureOffset(uInput, uv, ivec2( 0,  1)).rgb);
+    f16vec3 i = f16vec3(textureOffset(uInput, uv, ivec2( 1,  1)).rgb);
+
+    float16_t sharp = float16_t(-1.0 / mix(8.0, 5.0, clamp(pc.sharpness, 0.0, 1.0)));
+    f16vec3 outRGB = casFilter(a, b, c, d, e, f, g, h, i, sharp);
+    f16vec4 px = f16vec4(outRGB, float16_t(1.0));
+
+    sTile[gl_LocalInvocationID.y][gl_LocalInvocationID.x] = px;
+    imageStore(uOutMip0, coord, vec4(px));
+    barrier();
+
+    // Quad-level 2x2 downsample (Wave64/SPD style)
+    f16vec4 rx = subgroupQuadSwapHorizontal(px);
+    f16vec4 ry = subgroupQuadSwapVertical(px);
+    f16vec4 avg = (px + rx + ry + subgroupQuadSwapDiagonal(px)) * float16_t(0.25);
+    if ((coord.x & 1) == 0 && (coord.y & 1) == 0) {
+        imageStore(uOutMip1, coord >> 1, vec4(avg));
+    }
+}
+EOF
+
+  # 5) GPU-Driven Hi-Z Occlusion Culling + Buffer Device Address Compute Shader
+  cat > "$out/valid/hiz_cull.comp" << 'EOF'
+#version 460 core
+#extension GL_EXT_buffer_reference : enable
+#extension GL_EXT_scalar_block_layout : enable
+#extension GL_ARB_gpu_shader_int64 : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+
+layout(local_size_x = 64) in;
+
+struct DrawCmd {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int  vertexOffset;
+    uint firstInstance;
+};
+
+layout(buffer_reference, scalar) readonly buffer CullBounds {
+    vec4 centerRadius;
+    uint cmdIdx;
+};
+
+layout(buffer_reference, scalar) buffer DrawBuf {
+    DrawCmd cmds[];
+};
+
+layout(set = 0, binding = 0) uniform sampler2D uHiZ;
+layout(set = 0, binding = 1, scalar) buffer IndirectCount { uint count; } uCount;
+
+layout(push_constant) uniform PC {
+    mat4 viewProj;
+    uint64_t boundsAddr;
+    uint64_t drawsAddr;
+    uint objectCount;
+    float hiZMipCount;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    bool visible = false;
+    uint srcCmd = 0u;
+    if (idx < pc.objectCount) {
+        CullBounds b = CullBounds(pc.boundsAddr + uint64_t(idx) * 20ul);
+        vec4 clip = pc.viewProj * vec4(b.centerRadius.xyz, 1.0);
+        if (clip.w > 0.0) {
+            vec2 uv = (clip.xy / clip.w) * 0.5 + 0.5;
+            float lod = clamp(log2(max(b.centerRadius.w * 128.0 / clip.w, 1.0)), 0.0, pc.hiZMipCount);
+            float hizDepth = textureLod(uHiZ, uv, lod).r;
+            visible = (clip.z / clip.w) <= hizDepth;
+            srcCmd = b.cmdIdx;
+        }
+    }
+    uvec4 ballot = subgroupBallot(visible);
+    uint nVis = subgroupBallotBitCount(ballot);
+    uint off = subgroupBallotExclusiveBitCount(ballot);
+    uint base = 0u;
+    if (subgroupElect() && nVis > 0u) {
+        base = atomicAdd(uCount.count, nVis);
+    }
+    base = subgroupBroadcastFirst(base);
+    if (visible) {
+        DrawBuf dst = DrawBuf(pc.drawsAddr);
+        dst.cmds[base + off].instanceCount = 1u;
+        dst.cmds[base + off].firstInstance = srcCmd;
+    }
+}
+EOF
+
+  # 6) Volumetric Fog + Temporal Reprojection + Bitfield / Gather Post-FX
+  cat > "$out/valid/volumetric_taa.frag" << 'EOF'
+#version 460 core
+#extension GL_KHR_shader_subgroup_quad : enable
+#extension GL_AMD_gcn_shader : enable
+
+layout(location = 0) in vec2 inUV;
+layout(location = 0) out vec4 outColor;
+
+layout(set = 0, binding = 0) uniform sampler2D uColor;
+layout(set = 0, binding = 1) uniform sampler2D uHistory;
+layout(set = 0, binding = 2) uniform sampler2D uDepth;
+layout(set = 0, binding = 3) uniform sampler2D uVelocity;
+
+layout(push_constant) uniform PC {
+    vec2 invSize;
+    float time;
+    float blendAlpha;
+} pc;
+
+void main() {
+    vec4 gR = textureGather(uColor, inUV, 0);
+    vec4 gG = textureGather(uColor, inUV, 1);
+    vec4 gB = textureGather(uColor, inUV, 2);
+    vec3 curr = texture(uColor, inUV).rgb;
+    vec3 mn = vec3(min(min(gR.x, gR.y), min(gR.z, gR.w)),
+                   min(min(gG.x, gG.y), min(gG.z, gG.w)),
+                   min(min(gB.x, gB.y), min(gB.z, gB.w)));
+    vec3 mx = vec3(max(max(gR.x, gR.y), max(gR.z, gR.w)),
+                   max(max(gG.x, gG.y), max(gG.z, gG.w)),
+                   max(max(gB.x, gB.y), max(gB.z, gB.w)));
+
+    // Simple ray-marched volumetric scatter
+    float z = texture(uDepth, inUV).r;
+    float fog = 0.0;
+    for (int i = 0; i < 12; ++i) {
+        float t = (float(i) + fract(sin(dot(inUV, vec2(12.9898, 78.233)) + pc.time) * 43758.5453)) / 12.0;
+        if (t > z) break;
+        fog += exp2(-t * 3.0) * 0.03;
+    }
+
+    vec2 vel = texture(uVelocity, inUV).rg;
+    vec3 hist = clamp(texture(uHistory, inUV - vel).rgb, mn, mx);
+    vec3 resolved = mix(hist, curr + fog, clamp(pc.blendAlpha, 0.02, 0.5));
+    uint bits = floatBitsToUint(resolved.r);
+    int lead = findMSB(bits | 1u) + bitCount(bits);
+    resolved += float(bitfieldExtract(lead, 0, 2)) * 1e-6;
+    outColor = vec4(resolved, 1.0);
+}
+EOF
+
+  # 7) SSAO / GTAO Compute Shader (FP16 + Clustered Reduction)
+  cat > "$out/valid/ssao_fp16.comp" << 'EOF'
+#version 460 core
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_KHR_shader_subgroup_clustered : enable
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uDepth;
+layout(set = 0, binding = 1, r16f) uniform writeonly image2D uOutAO;
+
+layout(push_constant) uniform PC { vec2 invSize; float radius; float bias; } pc;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    vec2 uv = (vec2(px) + 0.5) * pc.invSize;
+    float cDepth = texelFetch(uDepth, px, 0).r;
+    float16_t occ = float16_t(0.0);
+    for (int i = 0; i < 8; ++i) {
+        float ang = float(i) * 0.78539816;
+        vec2 off = vec2(cos(ang), sin(ang)) * pc.radius * pc.invSize;
+        float sDepth = textureLod(uDepth, uv + off, 0.0).r;
+        occ += float16_t((cDepth - sDepth) > pc.bias ? 1.0 : 0.0);
+    }
+    float16_t ao = float16_t(1.0) - occ * float16_t(0.125);
+    float avgAO = subgroupClusteredAdd(float(ao), 4u) * 0.25;
+    imageStore(uOutAO, px, vec4(mix(float(ao), avgAO, 0.25)));
+}
+EOF
+
+  # 8) Light Tessellation / Geometry / RayQuery / Mesh coverage
+  cat > "$out/valid/tess.tesc" << 'EOF'
 #version 460 core
 layout(vertices = 3) out;
 layout(location = 0) in vec3 inPos[];
@@ -124,31 +759,28 @@ layout(location = 0) out vec3 outPos[];
 void main() {
     outPos[gl_InvocationID] = inPos[gl_InvocationID];
     if (gl_InvocationID == 0) {
-        gl_TessLevelInner[0] = gl_TessLevelOuter[0] = gl_TessLevelOuter[1] = gl_TessLevelOuter[2] = 3.0;
+        gl_TessLevelInner[0] = 4.0;
+        gl_TessLevelOuter[0] = gl_TessLevelOuter[1] = gl_TessLevelOuter[2] = 4.0;
     }
 }
 EOF
 
-  # Tessellation Eval
-  cat > "$out/tess.tese" << 'EOF'
+  cat > "$out/valid/tess.tese" << 'EOF'
 #version 460 core
 layout(triangles, equal_spacing, cw) in;
 layout(location = 0) in vec3 inPos[];
 void main() {
-    vec3 p0 = gl_TessCoord.x * inPos[0];
-    vec3 p1 = gl_TessCoord.y * inPos[1];
-    vec3 p2 = gl_TessCoord.z * inPos[2];
-    gl_Position = vec4(p0 + p1 + p2, 1.0);
+    gl_Position = vec4(gl_TessCoord.x * inPos[0] + gl_TessCoord.y * inPos[1] + gl_TessCoord.z * inPos[2], 1.0);
 }
 EOF
 
-  # Geometry
-  cat > "$out/geom.geom" << 'EOF'
+  cat > "$out/valid/geom.geom" << 'EOF'
 #version 460 core
-layout(triangles) in;
+layout(triangles, invocations = 2) in;
 layout(triangle_strip, max_vertices = 3) out;
 void main() {
     for (int i = 0; i < 3; i++) {
+        gl_Layer = gl_InvocationID;
         gl_Position = gl_in[i].gl_Position;
         EmitVertex();
     }
@@ -156,60 +788,120 @@ void main() {
 }
 EOF
 
-  # Ray AnyHit
-  cat > "$out/hit.rahit" << 'EOF'
+  cat > "$out/valid/draw.mesh" << 'EOF'
 #version 460 core
-#extension GL_EXT_ray_tracing : require
-layout(location = 0) rayPayloadInEXT vec3 payload;
-hitAttributeEXT vec2 attribs;
-void main() { if (attribs.x < 0.1) ignoreIntersectionEXT; }
+#extension GL_EXT_mesh_shader : enable
+layout(local_size_x = 32) in;
+layout(triangles, max_vertices = 64, max_primitives = 64) out;
+layout(location = 0) out vec4 v_color[];
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    SetMeshOutputsEXT(64, 64);
+    gl_MeshVerticesEXT[i].gl_Position = vec4(float(i), float(i), 0.0, 1.0);
+    gl_MeshVerticesEXT[i + 32u].gl_Position = vec4(float(i), 0.0, 0.0, 1.0);
+    v_color[i] = vec4(1.0);
+    v_color[i + 32u] = vec4(0.5);
+    gl_PrimitiveTriangleIndicesEXT[i] = uvec3(i, i + 1u, i + 32u);
+    gl_PrimitiveTriangleIndicesEXT[i + 32u] = uvec3(i + 1u, i + 33u, i + 32u);
+}
 EOF
 
-  # Malformed shaders for AST/Parser error-recovery coverage
-  cat > "$out/err1.vert" << 'EOF'
+  cat > "$out/valid/rayq.comp" << 'EOF'
+#version 460 core
+#extension GL_EXT_ray_query : enable
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1, r8) uniform writeonly image2D outVis;
+void main() {
+    rayQueryEXT rq;
+    vec3 o = vec3(gl_GlobalInvocationID.xy, 0.0);
+    rayQueryInitializeEXT(rq, tlas, gl_RayFlagsOpaqueEXT, 0xFF, o, 0.1, vec3(0, 0, 1), 100.0);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
+            rayQueryConfirmIntersectionEXT(rq);
+    }
+    float v = rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+    imageStore(outVis, ivec2(gl_GlobalInvocationID.xy), vec4(v));
+}
+EOF
+
+  # 9) HLSL frontend coverage (for ENABLE_HLSL=ON consumers)
+  cat > "$out/hlsl/dx_pbr.frag.hlsl" << 'EOF'
+Texture2D<float4> gAlbedo : register(t0);
+SamplerState gSamp : register(s0);
+struct PSIn {
+    float4 pos : SV_Position;
+    float3 nrm : NORMAL;
+    float2 uv  : TEXCOORD0;
+};
+float4 main(PSIn input) : SV_Target {
+    float3 n = normalize(input.nrm);
+    float ndl = saturate(dot(n, normalize(float3(0.4, 0.8, 0.5))));
+    float4 c = gAlbedo.Sample(gSamp, input.uv);
+    return float4(c.rgb * (0.15 + ndl), c.a);
+}
+EOF
+
+  cat > "$out/hlsl/dx_cull.comp.hlsl" << 'EOF'
+RWStructuredBuffer<float4> gData : register(u0);
+groupshared float sSum[64];
+[numthreads(64, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    float4 v = gData[tid.x];
+    sSum[gi] = dot(v, float4(0.299, 0.587, 0.114, 0.0));
+    GroupMemoryBarrierWithGroupSync();
+    if (gi < 32) sSum[gi] += sSum[gi + 32];
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0) gData[tid.x].w = sSum[0];
+}
+EOF
+
+  # 10) Malformed shaders for AST/Parser error-recovery coverage
+  cat > "$out/errors/err1.vert" << 'EOF'
 #version 460 core
 layout(location = 0) in vec3 p
 void main() { gl_Position = vec4(p, 1.0); }
 EOF
 
-  cat > "$out/err2.frag" << 'EOF'
+  cat > "$out/errors/err2.frag" << 'EOF'
 #version 460 core
 layout(location = 0) out vec4 c;
 void main() { c = vec4(1.0) * undefined_var; }
 EOF
 
-  cat > "$out/err3.comp" << 'EOF'
+  cat > "$out/errors/err3.comp" << 'EOF'
 #version 460 core
 layout(local_size_x = 16) in;
 void main() { float x = 1.0 / 0.0; x += "string"; }
 EOF
 
-  # Procedural Variants for deep coverage
+  # 11) Diverse procedural shader variants (structs, switches, loops, arrays, macros)
   local i
-  for ((i = 0; i < 150; i++)); do
-    cat > "$out/var_${i}.frag" << EOF
+  for ((i = 0; i < 24; i++)); do
+    cat > "$out/valid/proc_${i}.frag" << EOF
 #version 460 core
-layout(location = 0) out vec4 c;
+#define TAPS $((2 + (i % 6)))
+layout(location = 0) in vec2 vUV;
+layout(location = 1) in vec3 vN;
+layout(location = 0) out vec4 oCol;
+layout(set = 0, binding = 0) uniform sampler2D uTex;
+layout(push_constant) uniform PC { vec4 k; int mode; } pc;
+struct SampleAcc { vec3 rgb; float w; };
+SampleAcc accum(SampleAcc s, vec3 c, float wt) { return SampleAcc(s.rgb + c * wt, s.w + wt); }
 void main() {
-    float x = sin(float($i));
-    c = vec4(x, 1.0-x, x*0.5, 1.0);
-}
-EOF
-    cat > "$out/var_${i}.comp" << EOF
-#version 460 core
-layout(local_size_x = $((16 + i % 64))) in;
-layout(std430, binding = 0) buffer B { float v[]; };
-void main() { v[gl_GlobalInvocationID.x] += ${i}.0; }
-EOF
-    cat > "$out/var_${i}.vert" << EOF
-#version 460 core
-layout(location = 0) in vec3 inPos;
-layout(location = 1) in vec2 inUV;
-layout(location = 0) out vec2 fragUV;
-layout(push_constant) uniform PC { mat4 mvp; } pc;
-void main() {
-    fragUV = inUV * float($i);
-    gl_Position = pc.mvp * vec4(inPos + vec3(float($i)), 1.0);
+    SampleAcc a = SampleAcc(vec3(0.0), 0.0);
+    for (int k = 0; k < TAPS; ++k) {
+        vec2 o = vec2(float(k) * 0.002, float($i) * 0.001);
+        a = accum(a, texture(uTex, vUV + o).rgb, 1.0 / float(k + 1));
+    }
+    vec3 res = a.rgb / max(a.w, 1e-4);
+    switch (pc.mode & 3) {
+        case 0: res *= max(dot(normalize(vN), normalize(pc.k.xyz)), 0.0); break;
+        case 1: res = mix(res, res.bgr, pc.k.w); break;
+        case 2: res = pow(max(res, vec3(0.0)), vec3(2.2)); break;
+        default: res = fma(res, vec3(1.1), vec3(-0.05)); break;
+    }
+    oCol = vec4(res, 1.0);
 }
 EOF
   done
@@ -217,9 +909,9 @@ EOF
 
 _run_workload() {
   local bdir="$1"
+  local llvm_prof="${2:-}"
   local glslv="$bdir/StandAlone/glslang"
 
-  # Enforce binary check to prevent silently skipped training
   if [[ ! -x "$glslv" ]]; then
     error "Compiled executable not found at %s" "$glslv"
     return 1
@@ -228,145 +920,250 @@ _run_workload() {
   local wdir="${srcdir}/workload_tmp"
   _generate_shaders "$wdir"
 
-  local runner="$wdir/runner.sh"
-  cat > "$runner" << 'EOF'
-#!/bin/bash
-glslv="$1"
-f="$2"
+  (
+    [[ -n "$llvm_prof" ]] && export LLVM_PROFILE_FILE="$llvm_prof"
+    export LD_LIBRARY_PATH="$bdir/glslang:$bdir/SPIRV:$bdir/glslang/OSDependent/Unix${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-targets=(vulkan1.1 vulkan1.2 vulkan1.3 vulkan1.4 opengl)
+    local ok=0 fail=0 f target opt macro
 
-for target in "${targets[@]}"; do
-    if [[ "$target" != opengl ]]; then
-       "$glslv" -q -V --target-env "$target" -o /dev/null "$f" >/dev/null 2>&1 || true
-       "$glslv" -q -V -Od --target-env "$target" -o /dev/null "$f" >/dev/null 2>&1 || true
-       "$glslv" -q -V -Os --target-env "$target" -o /dev/null "$f" >/dev/null 2>&1 || true
+    # Core valid shaders across modern gaming Vulkan targets + OpenGL 4.6
+    while IFS= read -r -d '' f; do
+      for target in vulkan1.3 vulkan1.4 vulkan1.2; do
+        for opt in "" "-Od" "-Os"; do
+          if "$glslv" -q -V $opt --target-env "$target" -o /dev/null "$f" >/dev/null 2>&1; then
+            ok=$((ok + 1))
+          else
+            fail=$((fail + 1))
+          fi
+        done
+      done
+      # Preprocessor pass
+      "$glslv" -q -E -o /dev/null "$f" >/dev/null 2>&1 || true
+      # OpenGL target (non-Vulkan-only shaders succeed cleanly)
+      "$glslv" -q -G --target-env opengl -o /dev/null "$f" >/dev/null 2>&1 || true
+    done < <(find "$wdir/valid" -type f -print0)
+
+    # Uber-shader preprocessor permutation sweep on pbr_uber.frag
+    for macro in \
+      "-DQUALITY=0 -DHAS_SHADOWS=0 -DHAS_FOG=0 -DUSE_FP16=0" \
+      "-DQUALITY=1 -DHAS_SHADOWS=1 -DHAS_FOG=0 -DUSE_FP16=1" \
+      "-DQUALITY=2 -DHAS_SHADOWS=1 -DHAS_FOG=1 -DUSE_FP16=0" \
+      "-DQUALITY=2 -DHAS_SHADOWS=1 -DHAS_FOG=1 -DUSE_FP16=1"; do
+      for target in vulkan1.3 vulkan1.4; do
+        if "$glslv" -q -V $macro --auto-map-bindings --auto-map-locations \
+             --target-env "$target" -o /dev/null "$wdir/valid/pbr_uber.frag" >/dev/null 2>&1; then
+          ok=$((ok + 1))
+        else
+          fail=$((fail + 1))
+        fi
+      done
+    done
+
+    # HLSL frontend passes (frag & comp)
+    if "$glslv" -q -D -S frag -e main -V --target-env vulkan1.3 \
+         -o /dev/null "$wdir/hlsl/dx_pbr.frag.hlsl" >/dev/null 2>&1; then
+      ok=$((ok + 1))
     else
-       "$glslv" -q -G --target-env "$target" -o /dev/null "$f" >/dev/null 2>&1 || true
-       "$glslv" -q -G -Od --target-env "$target" -o /dev/null "$f" >/dev/null 2>&1 || true
-       "$glslv" -q -G -Os --target-env "$target" -o /dev/null "$f" >/dev/null 2>&1 || true
+      fail=$((fail + 1))
     fi
-done
+    if "$glslv" -q -D -S comp -e main -V --target-env vulkan1.3 \
+         -o /dev/null "$wdir/hlsl/dx_cull.comp.hlsl" >/dev/null 2>&1; then
+      ok=$((ok + 1))
+    else
+      fail=$((fail + 1))
+    fi
 
-"$glslv" -q -E -o /dev/null "$f" >/dev/null 2>&1 || true
-EOF
-  chmod +x "$runner"
+    # Error-recovery shaders (expected non-zero)
+    for f in "$wdir"/errors/*; do
+      "$glslv" -q -V --target-env vulkan1.3 -o /dev/null "$f" >/dev/null 2>&1 || true
+    done
 
-  # Parallel shader execution mapping
-  find "$wdir" -maxdepth 1 -type f -not -name "runner.sh" -print0 | \
-    xargs -0 -n 1 -P "$(nproc)" "$runner" "$glslv"
+    msg2 "Training shaders compiled: ok=${ok} failed=${fail} (in ${bdir})"
 
-  # Upstream Test Suite Coverage (Runs `Test/runtests` bash suite internally)
-  if [[ -f "$bdir/CTestTestfile.cmake" ]]; then
-    ctest --test-dir "$bdir" -j"$(nproc)" --output-on-failure >/dev/null 2>&1 || true
-  fi
+    # Upstream glslang gtests + Test/runtests suite
+    if [[ -f "$bdir/CTestTestfile.cmake" ]]; then
+      ctest --test-dir "$bdir" -j"$(nproc)" --output-on-failure >/dev/null 2>&1 || true
+    fi
+  )
 
   rm -rf "$wdir"
 }
 
 build() {
-  # Enforce pure LLVM Toolchain Pipeline
-  export CC=clang
-  export CXX=clang++
-  export AR=llvm-ar
-  export NM=llvm-nm
-  export RANLIB=llvm-ranlib
-  export STRIP=llvm-strip
-  export OBJCOPY=llvm-objcopy
-  export LDFLAGS="-fuse-ld=lld $LDFLAGS"
+  local _cc_kind
+  _cc_kind="$(_detect_cc_kind)"
+  _setup_toolchain "$_cc_kind"
+  msg2 "Detected compiler family: ${_cc_kind} (CC=${CC})"
 
-  local _profraw_s1="$srcdir/profraw-s1"
-  local _profraw_s2="$srcdir/profraw-s2"
-  local _prof_s1="$srcdir/s1.profdata"
-  local _prof_final="$srcdir/final.profdata"
+  local _orig_cflags _orig_cxxflags _orig_ldflags
+  _orig_cflags="${CPPFLAGS:+${CPPFLAGS} }$(_sanitize_cflags "$_cc_kind" "${CFLAGS:-}")"
+  _orig_cxxflags="${CPPFLAGS:+${CPPFLAGS} }$(_sanitize_cflags "$_cc_kind" "${CXXFLAGS:-}")"
+  _orig_ldflags="$(_sanitize_ldflags "$_cc_kind" "${LDFLAGS:-}")"
 
-  mkdir -p "$_profraw_s1" "$_profraw_s2"
+  local _profdir="$srcdir/pgo-data"
+  rm -rf "$_profdir" build-s1 build-s2 build
+  mkdir -p "$_profdir"
 
-  # Root-cause-safe fix: disable glslang PCH for this Clang/flags matrix.
-  # This avoids C17-vs-C++17 PCH language mode mismatches in all 3 stages.
-  local _cm_common=(
+  local -a _cm_common=(
     -DCMAKE_INSTALL_PREFIX=/usr
     -DCMAKE_BUILD_TYPE=Release
+    -DCMAKE_C_FLAGS_RELEASE="-DNDEBUG"
+    -DCMAKE_CXX_FLAGS_RELEASE="-DNDEBUG"
     -DBUILD_SHARED_LIBS=ON
     -DALLOW_EXTERNAL_SPIRV_TOOLS=ON
+    -DENABLE_OPT=ON
     -DGLSLANG_TESTS=ON
     -DENABLE_GLSLANG_BINARIES=ON
     -DENABLE_PCH=OFF
     -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON
   )
+  [[ -x "${AR:-}" ]]     && _cm_common+=(-DCMAKE_AR="$AR")
+  [[ -x "${NM:-}" ]]     && _cm_common+=(-DCMAKE_NM="$NM")
+  [[ -x "${RANLIB:-}" ]] && _cm_common+=(-DCMAKE_RANLIB="$RANLIB")
 
-  # Keep language standards explicit and deterministic.
-  _cm_common+=(
-    -DCMAKE_C_STANDARD=23
-    -DCMAKE_C_STANDARD_REQUIRED=ON
-    -DCMAKE_CXX_STANDARD=23
-    -DCMAKE_CXX_STANDARD_REQUIRED=ON
-  )
+  case "$_cc_kind" in
+    clang)
+      if ! command -v llvm-profdata >/dev/null 2>&1; then
+        warning "llvm-profdata not found; building without PGO"
+        cmake -S glslang -B build -G Ninja "${_cm_common[@]}" \
+          -DCMAKE_C_FLAGS="$_orig_cflags" \
+          -DCMAKE_CXX_FLAGS="$_orig_cxxflags" \
+          -DCMAKE_EXE_LINKER_FLAGS="$_orig_ldflags" \
+          -DCMAKE_SHARED_LINKER_FLAGS="$_orig_ldflags" \
+          -DCMAKE_MODULE_LINKER_FLAGS="$_orig_ldflags"
+        ninja -C build
+        return 0
+      fi
 
-  # Phase Flags Setup
-  local _pgo_gen="-fprofile-generate=${_profraw_s1}"
-  local _cs_gen="-fprofile-use=${_prof_s1} -fcs-profile-generate=${_profraw_s2}"
-  local _pgo_use="-fprofile-use=${_prof_final}"
+      local _profraw_s1="$_profdir/ir-raw"
+      local _profraw_s2="$_profdir/cs-raw"
+      local _prof_s1="$_profdir/s1.profdata"
+      local _prof_final="$_profdir/final.profdata"
+      local _use_prof=""
+      local _lto=""
+      [[ " $_orig_cxxflags " != *" -flto"* ]] && _lto="-flto"
+      local _vp_flags="-mllvm -vp-counters-per-site=16 -mllvm -runtime-counter-relocation -mllvm -enable-value-profiling"
+      local _silence_cflags="-Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -Wno-backend-plugin -mllvm -no-pgo-warn-mismatch=true -mllvm -pgo-warn-missing-function=false"
+      local _silence_ldflags=""
+      [[ " $_orig_ldflags " == *" -fuse-ld=lld"* ]] && _silence_ldflags="-Wl,--no-lto-pgo-warn-mismatch"
 
-  local _lto_flags="-flto"
-  local _vp_flags="-mllvm -vp-counters-per-site=16 -mllvm -runtime-counter-relocation"
+      mkdir -p "$_profraw_s1" "$_profraw_s2"
 
-  # === Stage 1: Profile Generate ===
-  # _vp_flags strictly in C/CXX flags. Linker only receives the path hook.
-  cmake -S glslang -B build-s1 -G Ninja \
-    "${_cm_common[@]}" \
-    -DCMAKE_C_FLAGS="${CFLAGS} ${_pgo_gen} ${_vp_flags} ${_lto_flags}" \
-    -DCMAKE_CXX_FLAGS="${CXXFLAGS} ${_pgo_gen} ${_vp_flags} ${_lto_flags}" \
-    -DCMAKE_EXE_LINKER_FLAGS="${LDFLAGS} ${_pgo_gen} ${_lto_flags}" \
-    -DCMAKE_SHARED_LINKER_FLAGS="${LDFLAGS} ${_pgo_gen} ${_lto_flags}" \
-    -DCMAKE_MODULE_LINKER_FLAGS="${LDFLAGS} ${_pgo_gen} ${_lto_flags}"
+      msg2 "LLVM PGO Stage 1/3: IR instrumentation"
+      local _s1_cf="$_orig_cflags${_lto:+ $_lto} -fprofile-generate=$_profraw_s1 -fprofile-update=atomic $_vp_flags"
+      local _s1_xf="$_orig_cxxflags${_lto:+ $_lto} -fprofile-generate=$_profraw_s1 -fprofile-update=atomic $_vp_flags"
+      local _s1_lf="$_orig_ldflags${_lto:+ $_lto} -fprofile-generate=$_profraw_s1"
 
-  ninja -C build-s1
-  _run_workload "${srcdir}/build-s1"
+      cmake -S glslang -B build-s1 -G Ninja "${_cm_common[@]}" \
+        -DCMAKE_C_FLAGS="$_s1_cf" \
+        -DCMAKE_CXX_FLAGS="$_s1_xf" \
+        -DCMAKE_EXE_LINKER_FLAGS="$_s1_lf" \
+        -DCMAKE_SHARED_LINKER_FLAGS="$_s1_lf" \
+        -DCMAKE_MODULE_LINKER_FLAGS="$_s1_lf"
+      ninja -C build-s1
+      _run_workload "$PWD/build-s1" "$_profraw_s1/%16m.profraw"
 
-  shopt -s nullglob
-  local s1_profs=("${_profraw_s1}"/*.profraw)
-  shopt -u nullglob
+      shopt -s nullglob
+      local -a _s1_profs=("$_profraw_s1"/*.profraw)
+      shopt -u nullglob
+      (( ${#_s1_profs[@]} )) || {
+        error "No stage-1 profile data generated!"
+        return 1
+      }
+      llvm-profdata merge -num-threads="$(nproc)" --failure-mode=all \
+        -o "$_prof_s1" "${_s1_profs[@]}"
+      _use_prof="$_prof_s1"
 
-  if (( ${#s1_profs[@]} == 0 )); then
-    error "No stage-1 profile data generated!"
-    return 1
-  fi
-  llvm-profdata merge -o "$_prof_s1" "${s1_profs[@]}"
+      if _cc_supports_flag "-fcs-profile-generate=$_profraw_s2" "$_orig_ldflags"; then
+        msg2 "LLVM PGO Stage 2/3: CS-PGO instrumentation"
+        local _s2_cf="$_orig_cflags${_lto:+ $_lto} -fprofile-use=$_prof_s1 -fcs-profile-generate=$_profraw_s2 -fprofile-update=atomic $_vp_flags $_silence_cflags"
+        local _s2_xf="$_orig_cxxflags${_lto:+ $_lto} -fprofile-use=$_prof_s1 -fcs-profile-generate=$_profraw_s2 -fprofile-update=atomic $_vp_flags $_silence_cflags"
+        local _s2_lf="$_orig_ldflags${_lto:+ $_lto} -fprofile-use=$_prof_s1 -fcs-profile-generate=$_profraw_s2${_silence_ldflags:+ $_silence_ldflags}"
 
-  # === Stage 2: Context-Sensitive Profile Generate ===
-  # CS-PGO enforces LTO mathematically.
-  cmake -S glslang -B build-s2 -G Ninja \
-    "${_cm_common[@]}" \
-    -DCMAKE_C_FLAGS="${CFLAGS} ${_cs_gen} ${_vp_flags} ${_lto_flags}" \
-    -DCMAKE_CXX_FLAGS="${CXXFLAGS} ${_cs_gen} ${_vp_flags} ${_lto_flags}" \
-    -DCMAKE_EXE_LINKER_FLAGS="${LDFLAGS} ${_cs_gen} ${_lto_flags}" \
-    -DCMAKE_SHARED_LINKER_FLAGS="${LDFLAGS} ${_cs_gen} ${_lto_flags}" \
-    -DCMAKE_MODULE_LINKER_FLAGS="${LDFLAGS} ${_cs_gen} ${_lto_flags}"
+        cmake -S glslang -B build-s2 -G Ninja "${_cm_common[@]}" \
+          -DCMAKE_C_FLAGS="$_s2_cf" \
+          -DCMAKE_CXX_FLAGS="$_s2_xf" \
+          -DCMAKE_EXE_LINKER_FLAGS="$_s2_lf" \
+          -DCMAKE_SHARED_LINKER_FLAGS="$_s2_lf" \
+          -DCMAKE_MODULE_LINKER_FLAGS="$_s2_lf"
+        ninja -C build-s2
+        _run_workload "$PWD/build-s2" "$_profraw_s2/%16m.profraw"
 
-  ninja -C build-s2
-  _run_workload "${srcdir}/build-s2"
+        shopt -s nullglob
+        local -a _s2_profs=("$_profraw_s2"/*.profraw)
+        shopt -u nullglob
+        if (( ${#_s2_profs[@]} )); then
+          # Merge order per LLVM CS-PGO docs: stage-1 .profdata FIRST.
+          llvm-profdata merge -num-threads="$(nproc)" --failure-mode=all \
+            -o "$_prof_final" "$_prof_s1" "${_s2_profs[@]}"
+          _use_prof="$_prof_final"
+        else
+          warning "No CS-PGO .profraw files generated; falling back to stage-1 IR profile"
+        fi
+      else
+        warning "Toolchain lacks -fcs-profile-generate; using stage-1 IR profile"
+      fi
 
-  shopt -s nullglob
-  local s2_profs=("${_profraw_s2}"/*.profraw)
-  shopt -u nullglob
+      msg2 "LLVM PGO Stage 3/3: final optimized build ($_use_prof)"
+      local _s3_cf="$_orig_cflags${_lto:+ $_lto} -fprofile-use=$_use_prof $_silence_cflags"
+      local _s3_xf="$_orig_cxxflags${_lto:+ $_lto} -fprofile-use=$_use_prof $_silence_cflags"
+      local _s3_lf="$_orig_ldflags${_lto:+ $_lto} -fprofile-use=$_use_prof${_silence_ldflags:+ $_silence_ldflags}"
 
-  if (( ${#s2_profs[@]} == 0 )); then
-    error "No stage-2 context-sensitive profile data generated!"
-    return 1
-  fi
-  llvm-profdata merge -o "$_prof_final" "${s2_profs[@]}" "$_prof_s1"
+      cmake -S glslang -B build -G Ninja "${_cm_common[@]}" \
+        -DCMAKE_C_FLAGS="$_s3_cf" \
+        -DCMAKE_CXX_FLAGS="$_s3_xf" \
+        -DCMAKE_EXE_LINKER_FLAGS="$_s3_lf" \
+        -DCMAKE_SHARED_LINKER_FLAGS="$_s3_lf" \
+        -DCMAKE_MODULE_LINKER_FLAGS="$_s3_lf"
+      ninja -C build
+      ;;
 
-  # === Stage 3: Final PGO-Optimized Build ===
-  cmake -S glslang -B build -G Ninja \
-    "${_cm_common[@]}" \
-    -DCMAKE_C_FLAGS="${CFLAGS} ${_pgo_use} ${_lto_flags}" \
-    -DCMAKE_CXX_FLAGS="${CXXFLAGS} ${_pgo_use} ${_lto_flags}" \
-    -DCMAKE_EXE_LINKER_FLAGS="${LDFLAGS} ${_pgo_use} ${_lto_flags}" \
-    -DCMAKE_SHARED_LINKER_FLAGS="${LDFLAGS} ${_pgo_use} ${_lto_flags}" \
-    -DCMAKE_MODULE_LINKER_FLAGS="${LDFLAGS} ${_pgo_use} ${_lto_flags}"
+    gcc)
+      local _gcc_gen="-fprofile-generate=$_profdir -fprofile-update=atomic -fprofile-correction -fprofile-reproducible=parallel-runs"
+      local _gcc_use_cf="-fprofile-use=$_profdir -fprofile-correction -fprofile-reproducible=parallel-runs -fprofile-partial-training -Wno-coverage-mismatch -Wno-missing-profile"
+      local _gcc_use_lf="-fprofile-use=$_profdir -fprofile-correction -fprofile-reproducible=parallel-runs"
 
-  ninja -C build
+      msg2 "GCC PGO Stage 1/2: instrumented build"
+      cmake -S glslang -B build-s1 -G Ninja "${_cm_common[@]}" \
+        -DCMAKE_C_FLAGS="$_orig_cflags $_gcc_gen" \
+        -DCMAKE_CXX_FLAGS="$_orig_cxxflags $_gcc_gen" \
+        -DCMAKE_EXE_LINKER_FLAGS="$_orig_ldflags $_gcc_gen" \
+        -DCMAKE_SHARED_LINKER_FLAGS="$_orig_ldflags $_gcc_gen" \
+        -DCMAKE_MODULE_LINKER_FLAGS="$_orig_ldflags $_gcc_gen"
+      ninja -C build-s1
+      _run_workload "$PWD/build-s1"
+
+      if (( $(find "$_profdir" -type f -name '*.gcda' 2>/dev/null | wc -l) > 0 )); then
+        msg2 "GCC PGO Stage 2/2: final optimized build"
+        cmake -S glslang -B build -G Ninja "${_cm_common[@]}" \
+          -DCMAKE_C_FLAGS="$_orig_cflags $_gcc_use_cf" \
+          -DCMAKE_CXX_FLAGS="$_orig_cxxflags $_gcc_use_cf" \
+          -DCMAKE_EXE_LINKER_FLAGS="$_orig_ldflags $_gcc_use_lf" \
+          -DCMAKE_SHARED_LINKER_FLAGS="$_orig_ldflags $_gcc_use_lf" \
+          -DCMAKE_MODULE_LINKER_FLAGS="$_orig_ldflags $_gcc_use_lf"
+      else
+        warning "No .gcda files produced; falling back to non-PGO build"
+        cmake -S glslang -B build -G Ninja "${_cm_common[@]}" \
+          -DCMAKE_C_FLAGS="$_orig_cflags" \
+          -DCMAKE_CXX_FLAGS="$_orig_cxxflags" \
+          -DCMAKE_EXE_LINKER_FLAGS="$_orig_ldflags" \
+          -DCMAKE_SHARED_LINKER_FLAGS="$_orig_ldflags" \
+          -DCMAKE_MODULE_LINKER_FLAGS="$_orig_ldflags"
+      fi
+      ninja -C build
+      ;;
+
+    *)
+      warning "Unrecognized compiler (${CC}); building without PGO"
+      cmake -S glslang -B build -G Ninja "${_cm_common[@]}" \
+        -DCMAKE_C_FLAGS="$_orig_cflags" \
+        -DCMAKE_CXX_FLAGS="$_orig_cxxflags" \
+        -DCMAKE_EXE_LINKER_FLAGS="$_orig_ldflags" \
+        -DCMAKE_SHARED_LINKER_FLAGS="$_orig_ldflags" \
+        -DCMAKE_MODULE_LINKER_FLAGS="$_orig_ldflags"
+      ninja -C build
+      ;;
+  esac
 }
 
 check() {
@@ -375,10 +1172,12 @@ check() {
 
 package() {
   DESTDIR="$pkgdir" cmake --install build
-
   install -Dm644 glslang/LICENSE.txt \
     "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 
-  # Backward compatibility symlink explicitly requested by Khronos migration paths
+  # Backward-compatibility symlink for tools invoking glslangValidator
   ln -sf glslang "$pkgdir/usr/bin/glslangValidator"
+
+  # Defensive: never ship PGO artifacts
+  find "$pkgdir" \( -name '*.gcda' -o -name '*.gcno' -o -name '*.profraw' -o -name '*.profdata' \) -delete 2>/dev/null || true
 }
