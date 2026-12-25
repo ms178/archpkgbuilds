@@ -1,182 +1,359 @@
 # Maintainer: Antonio Rojas <arojas@archlinux.org>
 # Contributor: Allan McRae <allan@archlinux.org>
+# Perfected compiler-agnostic PGO/CS-PGO build (GCC 2-stage / LLVM 3-stage CS-PGO)
 
 pkgname=libmpc
 pkgver=1.4.1
-pkgrel=2.1
-pkgdesc='Library for the arithmetic of complex numbers with arbitrarily high precision (PGO + CS-PGO optimized)'
-arch=(x86_64)
+pkgrel=2.2
+pkgdesc='Library for the arithmetic of complex numbers with arbitrarily high precision (compiler-agnostic PGO)'
+arch=('x86_64')
 url='http://www.multiprecision.org/'
-license=(LGPL-3.0-only)
-depends=(
-  glibc
-  gmp
-  mpfr
-)
-makedepends=(
-  clang
-  llvm
-)
-options=(!lto !debug)
-source=(https://ftp.gnu.org/gnu/mpc/mpc-${pkgver/_/-}.tar.xz{,.sig})
+license=('LGPL-3.0-or-later')
+depends=('glibc' 'gmp' 'mpfr')
+# clang/llvm/lld are only needed when building with CC=clang; gcc is in base-devel.
+provides=('libmpc.so=3-64')
+options=('!debug')
+source=("https://ftp.gnu.org/gnu/mpc/mpc-${pkgver/_/-}.tar.xz"{,.sig})
 sha256sums=('91204cd32f164bd3b7c992d4a6a8ce6519511aadab30f78b6982d0bf8d73e931'
             'SKIP')
 validpgpkeys=('AD17A21EF8AED8F1CC02DBD9F7D5C9BF765C61E3')  # Andreas Enge
 
-_profile_use_silence=(
-  -Wno-profile-instr-out-of-date
-  -Wno-profile-instr-unprofiled
-)
+_detect_cc_kind() {
+  local -a _cc_cmd=(${CC:-cc})
+  local _ver
+  _ver="$("${_cc_cmd[@]}" --version 2>/dev/null | head -n1 || true)"
+  if [[ "$_ver" == *clang* || "$_ver" == *LLVM* ]]; then
+    printf 'clang'
+  elif [[ "$_ver" == *gcc* || "$_ver" == *GCC* || "$_ver" == *"Free Software Foundation"* ]]; then
+    printf 'gcc'
+  else
+    printf 'unknown'
+  fi
+}
 
-_split_flags() {
-  local varname="$1"
-  local -n out_ref="$2"
-  out_ref=()
-  [[ -n ${!varname:-} ]] && read -r -a out_ref <<< "${!varname}"
+_setup_toolchain() {
+  local _kind="$1"
+  local _cand _ar_name _nm_name _ranlib_name _cc_base
+  export CC="${CC:-cc}"
+  export CXX="${CXX:-c++}"
+
+  case "$_kind" in
+    clang)
+      command -v llvm-ar      >/dev/null 2>&1 && export AR="$(command -v llvm-ar)"
+      command -v llvm-nm      >/dev/null 2>&1 && export NM="$(command -v llvm-nm)"
+      command -v llvm-ranlib  >/dev/null 2>&1 && export RANLIB="$(command -v llvm-ranlib)"
+      command -v llvm-strip   >/dev/null 2>&1 && export STRIP="$(command -v llvm-strip)"
+      command -v llvm-objcopy >/dev/null 2>&1 && export OBJCOPY="$(command -v llvm-objcopy)"
+      command -v llvm-objdump >/dev/null 2>&1 && export OBJDUMP="$(command -v llvm-objdump)"
+      command -v llvm-readelf >/dev/null 2>&1 && export READELF="$(command -v llvm-readelf)"
+      if [[ " ${LDFLAGS:-} " != *" -fuse-ld="* ]] && command -v ld.lld >/dev/null 2>&1; then
+        export LDFLAGS="${LDFLAGS:+${LDFLAGS} }-fuse-ld=lld"
+      fi
+      ;;
+    gcc)
+      _cc_base="$(basename "${CC%% *}")"
+      case "$_cc_base" in
+        gcc-*)
+          _ar_name="${_cc_base/gcc/gcc-ar}"
+          _nm_name="${_cc_base/gcc/gcc-nm}"
+          _ranlib_name="${_cc_base/gcc/gcc-ranlib}"
+          ;;
+        *)
+          _ar_name=gcc-ar
+          _nm_name=gcc-nm
+          _ranlib_name=gcc-ranlib
+          ;;
+      esac
+      for _cand in "$_ar_name" gcc-ar; do
+        command -v "$_cand" >/dev/null 2>&1 && { export AR="$(command -v "$_cand")"; break; }
+      done
+      for _cand in "$_nm_name" gcc-nm; do
+        command -v "$_cand" >/dev/null 2>&1 && { export NM="$(command -v "$_cand")"; break; }
+      done
+      for _cand in "$_ranlib_name" gcc-ranlib; do
+        command -v "$_cand" >/dev/null 2>&1 && { export RANLIB="$(command -v "$_cand")"; break; }
+      done
+      ;;
+  esac
+}
+
+# Pure-Bash flag sanitizers: strip only flags known to miscompile exact
+# arithmetic or break linking (LLVM #231864 DFAJumpThreading, GVNHoist,
+# adce-remove-loops, Polly/OpenMP, whole-archive mimalloc, forced host libs,
+# C++-only vtable flags, merge-all-constants, --icf=all -> --icf=safe).
+_sanitize_cflags() {
+  local _kind="$1" _in="$2"
+  local -a _toks _out=()
+  read -r -a _toks <<< "$_in"
+  local _i=0 _n="${#_toks[@]}" _t _nxt
+
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+    if [[ "$_kind" == clang && "$_t" == "-mllvm" ]]; then
+      case "$_nxt" in
+        -polly*|-enable-dfa-jump-thread*|-enable-gvn-hoist*|-adce-remove-loops*)
+          _i=$(( _i + 2 ))
+          continue
+          ;;
+      esac
+    fi
+    case "$_t" in
+      -fopenmp|-fopenmp-version=*|-fwhole-program-vtables|-fsplit-lto-unit|-fmerge-all-constants)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+    esac
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  if [[ "$_kind" == clang ]]; then
+    _out+=(-mllvm -enable-dfa-jump-thread=false)
+  fi
+
+  printf '%s' "${_out[*]}"
+}
+
+_sanitize_ldflags() {
+  local _kind="$1" _in="$2"
+  local -a _toks _out=()
+  read -r -a _toks <<< "$_in"
+  local _i=0 _j _n="${#_toks[@]}" _t _nxt _has_mimalloc
+
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+    if [[ "$_t" == "-Wl,--push-state" ]]; then
+      _j=$(( _i + 1 ))
+      _has_mimalloc=0
+      while (( _j < _n )) && [[ "${_toks[_j]}" != "-Wl,--pop-state" ]]; do
+        [[ "${_toks[_j]}" == "-lmimalloc" ]] && _has_mimalloc=1
+        _j=$(( _j + 1 ))
+      done
+      if (( _j < _n && _has_mimalloc )); then
+        _i=$(( _j + 1 ))
+        continue
+      fi
+    fi
+    if [[ "$_kind" == clang && "$_t" == "-Wl,-mllvm" ]]; then
+      case "$_nxt" in
+        -Wl,-polly*|-Wl,-enable-dfa-jump-thread*|-Wl,-enable-gvn-hoist*|-Wl,-adce-remove-loops*)
+          _i=$(( _i + 2 ))
+          continue
+          ;;
+      esac
+    fi
+    case "$_t" in
+      -lmimalloc|-lpthread|-lstdc++|-lm|-ldl|-fopenmp|-fopenmp-version=*|-fwhole-program-vtables|-fsplit-lto-unit|-fmerge-all-constants)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+      -Wl,--icf=all)
+        _out+=("-Wl,--icf=safe")
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+    esac
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  if [[ "$_kind" == clang && " ${_out[*]} " == *" -fuse-ld=lld "* ]]; then
+    _out+=(-Wl,-mllvm -Wl,-enable-dfa-jump-thread=false)
+  fi
+
+  printf '%s' "${_out[*]}"
+}
+
+_cc_supports_flag() {
+  local _flag="$1" _ldflags="${2:-}" _tdir _rc
+  local -a _cc_cmd=(${CC:-cc})
+  _tdir="$(mktemp -d "${srcdir:-.}/.mpc-check.XXXXXX")"
+  printf 'int main(void){return 0;}\n' > "$_tdir/x.c"
+  "${_cc_cmd[@]}" "$_tdir/x.c" -o "$_tdir/x" $_ldflags "$_flag" >/dev/null 2>&1
+  _rc=$?
+  rm -rf "$_tdir"
+  return $_rc
 }
 
 _configure_mpc() {
-  local builddir="$1"
-  local cflags="$2"
-  local cppflags="$3"
-  local ldflags="$4"
+  local _builddir="$1"
+  local _cflags="$2"
+  local _cppflags="$3"
+  local _ldflags="$4"
 
-  mkdir -p "$builddir"
-  pushd "$builddir" >/dev/null
-  CFLAGS="$cflags" \
-  CPPFLAGS="$cppflags" \
-  LDFLAGS="$ldflags" \
-  "$srcdir/mpc-$pkgver/configure" \
-    --prefix=/usr
+  rm -rf "$_builddir"
+  mkdir -p "$_builddir"
+  pushd "$_builddir" >/dev/null
+  CFLAGS="$_cflags" \
+  CPPFLAGS="$_cppflags" \
+  LDFLAGS="$_ldflags" \
+    "$srcdir/mpc-$pkgver/configure" \
+      --prefix=/usr \
+      --enable-shared \
+      --disable-static
   popd >/dev/null
 }
 
-_build_mpc() {
-  local builddir="$1"
-  make -C "$builddir"
-}
+_merge_profraw_dir() {
+  local _raw_dir="$1"
+  local _out_file="$2"
+  shift 2
 
-_reset_profraw_dir() {
-  local dir="$1"
-  rm -rf "$dir"
-  mkdir -p "$dir"
-}
+  if ! find "$_raw_dir" -maxdepth 1 -type f -name '*.profraw' | grep -q .; then
+    echo "Error: no .profraw files found in $_raw_dir" >&2
+    return 1
+  fi
 
-_collect_profraw() {
-  local outvar="$1"
-  shift
-  local -n out_ref="$outvar"
-  local path
+  llvm-profdata merge \
+    -num-threads="$(nproc)" \
+    --failure-mode=all \
+    -sparse \
+    -output="$_out_file" \
+    "$@" \
+    "$_raw_dir"/*.profraw
 
-  out_ref=()
-  for path in "$@"; do
-    [[ -d "$path" ]] || continue
-    while IFS= read -r -d '' f; do
-      out_ref+=("$f")
-    done < <(find "$path" -type f -name '*.profraw' -print0)
-  done
+  [[ -s "$_out_file" ]] || {
+    echo "Error: failed to create $_out_file" >&2
+    return 1
+  }
 }
 
 _write_training_workload() {
-  local outfile="$1"
-  cat > "$outfile" <<'EOF'
+  local _outfile="$1"
+  cat > "$_outfile" <<'EOF'
 #include <gmp.h>
 #include <mpfr.h>
 #include <mpc.h>
 #include <stddef.h>
 
+/* Sample across all 4 quadrants, pure-real, and pure-imaginary axes */
+static void rand_signed(mpc_t z, gmp_randstate_t rs, double scale, int axis_mode) {
+  mpc_urandom(z, rs);
+  mpfr_sub_d(mpc_realref(z), mpc_realref(z), 0.5, MPFR_RNDN);
+  mpfr_sub_d(mpc_imagref(z), mpc_imagref(z), 0.5, MPFR_RNDN);
+  mpfr_mul_d(mpc_realref(z), mpc_realref(z), 2.0 * scale, MPFR_RNDN);
+  mpfr_mul_d(mpc_imagref(z), mpc_imagref(z), 2.0 * scale, MPFR_RNDN);
+  if (axis_mode == 1)
+    mpfr_set_zero(mpc_imagref(z), 1);
+  else if (axis_mode == 2)
+    mpfr_set_zero(mpc_realref(z), 1);
+}
+
 static void run_hot_loop(gmp_randstate_t rs, mpfr_prec_t prec, int rounds) {
-  mpc_t a, b, c, d;
-  mpc_rnd_t rnds[] = {
-    MPC_RNDNN,
-    MPC_RNDNZ,
-    MPC_RNDDN,
-    MPC_RNDZN,
-    MPC_RNDUU
+  mpc_t a, b, c, d, s, mixed;
+  mpfr_t rf;
+  static const mpc_rnd_t rnds[] = {
+    MPC_RNDNN, MPC_RNDNZ, MPC_RNDDN, MPC_RNDZN,
+    MPC_RNDUU, MPC_RNDDD, MPC_RNDZZ, MPC_RNDAA
   };
   const size_t rnd_count = sizeof(rnds) / sizeof(rnds[0]);
+  int i;
 
   mpc_init2(a, prec);
   mpc_init2(b, prec);
   mpc_init2(c, prec);
   mpc_init2(d, prec);
+  mpc_init2(s, prec);
+  mpc_init3(mixed, prec, prec * 2);
+  mpfr_init2(rf, prec);
 
-  for (int i = 1; i <= rounds; ++i) {
+  for (i = 1; i <= rounds; ++i) {
     mpc_rnd_t rnd = rnds[(unsigned)i % rnd_count];
-    mpc_urandom(a, rs);
-    mpc_urandom(b, rs);
+    int axis = (i % 17 == 0) ? 1 : ((i % 19 == 0) ? 2 : 0);
+    double scale = ((i & 3) == 0) ? 64.0 : 4.0;
+    double tscale = 3.5; /* Safe range for exp/pow/hyperbolic/trig without Inf stalls */
+
+    rand_signed(a, rs, (i % 32 >= 6 && i % 32 <= 21) ? tscale : scale, axis);
+    rand_signed(b, rs, (i % 32 >= 6 && i % 32 <= 21) ? tscale : scale, 0);
     mpc_add_ui(c, b, (unsigned long)(i & 31), rnd);
 
-    switch (i & 15) {
-      case 0:
-        mpc_add(d, a, c, rnd);
+    switch (i & 31) {
+      case 0:  mpc_add(d, a, c, rnd); break;
+      case 1:  mpc_sub(d, a, c, rnd); break;
+      case 2:  mpc_mul(d, a, c, rnd); mpc_mul(d, d, a, rnd); break;
+      case 3:  mpc_div(d, c, a, rnd); break;
+      case 4:  mpc_sqr(d, c, rnd); mpc_sqr(d, d, rnd); break;
+      case 5:  mpc_sqrt(d, c, rnd); break;
+      case 6:  mpc_exp(d, a, rnd); break;
+      case 7:  mpc_log(d, c, rnd); break;
+      case 8:  mpc_sin_cos(d, s, c, rnd, rnd); break;
+      case 9:  mpc_sin(d, c, rnd); break;
+      case 10: mpc_cos(d, c, rnd); break;
+      case 11: mpc_tan(d, c, rnd); break;
+      case 12: mpc_sinh(d, a, rnd); break;
+      case 13: mpc_cosh(d, a, rnd); break;
+      case 14: mpc_tanh(d, a, rnd); break;
+      case 15: mpc_asin(d, c, rnd); break;
+      case 16: mpc_acos(d, c, rnd); break;
+      case 17: mpc_atan(d, c, rnd); break;
+      case 18: mpc_asinh(d, c, rnd); break;
+      case 19: mpc_acosh(d, c, rnd); break;
+      case 20: mpc_atanh(d, a, rnd); break;
+      case 21: mpc_pow(d, c, a, rnd); break;
+      case 22: mpc_exp2(d, a, rnd); break;
+      case 23: mpc_exp10(d, a, rnd); break;
+      case 24: mpc_log2(d, c, rnd); break;
+      case 25: mpc_log10(d, c, rnd); break;
+      case 26: mpc_fma(d, a, b, c, rnd); break;
+      case 27: mpc_agm(d, a, c, rnd); break;
+      case 28:
+        mpc_mul_si(d, a, (long)(i & 15) - 7L, rnd);
+        mpc_mul_ui(s, c, (unsigned long)((i & 15) + 1), rnd);
+        mpc_mul_i(d, d, (i & 1) ? 1 : -1, rnd);
+        mpc_div_ui(s, s, (unsigned long)((i & 7) + 1), rnd);
+        mpc_ui_div(d, (unsigned long)((i & 7) + 1), c, rnd);
         break;
-      case 1:
-        mpc_sub(d, a, c, rnd);
+      case 29:
+        mpc_pow_si(d, a, (long)(i & 7) - 3L, rnd);
+        mpc_pow_ui(s, c, (unsigned long)(i & 7), rnd);
+        mpc_pow_d(mixed, c, 0.5 + (double)(i & 3) * 0.25, rnd);
         break;
-      case 2:
-        mpc_mul(d, a, c, rnd);
+      case 30: {
+        mpc_ptr arr[3];
+        arr[0] = a;
+        arr[1] = b;
+        arr[2] = c;
+        mpc_sum(d, arr, 3u, rnd);
+        mpc_rootofunity(s, (unsigned long)((i & 15) + 2), (unsigned long)(i & 7), rnd);
         break;
-      case 3:
-        mpc_div(d, c, a, rnd);
-        break;
-      case 4:
-        mpc_sqr(d, c, rnd);
-        break;
-      case 5:
-        mpc_sqrt(d, c, rnd);
-        break;
-      case 6:
-        mpc_exp(d, a, rnd);
-        break;
-      case 7:
-        mpc_log(d, c, rnd);
-        break;
-      case 8:
-        mpc_sin(d, c, rnd);
-        break;
-      case 9:
-        mpc_cos(d, c, rnd);
-        break;
-      case 10:
-        mpc_tan(d, c, rnd);
-        break;
-      case 11:
-        mpc_pow(d, c, a, rnd);
-        break;
-      case 12:
-        mpc_proj(d, c, rnd);
-        break;
-      case 13:
-        mpc_conj(d, c, rnd);
-        break;
-      case 14:
-        mpc_asin(d, c, rnd);
-        break;
+      }
       default:
-        mpc_acos(d, c, rnd);
+        mpc_norm(rf, c, MPFR_RNDN);
+        mpc_abs(rf, c, MPFR_RNDN);
+        mpc_arg(rf, c, MPFR_RNDN);
+        mpc_proj(d, c, rnd);
+        mpc_conj(s, c, rnd);
+        mpc_neg(d, d, rnd);
+        mpc_sub_ui(mixed, a, (unsigned long)(i & 15), rnd);
         break;
     }
 
     mpc_swap(a, d);
   }
 
-  mpc_clear(a);
-  mpc_clear(b);
-  mpc_clear(c);
+  mpfr_clear(rf);
+  mpc_clear(mixed);
+  mpc_clear(s);
   mpc_clear(d);
+  mpc_clear(c);
+  mpc_clear(b);
+  mpc_clear(a);
 }
 
 int main(void) {
   gmp_randstate_t rs;
-  mpfr_prec_t precs[] = {53, 64, 80, 128, 192, 256, 384, 512, 768, 1024};
-  int rounds[] = {40000, 36000, 32000, 26000, 22000, 18000, 14000, 10000, 7000, 4500};
+  /* Ranges from IEEE double (53) up to 4096 bits to trigger Karatsuba & high-prec paths */
+  static const mpfr_prec_t precs[] = { 53, 64, 80, 128, 192, 256, 384, 512, 768, 1024, 2048, 4096 };
+  static const int rounds[]        = { 24000, 22000, 20000, 16000, 13000, 11000, 8500, 6500, 4500, 3200, 1600, 700 };
   const size_t count = sizeof(precs) / sizeof(precs[0]);
+  size_t i;
 
   gmp_randinit_mt(rs);
   gmp_randseed_ui(rs, 0xB16B00B5u);
 
-  for (size_t i = 0; i < count; ++i)
+  for (i = 0; i < count; ++i)
     run_hot_loop(rs, precs[i], rounds[i]);
 
   gmp_randclear(rs);
@@ -186,121 +363,156 @@ EOF
 }
 
 _run_profile_workload() {
-  local builddir="$1"
-  local stage="$2"
-  local profdir="$3"
-  local libdir="$builddir/src/.libs"
-  local src_c="$srcdir/libmpc-pgo-workload.c"
-  local bin="$srcdir/libmpc-pgo-workload"
-  local profile_file="$profdir/libmpc-%p-%m.profraw"
+  local _builddir="$1"
+  local _llvm_prof="${2:-}"
+  local _libdir="$_builddir/src/.libs"
+  local _src_c="$srcdir/libmpc-pgo-workload.c"
+  local _bin="$srcdir/libmpc-pgo-workload"
+  local -a _cc_cmd=(${CC:-cc})
 
-  _write_training_workload "$src_c"
-  clang -O3 -march=x86-64-v3 -I"$srcdir/mpc-$pkgver/src" "$src_c" \
-    -L"$libdir" -Wl,-rpath,"$libdir" -lmpc -lmpfr -lgmp -lm -o "$bin"
+  (
+    [[ -n "$_llvm_prof" ]] && export LLVM_PROFILE_FILE="$_llvm_prof"
 
-  LLVM_PROFILE_FILE="$profile_file" \
-    LD_LIBRARY_PATH="$libdir:${LD_LIBRARY_PATH:-}" timeout 120s "$bin"
-  LLVM_PROFILE_FILE="$profile_file" make -C "$builddir" -j1 check
+    _write_training_workload "$_src_c"
+    "${_cc_cmd[@]}" \
+      -I"$srcdir/mpc-$pkgver/src" \
+      -I"$_builddir/src" \
+      "$_src_c" \
+      -L"$_libdir" \
+      -Wl,-rpath,"$_libdir" \
+      -lmpc -lmpfr -lgmp -lm \
+      -o "$_bin"
 
-  if [[ "$stage" == 2 ]]; then
-    LLVM_PROFILE_FILE="$profile_file" \
-      LD_LIBRARY_PATH="$libdir:${LD_LIBRARY_PATH:-}" timeout 90s "$bin"
-  fi
+    LD_LIBRARY_PATH="$_libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+      timeout 120s "$_bin"
+    make -C "$_builddir" check
+    rm -f "$_bin" "$_src_c"
+  )
 }
 
 build() {
-  export CC=clang
-  export CXX=clang++
-  export AR=llvm-ar
-  export NM=llvm-nm
-  export RANLIB=llvm-ranlib
+  local _cc_kind
+  _cc_kind="$(_detect_cc_kind)"
+  _setup_toolchain "$_cc_kind"
+  msg2 "Detected compiler family: ${_cc_kind} (CC=${CC})"
 
-  local -a base_cppflags=()
-  local -a base_cflags=()
-  local -a base_ldflags=()
+  local _base_cppflags="${CPPFLAGS:-}"
+  local _base_cflags _base_ldflags
+  _base_cflags="$(_sanitize_cflags "$_cc_kind" "${CFLAGS:-}")"
+  _base_ldflags="$(_sanitize_ldflags "$_cc_kind" "${LDFLAGS:-}")"
 
-  _split_flags CPPFLAGS base_cppflags
-  _split_flags CFLAGS base_cflags
-  _split_flags LDFLAGS base_ldflags
+  local _debugmap="-ffile-prefix-map=$srcdir=/usr/src/debug/$pkgname -fdebug-prefix-map=$srcdir=/usr/src/debug/$pkgname -fmacro-prefix-map=$srcdir=/usr/src/debug/$pkgname"
+  local _profdir="$srcdir/pgo-data"
+  local _build_pgo="$srcdir/build-pgo"
+  local _build_cspgo="$srcdir/build-cspgo"
+  local _build_final="$srcdir/build-final"
 
-  local -a debugmap_flags=(
-    "-ffile-prefix-map=$srcdir=/usr/src/debug/$pkgname"
-    "-fdebug-prefix-map=$srcdir=/usr/src/debug/$pkgname"
-    "-fmacro-prefix-map=$srcdir=/usr/src/debug/$pkgname"
-  )
+  rm -rf "$_profdir" "$_build_pgo" "$_build_cspgo" "$_build_final"
+  mkdir -p "$_profdir"
 
-  local build_pgo="$srcdir/build-pgo"
-  local build_cspgo="$srcdir/build-cspgo"
-  local build_final="$srcdir/build-final"
-  local pgo_raw="$srcdir/pgo_raw"
-  local cspgo_raw="$srcdir/cs_pgo_raw"
-  local prof_stage1="$srcdir/prof_stage1.prof"
-  local prof_final="$srcdir/prof_final.prof"
+  case "$_cc_kind" in
+    clang)
+      if ! command -v llvm-profdata >/dev/null 2>&1; then
+        warning "llvm-profdata not found; building without PGO"
+        _configure_mpc "$_build_final" "$_base_cflags $_debugmap" "$_base_cppflags" "$_base_ldflags"
+        make -C "$_build_final"
+        return 0
+      fi
 
-  rm -rf "$build_pgo" "$build_cspgo" "$build_final" \
-         "$pgo_raw" "$cspgo_raw" "$prof_stage1" "$prof_final"
+      local _pgo_raw="$_profdir/ir-raw"
+      local _cspgo_raw="$_profdir/cs-raw"
+      local _prof_stage1="$_profdir/stage1.profdata"
+      local _prof_final="$_profdir/merged.profdata"
+      local _use_prof=""
+      local _mllvm="-mllvm -vp-counters-per-site=16 -mllvm -runtime-counter-relocation -mllvm -enable-value-profiling"
+      local _silence_cflags="-Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -Wno-backend-plugin -mllvm -no-pgo-warn-mismatch=true -mllvm -pgo-warn-missing-function=false"
+      local _silence_ldflags=""
+      [[ " $_base_ldflags " == *" -fuse-ld=lld "* ]] && _silence_ldflags="-Wl,--no-lto-pgo-warn-mismatch"
 
-  local base_cppflags_str="${base_cppflags[*]}"
-  local base_cflags_str="${base_cflags[*]}"
-  local base_ldflags_str="${base_ldflags[*]}"
-  local debugmap_flags_str="${debugmap_flags[*]}"
+      mkdir -p "$_pgo_raw" "$_cspgo_raw"
 
-  echo "-> Stage 1: Building PGO-instrumented libmpc..."
-  _reset_profraw_dir "$pgo_raw"
-  local pgo_cflags="$base_cflags_str $debugmap_flags_str -fprofile-generate -fprofile-update=atomic"
-  local pgo_cppflags="$base_cppflags_str"
-  local pgo_ldflags="$base_ldflags_str -fprofile-generate"
+      msg2 "LLVM PGO Stage 1/3: IR instrumentation"
+      _configure_mpc "$_build_pgo" \
+        "$_base_cflags $_debugmap -fprofile-generate=$_pgo_raw -fprofile-update=atomic $_mllvm" \
+        "$_base_cppflags" \
+        "$_base_ldflags -fprofile-generate=$_pgo_raw"
+      make -C "$_build_pgo"
+      _run_profile_workload "$_build_pgo" "$_pgo_raw/%16m.profraw"
+      _merge_profraw_dir "$_pgo_raw" "$_prof_stage1"
+      _use_prof="$_prof_stage1"
 
-  _configure_mpc "$build_pgo" "$pgo_cflags" "$pgo_cppflags" "$pgo_ldflags"
-  _build_mpc "$build_pgo"
+      if _cc_supports_flag "-fcs-profile-generate=$_cspgo_raw" "$_base_ldflags"; then
+        msg2 "LLVM PGO Stage 2/3: CS-PGO instrumentation"
+        _configure_mpc "$_build_cspgo" \
+          "$_base_cflags $_debugmap -fprofile-use=$_prof_stage1 -fcs-profile-generate=$_cspgo_raw -fprofile-update=atomic $_mllvm $_silence_cflags" \
+          "$_base_cppflags" \
+          "$_base_ldflags -fprofile-use=$_prof_stage1 -fcs-profile-generate=$_cspgo_raw${_silence_ldflags:+ $_silence_ldflags}"
+        make -C "$_build_cspgo"
+        _run_profile_workload "$_build_cspgo" "$_cspgo_raw/%16m.profraw"
 
-  echo "-> Stage 1: Running comprehensive profile workload..."
-  _run_profile_workload "$build_pgo" 1 "$pgo_raw"
+        if find "$_cspgo_raw" -maxdepth 1 -type f -name '*.profraw' | grep -q .; then
+          # Merge order per LLVM CS-PGO docs: stage-1 .profdata FIRST.
+          _merge_profraw_dir "$_cspgo_raw" "$_prof_final" "$_prof_stage1"
+          _use_prof="$_prof_final"
+        else
+          warning "No CS-PGO .profraw files produced; falling back to stage-1 IR profile"
+        fi
+      else
+        warning "Toolchain lacks -fcs-profile-generate; using stage-1 IR profile"
+      fi
 
-  local -a pgo_raws=()
-  _collect_profraw pgo_raws "$pgo_raw" "$build_pgo" "$srcdir/mpc-$pkgver"
-  (( ${#pgo_raws[@]} )) || {
-    echo "Error: no Stage 1 profile data produced." >&2
-    return 1
-  }
-  llvm-profdata merge -sparse -output="$prof_stage1" "${pgo_raws[@]}"
-  llvm-profdata show --counts --all-functions "$prof_stage1" >/dev/null
+      msg2 "LLVM PGO Stage 3/3: final optimized build ($_use_prof)"
+      _configure_mpc "$_build_final" \
+        "$_base_cflags $_debugmap -fprofile-use=$_use_prof $_silence_cflags" \
+        "$_base_cppflags" \
+        "$_base_ldflags -fprofile-use=$_use_prof${_silence_ldflags:+ $_silence_ldflags}"
+      make -C "$_build_final"
+      ;;
 
-  echo "-> Stage 2: Building CS-PGO-instrumented libmpc..."
-  _reset_profraw_dir "$cspgo_raw"
-  local cspgo_cflags="$base_cflags_str $debugmap_flags_str -fcs-profile-generate -fprofile-update=atomic -fprofile-use=$prof_stage1 ${_profile_use_silence[*]}"
-  local cspgo_cppflags="$base_cppflags_str"
-  local cspgo_ldflags="$base_ldflags_str -fcs-profile-generate -fprofile-use=$prof_stage1"
+    gcc)
+      local _gcc_gen="-fprofile-generate=$_profdir -fprofile-update=atomic -fprofile-correction -fprofile-reproducible=parallel-runs"
+      local _gcc_use_cflags="-fprofile-use=$_profdir -fprofile-correction -fprofile-reproducible=parallel-runs -fprofile-partial-training -Wno-coverage-mismatch -Wno-missing-profile"
+      local _gcc_use_ldflags="-fprofile-use=$_profdir -fprofile-correction -fprofile-reproducible=parallel-runs"
 
-  _configure_mpc "$build_cspgo" "$cspgo_cflags" "$cspgo_cppflags" "$cspgo_ldflags"
-  _build_mpc "$build_cspgo"
+      msg2 "GCC PGO Stage 1/2: instrumented build"
+      _configure_mpc "$_build_pgo" \
+        "$_base_cflags $_debugmap $_gcc_gen" \
+        "$_base_cppflags" \
+        "$_base_ldflags $_gcc_gen"
+      make -C "$_build_pgo"
+      _run_profile_workload "$_build_pgo"
 
-  echo "-> Stage 2: Running comprehensive profile workload..."
-  _run_profile_workload "$build_cspgo" 2 "$cspgo_raw"
+      if (( $(find "$_profdir" -type f -name '*.gcda' 2>/dev/null | wc -l) > 0 )); then
+        msg2 "GCC PGO Stage 2/2: final optimized build"
+        _configure_mpc "$_build_final" \
+          "$_base_cflags $_debugmap $_gcc_use_cflags" \
+          "$_base_cppflags" \
+          "$_base_ldflags $_gcc_use_ldflags"
+      else
+        warning "No .gcda files produced; falling back to non-PGO build"
+        _configure_mpc "$_build_final" \
+          "$_base_cflags $_debugmap" \
+          "$_base_cppflags" \
+          "$_base_ldflags"
+      fi
+      make -C "$_build_final"
+      ;;
 
-  local -a cspgo_raws=()
-  _collect_profraw cspgo_raws "$cspgo_raw" "$build_cspgo" "$srcdir/mpc-$pkgver"
-  (( ${#cspgo_raws[@]} )) || {
-    echo "Error: no Stage 2 profile data produced." >&2
-    return 1
-  }
-  llvm-profdata merge -sparse -output="$prof_final" "$prof_stage1" "${cspgo_raws[@]}"
-  llvm-profdata show --counts --all-functions "$prof_final" >/dev/null
-
-  echo "-> Stage 3: Building final optimized libmpc..."
-  local final_cflags="$base_cflags_str $debugmap_flags_str -fprofile-use=$prof_final ${_profile_use_silence[*]}"
-  local final_cppflags="$base_cppflags_str"
-  local final_ldflags="$base_ldflags_str -fprofile-use=$prof_final"
-
-  _configure_mpc "$build_final" "$final_cflags" "$final_cppflags" "$final_ldflags"
-  _build_mpc "$build_final"
+    *)
+      warning "Unrecognized compiler (${CC}); building without PGO"
+      _configure_mpc "$_build_final" "$_base_cflags $_debugmap" "$_base_cppflags" "$_base_ldflags"
+      make -C "$_build_final"
+      ;;
+  esac
 }
 
 check() {
-  make -C "$srcdir/build-final" -j1 check
+  _setup_toolchain "$(_detect_cc_kind)"
+  make -C "$srcdir/build-final" check
 }
 
 package() {
   make -C "$srcdir/build-final" DESTDIR="$pkgdir" install
   mv "$pkgdir"/usr/share/info/{mpc,libmpc}.info
+  find "$pkgdir" \( -name '*.gcda' -o -name '*.gcno' -o -name '*.profraw' -o -name '*.profdata' \) -delete 2>/dev/null || true
 }
