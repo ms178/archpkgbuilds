@@ -1062,7 +1062,7 @@ end
 git clone --filter=blob:none --depth=1 https://github.com/llvm/llvm-project.git || die "Clone failed"
 cd llvm-project || die "cd llvm-project failed"
 # ms178 patch-stack base (rebase #3): pinned to this exact official LLVM revision (LLVM 24 main, 2026-12-16).
-set -g LLVM_REBASE_COMMIT 9c70c3bfe415f88085dd04ec7f54bdd359d9f8a8 #ba6dbef2332d0236aa06a2dec115e7220c0f979c
+set -g LLVM_REBASE_COMMIT 0c42984955fd6b665a9b6acc9375f3bb1cf43b7d #DRAFT patch base (was 9c70c3bfe415f88085dd04ec7f54bdd359d9f8a8)
 if test (git rev-parse HEAD) != "$LLVM_REBASE_COMMIT"
     git fetch --depth=1 origin "$LLVM_REBASE_COMMIT"; or die "Could not fetch the v8 LLVM base"
 end
