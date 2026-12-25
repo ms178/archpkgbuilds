@@ -3,39 +3,458 @@
 # Contributor: Kritias     <theodoridisgr at gmail dot com>
 # Contributor: sudokode    <sudokode at gmail dot com>
 # Contributor: Allan McRae <allan at archlinux dot org>
+# Perfected compiler-agnostic PGO/CS-PGO build (GCC 2-stage / LLVM 3-stage CS-PGO)
 
 pkgname=libisl
-pkgver=0.27
-pkgrel=3.1
-pkgdesc='Library for manipulating sets and relations of integer points bounded by linear constraints'
+pkgver=0.28
+pkgrel=2.1
+pkgdesc='Library for manipulating sets and relations of integer points bounded by linear constraints (compiler-agnostic PGO)'
 arch=('x86_64')
 url='https://libisl.sourceforge.io'
 license=('MIT')
 depends=('gmp')
-provides=('isl' 'libisl.so')
+provides=('isl' 'libisl.so=23-64')
 replaces=('isl')
-options=(staticlibs)
+options=('staticlibs')
 source=("https://libisl.sourceforge.io/isl-${pkgver}.tar.xz")
-b2sums=('54a13ba8a5d7666f62f3fb20db278d15b803400cb8b69f119b18fd1f54f7d02f1e07cd1e189803fc416afaa81b35e2247ef6b3da3d8cddc463b05cc9b3921890')
+sha256sums=('3dc31b8e1b18329e42d5dfbf84dd55e15c59b61569a2ab246f61497d9592f727')
 
-build() {
-  cd "${srcdir}"/${pkgname#lib}-${pkgver}
-  ./configure --prefix=/usr
+_detect_cc_kind() {
+  local -a _cc_cmd=(${CC:-cc})
+  local _ver
+  _ver="$("${_cc_cmd[@]}" --version 2>/dev/null | head -n1 || true)"
+  if [[ "$_ver" == *clang* || "$_ver" == *LLVM* ]]; then
+    printf 'clang'
+  elif [[ "$_ver" == *gcc* || "$_ver" == *GCC* || "$_ver" == *"Free Software Foundation"* ]]; then
+    printf 'gcc'
+  else
+    printf 'unknown'
+  fi
+}
+
+_setup_toolchain() {
+  local _kind="$1"
+  local _cand _ar_name _nm_name _ranlib_name _cc_base
+  export CC="${CC:-cc}"
+  export CXX="${CXX:-c++}"
+
+  case "$_kind" in
+    clang)
+      command -v llvm-ar      >/dev/null 2>&1 && export AR="$(command -v llvm-ar)"
+      command -v llvm-nm      >/dev/null 2>&1 && export NM="$(command -v llvm-nm)"
+      command -v llvm-ranlib  >/dev/null 2>&1 && export RANLIB="$(command -v llvm-ranlib)"
+      command -v llvm-strip   >/dev/null 2>&1 && export STRIP="$(command -v llvm-strip)"
+      command -v llvm-objcopy >/dev/null 2>&1 && export OBJCOPY="$(command -v llvm-objcopy)"
+      command -v llvm-objdump >/dev/null 2>&1 && export OBJDUMP="$(command -v llvm-objdump)"
+      command -v llvm-readelf >/dev/null 2>&1 && export READELF="$(command -v llvm-readelf)"
+      if [[ " ${LDFLAGS:-} " != *" -fuse-ld="* ]] && command -v ld.lld >/dev/null 2>&1; then
+        export LDFLAGS="${LDFLAGS:+${LDFLAGS} }-fuse-ld=lld"
+      fi
+      ;;
+    gcc)
+      _cc_base="$(basename "${CC%% *}")"
+      case "$_cc_base" in
+        gcc-*)
+          _ar_name="${_cc_base/gcc/gcc-ar}"
+          _nm_name="${_cc_base/gcc/gcc-nm}"
+          _ranlib_name="${_cc_base/gcc/gcc-ranlib}"
+          ;;
+        *)
+          _ar_name=gcc-ar
+          _nm_name=gcc-nm
+          _ranlib_name=gcc-ranlib
+          ;;
+      esac
+      for _cand in "$_ar_name" gcc-ar; do
+        command -v "$_cand" >/dev/null 2>&1 && { export AR="$(command -v "$_cand")"; break; }
+      done
+      for _cand in "$_nm_name" gcc-nm; do
+        command -v "$_cand" >/dev/null 2>&1 && { export NM="$(command -v "$_cand")"; break; }
+      done
+      for _cand in "$_ranlib_name" gcc-ranlib; do
+        command -v "$_cand" >/dev/null 2>&1 && { export RANLIB="$(command -v "$_cand")"; break; }
+      done
+      ;;
+  esac
+}
+
+# Pure-Bash flag sanitizers: strip only flags known to break static test links,
+# miscompile exact polyhedral/integer math, or apply Polly/OpenMP to ISL itself.
+_sanitize_cflags() {
+  local _kind="$1" _in="$2"
+  local -a _toks _out=()
+  read -r -a _toks <<< "$_in"
+  local _i=0 _n="${#_toks[@]}" _t _nxt
+
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+    if [[ "$_kind" == clang && "$_t" == "-mllvm" ]]; then
+      case "$_nxt" in
+        -polly*|-enable-dfa-jump-thread*|-enable-gvn-hoist*|-adce-remove-loops*)
+          _i=$(( _i + 2 ))
+          continue
+          ;;
+      esac
+    fi
+    case "$_t" in
+      -fopenmp|-fopenmp-version=*|-fwhole-program-vtables|-fsplit-lto-unit|-fmerge-all-constants)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+    esac
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  if [[ "$_kind" == clang ]]; then
+    # Explicitly override LLVM's default-on DFAJumpThreading (llvm-project#231864).
+    _out+=(-mllvm -enable-dfa-jump-thread=false)
+  fi
+
+  printf '%s' "${_out[*]}"
+}
+
+_sanitize_ldflags() {
+  local _kind="$1" _in="$2"
+  local -a _toks _out=()
+  read -r -a _toks <<< "$_in"
+  local _i=0 _j _n="${#_toks[@]}" _t _nxt _has_mimalloc
+
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+    if [[ "$_t" == "-Wl,--push-state" ]]; then
+      _j=$(( _i + 1 ))
+      _has_mimalloc=0
+      while (( _j < _n )) && [[ "${_toks[_j]}" != "-Wl,--pop-state" ]]; do
+        [[ "${_toks[_j]}" == "-lmimalloc" ]] && _has_mimalloc=1
+        _j=$(( _j + 1 ))
+      done
+      if (( _j < _n && _has_mimalloc )); then
+        _i=$(( _j + 1 ))
+        continue
+      fi
+    fi
+    if [[ "$_kind" == clang && "$_t" == "-Wl,-mllvm" ]]; then
+      case "$_nxt" in
+        -Wl,-polly*|-Wl,-enable-dfa-jump-thread*|-Wl,-enable-gvn-hoist*|-Wl,-adce-remove-loops*)
+          _i=$(( _i + 2 ))
+          continue
+          ;;
+      esac
+    fi
+    case "$_t" in
+      -lmimalloc|-lpthread|-lstdc++|-lm|-ldl|-fopenmp|-fopenmp-version=*|-fwhole-program-vtables|-fsplit-lto-unit|-fmerge-all-constants)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+      -Wl,--icf=all)
+        _out+=("-Wl,--icf=safe")
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+    esac
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  if [[ "$_kind" == clang && " ${_out[*]} " == *" -fuse-ld=lld "* ]]; then
+    _out+=(-Wl,-mllvm -Wl,-enable-dfa-jump-thread=false)
+  fi
+
+  printf '%s' "${_out[*]}"
+}
+
+_cc_supports_flag() {
+  local _flag="$1" _ldflags="${2:-}" _tdir _rc
+  local -a _cc_cmd=(${CC:-cc})
+  _tdir="$(mktemp -d "${srcdir:-.}/.isl-check.XXXXXX")"
+  printf 'int main(void){return 0;}\n' > "$_tdir/x.c"
+  "${_cc_cmd[@]}" "$_tdir/x.c" -o "$_tdir/x" $_ldflags "$_flag" >/dev/null 2>&1
+  _rc=$?
+  rm -rf "$_tdir"
+  return $_rc
+}
+
+_configure_and_build() {
+  ./configure \
+    --prefix=/usr \
+    --enable-shared \
+    --enable-static \
+    --with-int=gmp \
+    --with-clang=no
   make
 }
 
+_merge_profraw_dir() {
+  local _raw_dir="$1"
+  local _out_file="$2"
+  shift 2
+
+  if ! find "$_raw_dir" -maxdepth 1 -type f -name '*.profraw' | grep -q .; then
+    echo "ERROR: no .profraw files found in $_raw_dir" >&2
+    return 1
+  fi
+
+  llvm-profdata merge \
+    -num-threads="$(nproc)" \
+    --failure-mode=all \
+    -output="$_out_file" \
+    "$@" \
+    "$_raw_dir"/*.profraw
+
+  [[ -s "$_out_file" ]] || {
+    echo "ERROR: failed to create $_out_file" >&2
+    return 1
+  }
+}
+
+# PGO workload tuned for GCC Graphite and LLVM Polly polyhedral hot paths:
+#   1) Full upstream make check (also builds all 14 noinst_PROGRAMS).
+#   2) Repeated passes over scheduler, codegen, flow, PIP, sampling, bounds,
+#      closure, and exact integer arithmetic test programs.
+_run_pgo_workload() {
+  local _llvm_prof="${1:-}"
+
+  (
+    [[ -n "$_llvm_prof" ]] && export LLVM_PROFILE_FILE="$_llvm_prof"
+    export LD_LIBRARY_PATH="$PWD/.libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+    if ! make check; then
+      msg2 "warning: make check returned non-zero during profile collection; continuing with partial profile"
+    fi
+
+    local _round _f
+    local -a _files=()
+    shopt -s nullglob
+
+    # Extra weight on core exact-arithmetic, scheduling, flow, AST codegen, and PIP loops.
+    for _round in 1 2 3; do
+      [[ -x ./isl_test ]]     && timeout --kill-after=2 60 ./isl_test >/dev/null 2>&1 || true
+      [[ -x ./isl_test_int ]] && timeout --kill-after=2 30 ./isl_test_int >/dev/null 2>&1 || true
+    done
+
+    _files=(test_inputs/schedule/*.sc)
+    if [[ -x ./isl_schedule ]] && (( ${#_files[@]} )); then
+      for _round in 1 2; do
+        for _f in "${_files[@]}"; do
+          timeout --kill-after=2 15 ./isl_schedule < "$_f" >/dev/null 2>&1 || true
+        done
+      done
+    fi
+
+    _files=(test_inputs/codegen/*.st test_inputs/codegen/*.in)
+    if [[ -x ./isl_codegen ]] && (( ${#_files[@]} )); then
+      for _round in 1 2; do
+        for _f in "${_files[@]}"; do
+          timeout --kill-after=2 15 ./isl_codegen < "$_f" >/dev/null 2>&1 || true
+        done
+      done
+    fi
+
+    _files=(test_inputs/flow/*.ai)
+    if [[ -x ./isl_flow ]] && (( ${#_files[@]} )); then
+      for _f in "${_files[@]}"; do
+        timeout --kill-after=2 15 ./isl_flow < "$_f" >/dev/null 2>&1 || true
+      done
+    fi
+
+    _files=(test_inputs/pip/*.pip test_inputs/*.pip)
+    if [[ -x ./isl_pip ]] && (( ${#_files[@]} )); then
+      for _f in "${_files[@]}"; do
+        timeout --kill-after=2 15 ./isl_pip < "$_f" >/dev/null 2>&1 || true
+      done
+    fi
+
+    _files=(test_inputs/*.poly test_inputs/*.polylib)
+    if (( ${#_files[@]} )); then
+      for _f in "${_files[@]}"; do
+        [[ -x ./isl_polyhedron_sample ]]            && timeout --kill-after=2 10 ./isl_polyhedron_sample < "$_f" >/dev/null 2>&1 || true
+        [[ -x ./isl_polyhedron_minimize ]]          && timeout --kill-after=2 10 ./isl_polyhedron_minimize < "$_f" >/dev/null 2>&1 || true
+        [[ -x ./isl_polyhedron_detect_equalities ]] && timeout --kill-after=2 10 ./isl_polyhedron_detect_equalities < "$_f" >/dev/null 2>&1 || true
+      done
+    fi
+
+    _files=(test_inputs/bound/*.pwqp)
+    if [[ -x ./isl_bound ]] && (( ${#_files[@]} )); then
+      for _f in "${_files[@]}"; do
+        timeout --kill-after=2 10 ./isl_bound < "$_f" >/dev/null 2>&1 || true
+      done
+    fi
+
+    _files=(test_inputs/closure/*.clo)
+    if [[ -x ./isl_closure ]] && (( ${#_files[@]} )); then
+      for _f in "${_files[@]}"; do
+        timeout --kill-after=2 10 ./isl_closure < "$_f" >/dev/null 2>&1 || true
+      done
+    fi
+
+    shopt -u nullglob
+  )
+}
+
+build() {
+  cd "${srcdir}/${pkgname#lib}-${pkgver}"
+
+  local _cc_kind
+  _cc_kind="$(_detect_cc_kind)"
+  _setup_toolchain "$_cc_kind"
+  msg2 "Detected compiler family: ${_cc_kind} (CC=${CC})"
+
+  local _base_cppflags="${CPPFLAGS:-}"
+  local _base_cflags _base_cxxflags _base_ldflags
+  _base_cflags="$(_sanitize_cflags "$_cc_kind" "${CFLAGS:-}")"
+  _base_cxxflags="$(_sanitize_cflags "$_cc_kind" "${CXXFLAGS:-}")"
+  _base_ldflags="$(_sanitize_ldflags "$_cc_kind" "${LDFLAGS:-}")"
+
+  # options=(staticlibs) ships libisl.a: emit fat LTO objects in the final stage
+  # when LTO is enabled so both LTO and non-LTO consumers (GCC/Clang) can link it.
+  local _fat_lto=""
+  if [[ " ${_base_cflags} " == *" -flto"* ]] && _cc_supports_flag "-ffat-lto-objects" "$_base_ldflags"; then
+    _fat_lto="-ffat-lto-objects"
+  fi
+
+  local _profdir="${srcdir}/pgo-data"
+  rm -rf "$_profdir"
+  mkdir -p "$_profdir"
+
+  case "$_cc_kind" in
+    clang)
+      if ! command -v llvm-profdata >/dev/null 2>&1; then
+        warning "llvm-profdata not found; building without PGO"
+        export CPPFLAGS="$_base_cppflags"
+        export CFLAGS="$_base_cflags${_fat_lto:+ $_fat_lto}"
+        export CXXFLAGS="$_base_cxxflags${_fat_lto:+ $_fat_lto}"
+        export LDFLAGS="$_base_ldflags"
+        make distclean >/dev/null 2>&1 || true
+        _configure_and_build
+        return 0
+      fi
+
+      local _ir_raw="$_profdir/ir-raw"
+      local _cs_raw="$_profdir/cs-raw"
+      local _ir_profdata="$_profdir/ir.profdata"
+      local _merged_profdata="$_profdir/merged.profdata"
+      local _final_prof=""
+      local _mllvm="-mllvm -vp-counters-per-site=16 -mllvm -runtime-counter-relocation -mllvm -enable-value-profiling"
+      local _silence_cflags="-Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -Wno-backend-plugin -mllvm -no-pgo-warn-mismatch=true -mllvm -pgo-warn-missing-function=false"
+      local _silence_ldflags=""
+      [[ " $_base_ldflags " == *" -fuse-ld=lld "* ]] && _silence_ldflags="-Wl,--no-lto-pgo-warn-mismatch"
+
+      mkdir -p "$_ir_raw" "$_cs_raw"
+
+      msg2 "LLVM PGO Stage 1/3: IR instrumentation"
+      export CPPFLAGS="$_base_cppflags"
+      export CFLAGS="$_base_cflags -fprofile-generate=$_ir_raw -fprofile-update=atomic $_mllvm"
+      export CXXFLAGS="$_base_cxxflags -fprofile-generate=$_ir_raw -fprofile-update=atomic $_mllvm"
+      export LDFLAGS="$_base_ldflags -fprofile-generate=$_ir_raw"
+
+      make distclean >/dev/null 2>&1 || true
+      _configure_and_build
+      _run_pgo_workload "$_ir_raw/%16m.profraw"
+      _merge_profraw_dir "$_ir_raw" "$_ir_profdata"
+      _final_prof="$_ir_profdata"
+
+      if _cc_supports_flag "-fcs-profile-generate=$_cs_raw" "$_base_ldflags"; then
+        msg2 "LLVM PGO Stage 2/3: CS-PGO instrumentation"
+        export CPPFLAGS="$_base_cppflags"
+        export CFLAGS="$_base_cflags -fprofile-use=$_ir_profdata -fcs-profile-generate=$_cs_raw -fprofile-update=atomic $_mllvm $_silence_cflags"
+        export CXXFLAGS="$_base_cxxflags -fprofile-use=$_ir_profdata -fcs-profile-generate=$_cs_raw -fprofile-update=atomic $_mllvm $_silence_cflags"
+        export LDFLAGS="$_base_ldflags -fprofile-use=$_ir_profdata -fcs-profile-generate=$_cs_raw${_silence_ldflags:+ $_silence_ldflags}"
+
+        make distclean >/dev/null 2>&1 || true
+        _configure_and_build
+        _run_pgo_workload "$_cs_raw/%16m.profraw"
+
+        # Merge order per LLVM CS-PGO docs: stage-1 .profdata FIRST.
+        if find "$_cs_raw" -maxdepth 1 -type f -name '*.profraw' | grep -q .; then
+          _merge_profraw_dir "$_cs_raw" "$_merged_profdata" "$_ir_profdata"
+          _final_prof="$_merged_profdata"
+        else
+          warning "No CS-PGO .profraw files produced; falling back to stage-1 IR profile"
+        fi
+      else
+        warning "Toolchain lacks -fcs-profile-generate; using stage-1 IR profile"
+      fi
+
+      msg2 "LLVM PGO Stage 3/3: final optimized build (${_final_prof})"
+      export CPPFLAGS="$_base_cppflags"
+      export CFLAGS="$_base_cflags${_fat_lto:+ $_fat_lto} -fprofile-use=$_final_prof $_silence_cflags"
+      export CXXFLAGS="$_base_cxxflags${_fat_lto:+ $_fat_lto} -fprofile-use=$_final_prof $_silence_cflags"
+      export LDFLAGS="$_base_ldflags -fprofile-use=$_final_prof${_silence_ldflags:+ $_silence_ldflags}"
+
+      make distclean >/dev/null 2>&1 || true
+      _configure_and_build
+      ;;
+
+    gcc)
+      local _gcc_gen="-fprofile-generate=$_profdir -fprofile-update=atomic -fprofile-correction -fprofile-reproducible=parallel-runs"
+      local _gcc_use_cflags="-fprofile-use=$_profdir -fprofile-correction -fprofile-reproducible=parallel-runs -fprofile-partial-training -Wno-coverage-mismatch -Wno-missing-profile"
+      local _gcc_use_ldflags="-fprofile-use=$_profdir -fprofile-correction -fprofile-reproducible=parallel-runs"
+
+      msg2 "GCC PGO Stage 1/2: instrumented build"
+      export CPPFLAGS="$_base_cppflags"
+      export CFLAGS="$_base_cflags $_gcc_gen"
+      export CXXFLAGS="$_base_cxxflags $_gcc_gen"
+      export LDFLAGS="$_base_ldflags $_gcc_gen"
+
+      make distclean >/dev/null 2>&1 || true
+      _configure_and_build
+      _run_pgo_workload
+
+      if (( $(find "$_profdir" -type f -name '*.gcda' 2>/dev/null | wc -l) > 0 )); then
+        msg2 "GCC PGO Stage 2/2: final optimized build"
+        export CPPFLAGS="$_base_cppflags"
+        export CFLAGS="$_base_cflags${_fat_lto:+ $_fat_lto} $_gcc_use_cflags"
+        export CXXFLAGS="$_base_cxxflags${_fat_lto:+ $_fat_lto} $_gcc_use_cflags"
+        export LDFLAGS="$_base_ldflags $_gcc_use_ldflags"
+      else
+        warning "No .gcda files produced; falling back to non-PGO build"
+        export CPPFLAGS="$_base_cppflags"
+        export CFLAGS="$_base_cflags${_fat_lto:+ $_fat_lto}"
+        export CXXFLAGS="$_base_cxxflags${_fat_lto:+ $_fat_lto}"
+        export LDFLAGS="$_base_ldflags"
+      fi
+
+      make distclean >/dev/null 2>&1 || true
+      _configure_and_build
+      ;;
+
+    *)
+      warning "Unrecognized compiler (${CC}); building without PGO"
+      export CPPFLAGS="$_base_cppflags"
+      export CFLAGS="$_base_cflags${_fat_lto:+ $_fat_lto}"
+      export CXXFLAGS="$_base_cxxflags${_fat_lto:+ $_fat_lto}"
+      export LDFLAGS="$_base_ldflags"
+      make distclean >/dev/null 2>&1 || true
+      _configure_and_build
+      ;;
+  esac
+}
+
 check() {
-  cd "${srcdir}"/${pkgname#lib}-${pkgver}
-  make check || true
+  cd "${srcdir}/${pkgname#lib}-${pkgver}"
+  _setup_toolchain "$(_detect_cc_kind)"
+  make check
 }
 
 package() {
-  cd "${srcdir}"/${pkgname#lib}-${pkgver}
+  cd "${srcdir}/${pkgname#lib}-${pkgver}"
 
   make DESTDIR="${pkgdir}" install
 
-  install -dm755 "${pkgdir}"/usr/share/gdb/auto-load/usr/lib/
-  mv "${pkgdir}"/usr/lib/libisl.so.*-gdb.py "${pkgdir}"/usr/share/gdb/auto-load/usr/lib/
+  local -a _gdb_py=()
+  shopt -s nullglob
+  _gdb_py=("${pkgdir}"/usr/lib/libisl.so.*-gdb.py)
+  shopt -u nullglob
+  if (( ${#_gdb_py[@]} )); then
+    install -dm755 "${pkgdir}"/usr/share/gdb/auto-load/usr/lib/
+    mv "${_gdb_py[@]}" "${pkgdir}"/usr/share/gdb/auto-load/usr/lib/
+  fi
 
   install -Dm644 LICENSE "${pkgdir}"/usr/share/licenses/${pkgname}/LICENSE
+
+  # Defensive: never ship PGO artifacts
+  find "$pkgdir" \( -name '*.gcda' -o -name '*.gcno' -o -name '*.profraw' -o -name '*.profdata' \) -delete 2>/dev/null || true
 }
