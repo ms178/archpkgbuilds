@@ -9,6 +9,28 @@
 # Modernized multi-stage LLVM build pipeline for the ms178 patch stack.
 
 # ============================================================================
+# WHAT CHANGED IN v33 vs v32 (BOLT training fix; strict by default)
+# ============================================================================
+# 1. ROOT CAUSE of "[clang] BOLT training failed" with
+#    "malformed or corrupted precompiled file ... cmake_pch.hxx.pch ... could not
+#    find file '.../stage1/lib/clang/24/include/__stddef_offsetof.h'":
+#    LLVM enables target_precompile_headers by default (llvm/cmake/modules/
+#    AddLLVM.cmake). The stage2 compile_commands.json therefore records PCH flags
+#    (-include-pch / -include <cmake_pch.hxx>). The v27 replay kept them. The PCH was
+#    built by the stage2 compiler and embeds its resource-dir paths (stage1, which
+#    Stage 5 deletes) and its compiler signature. The BOLT-instrumented clang
+#    cannot load it. v33 strips every PCH/pre-include reference from the replayed
+#    command (CMake's Clang form: -Xclang -include-pch -Xclang X, and the -include
+#    <cmake_pch.hxx> pair). Each TU still compiles from its own includes.
+# 2. Silent degradation removed: BOLT_BEST_EFFORT now defaults to 0. A failed
+#    training, a missing profile, or a failed BOLT run stops the build with the
+#    diagnostic. Set BOLT_BEST_EFFORT=1 to opt back into keeping the unmodified
+#    binary (prints a warning).
+# 3. Profile gate: the optimization run must report a non-zero count of functions
+#    with execution profile ("N out of M functions ... non-empty execution profile").
+#    A zero count is an error, not a successful BOLT stage.
+# 4. BOLT output is captured to $BUILD_ROOT/<name>.bolt-opt.log and echoed.
+#
 # WHAT CHANGED IN v27 vs v26 (BOLT training root-cause fix + hardening)
 # ============================================================================
 #
@@ -654,7 +676,10 @@ set -q BUILD_ROOT; or set -g BUILD_ROOT "/tmp/llvm-build-$USER"
 set -q THINLTO_CACHE; or set -g THINLTO_CACHE "$BUILD_ROOT/thinlto-cache"
 set -g SCRIPT_DIR (dirname (realpath (status --current-filename)))
 set -q PATCH_DIR; or set -g PATCH_DIR "$SCRIPT_DIR"
-set -q BOLT_BEST_EFFORT; or set -g BOLT_BEST_EFFORT 1
+set -q BOLT_BEST_EFFORT; or set -g BOLT_BEST_EFFORT 0
+if test "$BOLT_BEST_EFFORT" = 1
+    echo (set_color -o yellow)"[LLVM-ULTIMATE-V33][WARN] BOLT_BEST_EFFORT=1: a failed BOLT stage keeps an UNOPTIMIZED binary"(set_color normal)
+end
 set -q FULL_TRAIN; or set -g FULL_TRAIN 1
 set -q STRICT_CMAKE_WARNINGS; or set -g STRICT_CMAKE_WARNINGS 1
 
@@ -1062,7 +1087,7 @@ end
 git clone --filter=blob:none --depth=1 https://github.com/llvm/llvm-project.git || die "Clone failed"
 cd llvm-project || die "cd llvm-project failed"
 # ms178 patch-stack base (rebase #3): pinned to this exact official LLVM revision (LLVM 24 main, 2026-12-16).
-set -g LLVM_REBASE_COMMIT 0c42984955fd6b665a9b6acc9375f3bb1cf43b7d #DRAFT patch base (was 9c70c3bfe415f88085dd04ec7f54bdd359d9f8a8)
+set -g LLVM_REBASE_COMMIT 751af27684094d3c5a88b8b335296d515c2d9297 #DRAFT patch base v33 (was fa241cf9d1d752e69bd9acf6981c793d4c909cd4; 9c70c3bfe415f88085dd04ec7f54bdd359d9f8a8)
 if test (git rev-parse HEAD) != "$LLVM_REBASE_COMMIT"
     git fetch --depth=1 origin "$LLVM_REBASE_COMMIT"; or die "Could not fetch the v8 LLVM base"
 end
@@ -2047,22 +2072,42 @@ if not argv:
     argv = shlex.split(entry.get("command", ""))
 argv = argv[1:]
 out = []
-drop_next = False
-for a in argv:
-    if drop_next:
-        drop_next = False
-        continue
+i = 0
+n = len(argv)
+PCH_FLAGS = ("-include", "-include-pch", "-include-pth")
+def is_pch(v):
+    return "pch" in v.lower()
+while i < n:
+    a = argv[i]
     if a in ("-o", "-MT", "-MF", "-MQ", "-MJ", "--serialize-diagnostics"):
-        drop_next = True
+        i += 2
         continue
-    if a in ("-MD", "-MMD"):
+    if a in ("-MD", "-MMD", "-Winvalid-pch"):
+        i += 1
         continue
-    if a.startswith("-fprofile") or a.startswith("-flto") or \
-       a in ("-fwhole-program-vtables", "-fsplit-lto-unit"):
+    if a.startswith("-fprofile") or a.startswith("-flto") or a in ("-fwhole-program-vtables", "-fsplit-lto-unit"):
+        i += 1
         continue
     if a.startswith("@"):
         sys.exit(3)
+    # v33: precompiled headers recorded by CMake (target_precompile_headers) bind to the
+    # compiler that built them (signature plus resource-dir paths such as stage1/lib/clang).
+    # Replaying them through the BOLT-instrumented clang fails with "malformed or corrupted
+    # precompiled file". Drop every PCH/pre-include reference; the TU includes what it needs.
+    if a.startswith("-include-pch") or (a.startswith("-include") and "=" not in a and i + 1 < n and is_pch(argv[i + 1])):
+        i += 2
+        continue
+    if a.startswith("-include-pch=") or a.startswith("-include-pth="):
+        i += 1
+        continue
+    if a == "-Xclang" and i + 1 < n and argv[i + 1] in PCH_FLAGS and i + 3 < n and is_pch(argv[i + 3]):
+        i += 4
+        continue
+    if a.endswith(".pch") or "cmake_pch" in a:
+        i += 1
+        continue
     out.append(a)
+    i += 1
 for a in out:
     print(a)
 ' "$JsonPath" "$SrcSuffix"
@@ -2182,16 +2227,40 @@ function bolt_optimize_binary --argument-names Name BinPath
             die "no BOLT profile for $Name"
         end
     end
-    if not "$BOLT" "$Real" -o "$Opt" \
-            --data "$Prof" --dyno-stats --reorder-blocks=ext-tsp --reorder-functions=cdsort \
-            --split-functions --split-strategy=cdsplit --split-all-cold --split-eh \
-            --icf=safe --jump-tables=move --indirect-call-promotion=all --peepholes=all \
-            --simplify-rodata-loads --x86-strip-redundant-address-size --strip-rep-ret --inline-memcpy \
-            --plt=all --hugify --use-gnu-stack --update-debug-sections=0
-        run "$BOLT" "$Real" -o "$Opt" \
-            --data "$Prof" --dyno-stats --reorder-blocks=ext-tsp --reorder-functions=cdsort \
-            --split-functions --split-all-cold --split-eh --icf=safe --jump-tables=move --use-gnu-stack --update-debug-sections=0
+    set -l opt_log "$BUILD_ROOT/$Name.bolt-opt.log"
+    set -l full_opts --data "$Prof" --dyno-stats --reorder-blocks=ext-tsp --reorder-functions=cdsort \
+        --split-functions --split-strategy=cdsplit --split-all-cold --split-eh \
+        --icf=safe --jump-tables=move --indirect-call-promotion=all --peepholes=all \
+        --simplify-rodata-loads --x86-strip-redundant-address-size --strip-rep-ret --inline-memcpy \
+        --plt=all --hugify --use-gnu-stack --update-debug-sections=0
+    set -l reduced_opts --data "$Prof" --dyno-stats --reorder-blocks=ext-tsp --reorder-functions=cdsort \
+        --split-functions --split-all-cold --split-eh --icf=safe --jump-tables=move --use-gnu-stack --update-debug-sections=0
+    if not "$BOLT" "$Real" -o "$Opt" $full_opts >"$opt_log" 2>&1
+        cat "$opt_log"
+        log "[$Name] full BOLT option set failed; retrying with the reduced option set (v33: loudly logged)"
+        if not "$BOLT" "$Real" -o "$Opt" $reduced_opts >"$opt_log" 2>&1
+            cat "$opt_log"
+            rm -f "$Inst" "$Opt"
+            if test "$BOLT_BEST_EFFORT" = 1
+                log "[$Name] BOLT optimization failed; keeping the unmodified binary (BOLT_BEST_EFFORT=1)"
+                return 0
+            end
+            die "BOLT optimization failed for $Name"
+        end
     end
+    cat "$opt_log"
+    # v33: a profile that BOLT cannot match to any function is NOT an optimization. Require
+    # a non-zero count of functions with execution profile in the optimization run itself.
+    set -l covered (grep -Eo '[0-9]+ out of [0-9]+ functions in the binary' "$opt_log" | head -1 | string split -f1 ' ')
+    if test -z "$covered"; or test "$covered" -le 0
+        rm -f "$Opt" "$Inst"
+        if test "$BOLT_BEST_EFFORT" = 1
+            log "[$Name] WARNING: BOLT matched 0 profiled functions; keeping the unmodified binary (BOLT_BEST_EFFORT=1)"
+            return 0
+        end
+        die "BOLT matched 0 profiled functions for $Name: the training profile is unusable"
+    end
+    log "[$Name] BOLT matched $covered functions with execution profile"
     mv -f "$Opt" "$Real"
     rm -f "$Inst" "$Prof"
     if test "$KEEP_PRE_BOLT_BACKUP" = 1
