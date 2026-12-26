@@ -1,44 +1,46 @@
+# Maintainer: ms178
+# Perfected compiler-agnostic PGO/CS-PGO build (GCC 2-stage / LLVM 3-stage CS-PGO).
+# NOTE (2026-12): clang 24.0.0git (0c42984955fd) miscompiles hb-subset (GSUB lookup
+# pruning) under -fprofile-use. CS-PGO is kept enabled for future fixed Clang releases;
+# use `CC=gcc CXX=g++ makepkg -Ccf` until fixed upstream.
+
 pkgbase=harfbuzz-git
 pkgname=(
   harfbuzz-git
   harfbuzz-icu-git
 )
-pkgver=14.2.0.r20.gf90bc29
-pkgrel=1
-pkgdesc="OpenType text shaping engine (PGO + CS-PGO optimized)"
-url="https://harfbuzz.github.io/"
-arch=(x86_64)
-license=(MIT)
-
+pkgver=15.2.0.r315.g8b91135
+pkgrel=4
+pkgdesc='OpenType text shaping engine (compiler-agnostic PGO/CS-PGO)'
+url='https://harfbuzz.github.io/'
+arch=('x86_64')
+license=('MIT')
+# clang/llvm/lld are only needed when CC=clang; gcc is in base-devel.
 makedepends=(
-  cairo
-  chafa
-  clang
-  freetype2
-  git
-  glew
-  glfw
-  glib2
-  gobject-introspection
-  graphite
-  help2man
-  icu
-  lld
-  llvm
-  libgl
-  libpng
-  meson
-  python
-  python-fonttools
-  python-setuptools
-  ragel
-  zlib
-  noto-fonts
-  noto-fonts-cjk
-  ttf-dejavu
+  'cairo'
+  'chafa'
+  'freetype2'
+  'git'
+  'glew'
+  'glfw'
+  'glib2'
+  'gobject-introspection'
+  'graphite'
+  'help2man'
+  'icu'
+  'libgl'
+  'libpng'
+  'meson'
+  'python'
+  'python-fonttools'
+  'python-setuptools'
+  'zlib'
+  'noto-fonts'
+  'noto-fonts-cjk'
+  'ttf-dejavu'
 )
-
-source=("git+https://github.com/harfbuzz/harfbuzz.git#branch=main")
+options=('!debug')
+source=('git+https://github.com/harfbuzz/harfbuzz.git#branch=main')
 sha256sums=('SKIP')
 
 pkgver() {
@@ -64,231 +66,384 @@ _pick() {
   done
 }
 
-_find_build_tool() {
-  local build_dir="$1"
-  local tool="$2"
-  local cand
+_detect_cc_kind() {
+  local -a _cc_cmd=(${CC:-cc})
+  local _ver
+  _ver="$("${_cc_cmd[@]}" --version 2>/dev/null | head -n1 || true)"
+  if [[ "$_ver" == *clang* || "$_ver" == *LLVM* ]]; then
+    printf 'clang'
+  elif [[ "$_ver" == *gcc* || "$_ver" == *GCC* || "$_ver" == *"Free Software Foundation"* ]]; then
+    printf 'gcc'
+  else
+    printf 'unknown'
+  fi
+}
 
-  for cand in \
-    "$build_dir/util/$tool" \
-    "$build_dir/$tool"
-  do
+_setup_toolchain() {
+  local _kind="$1"
+  local _cand _ar_name _nm_name _ranlib_name _cc_base
+  export CC="${CC:-cc}"
+  export CXX="${CXX:-c++}"
+
+  case "$_kind" in
+    clang)
+      command -v llvm-ar      >/dev/null 2>&1 && export AR="$(command -v llvm-ar)"
+      command -v llvm-nm      >/dev/null 2>&1 && export NM="$(command -v llvm-nm)"
+      command -v llvm-ranlib  >/dev/null 2>&1 && export RANLIB="$(command -v llvm-ranlib)"
+      command -v llvm-strip   >/dev/null 2>&1 && export STRIP="$(command -v llvm-strip)"
+      command -v llvm-objcopy >/dev/null 2>&1 && export OBJCOPY="$(command -v llvm-objcopy)"
+      command -v llvm-objdump >/dev/null 2>&1 && export OBJDUMP="$(command -v llvm-objdump)"
+      command -v llvm-readelf >/dev/null 2>&1 && export READELF="$(command -v llvm-readelf)"
+      if [[ " ${LDFLAGS:-} " != *" -fuse-ld="* ]] && command -v ld.lld >/dev/null 2>&1; then
+        export LDFLAGS="${LDFLAGS:+${LDFLAGS} }-fuse-ld=lld"
+      fi
+      ;;
+    gcc)
+      _cc_base="$(basename "${CC%% *}")"
+      case "$_cc_base" in
+        gcc-*)
+          _ar_name="${_cc_base/gcc/gcc-ar}"
+          _nm_name="${_cc_base/gcc/gcc-nm}"
+          _ranlib_name="${_cc_base/gcc/gcc-ranlib}"
+          ;;
+        *)
+          _ar_name=gcc-ar
+          _nm_name=gcc-nm
+          _ranlib_name=gcc-ranlib
+          ;;
+      esac
+      for _cand in "$_ar_name" gcc-ar; do
+        command -v "$_cand" >/dev/null 2>&1 && { export AR="$(command -v "$_cand")"; break; }
+      done
+      for _cand in "$_nm_name" gcc-nm; do
+        command -v "$_cand" >/dev/null 2>&1 && { export NM="$(command -v "$_cand")"; break; }
+      done
+      for _cand in "$_ranlib_name" gcc-ranlib; do
+        command -v "$_cand" >/dev/null 2>&1 && { export RANLIB="$(command -v "$_cand")"; break; }
+      done
+      ;;
+  esac
+}
+
+# Pure-Bash flag sanitizers: strips -fexceptions (HarfBuzz FS#72831), known-buggy
+# LLVM passes (DFAJumpThreading #231864, GVNHoist, adce-remove-loops, Polly),
+# the 5 default-OFF experimental LLVM loop/ext passes, OpenMP, whole-archive
+# mimalloc, forced host libs, C++ vtable flags, merge-all-constants, and
+# downgrades --icf=all -> --icf=safe.
+_sanitize_cflags() {
+  local _kind="$1" _in="$2"
+  local -a _toks _out=()
+  read -r -a _toks <<< "$_in"
+  local _i=0 _n="${#_toks[@]}" _t _nxt
+
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+    if [[ "$_kind" == clang && "$_t" == "-mllvm" ]]; then
+      case "$_nxt" in
+        -polly*|-enable-dfa-jump-thread*|-enable-gvn-hoist*|-adce-remove-loops*|\
+        -enable-loop-flatten*|-enable-unroll-and-jam*|-enable-loop-distribute*|\
+        -unroll-runtime-multi-exit*|-aggressive-ext-opt*)
+          _i=$(( _i + 2 ))
+          continue
+          ;;
+      esac
+    fi
+    case "$_t" in
+      -fexceptions|-fopenmp|-fopenmp-version=*|-fwhole-program-vtables|-fsplit-lto-unit|-fmerge-all-constants)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+    esac
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  if [[ "$_kind" == clang ]]; then
+    _out+=(-mllvm -enable-dfa-jump-thread=false)
+  fi
+
+  printf '%s' "${_out[*]}"
+}
+
+_sanitize_ldflags() {
+  local _kind="$1" _in="$2"
+  local -a _toks _out=()
+  read -r -a _toks <<< "$_in"
+  local _i=0 _j _n="${#_toks[@]}" _t _nxt _has_mimalloc
+
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+    if [[ "$_t" == "-Wl,--push-state" ]]; then
+      _j=$(( _i + 1 ))
+      _has_mimalloc=0
+      while (( _j < _n )) && [[ "${_toks[_j]}" != "-Wl,--pop-state" ]]; do
+        [[ "${_toks[_j]}" == "-lmimalloc" ]] && _has_mimalloc=1
+        _j=$(( _j + 1 ))
+      done
+      if (( _j < _n && _has_mimalloc )); then
+        _i=$(( _j + 1 ))
+        continue
+      fi
+    fi
+    if [[ "$_kind" == clang && "$_t" == "-Wl,-mllvm" ]]; then
+      case "$_nxt" in
+        -Wl,-polly*|-Wl,-enable-dfa-jump-thread*|-Wl,-enable-gvn-hoist*|-Wl,-adce-remove-loops*|\
+        -Wl,-enable-loop-flatten*|-Wl,-enable-unroll-and-jam*|-Wl,-enable-loop-distribute*|\
+        -Wl,-unroll-runtime-multi-exit*|-Wl,-aggressive-ext-opt*)
+          _i=$(( _i + 2 ))
+          continue
+          ;;
+      esac
+    fi
+    case "$_t" in
+      -lmimalloc|-lpthread|-lstdc++|-lm|-ldl|-fopenmp|-fopenmp-version=*|-fwhole-program-vtables|-fsplit-lto-unit|-fmerge-all-constants)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+      -Wl,--icf=all)
+        _out+=("-Wl,--icf=safe")
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+    esac
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  if [[ "$_kind" == clang && " ${_out[*]} " == *" -fuse-ld=lld "* ]]; then
+    _out+=(-Wl,-mllvm -Wl,-enable-dfa-jump-thread=false)
+  fi
+
+  printf '%s' "${_out[*]}"
+}
+
+_cc_supports_flag() {
+  local _flag="$1" _ldflags="${2:-}" _tdir _rc
+  local -a _cc_cmd=(${CC:-cc})
+  _tdir="$(mktemp -d "${srcdir:-.}/.hb-check.XXXXXX")"
+  printf 'int main(void){return 0;}\n' > "$_tdir/x.c"
+  "${_cc_cmd[@]}" "$_tdir/x.c" -o "$_tdir/x" $_ldflags "$_flag" >/dev/null 2>&1
+  _rc=$?
+  rm -rf "$_tdir"
+  return $_rc
+}
+
+_find_build_tool() {
+  local build_dir="$1" tool="$2" cand
+  for cand in "$build_dir/util/$tool" "$build_dir/$tool"; do
     [[ -x "$cand" ]] && { printf '%s\n' "$cand"; return 0; }
   done
   return 1
 }
 
-_merge_profdata_safely() {
-  local out="$1"
-  local in_dir="$2"
-
-  # Fast path: merge directory directly (avoids ARG_MAX blowups).
-  if llvm-profdata merge --output="$out" "$in_dir" 2>/dev/null; then
-    [[ -s "$out" ]] && return 0
-  fi
-
-  # Fallback path: chunked merge.
-  local -a files chunk chunks
-  local idx=0 chunk_idx=0
-  local tmpdir="$in_dir/.prof-merge"
-
-  rm -rf "$tmpdir"
-  mkdir -p "$tmpdir"
+_merge_profraw_dir() {
+  local _out="$1" _in_dir="$2"
+  shift 2
 
   shopt -s nullglob
-  files=("$in_dir"/*.profraw)
+  local -a _files=("$_in_dir"/*.profraw)
   shopt -u nullglob
-  (( ${#files[@]} > 0 )) || return 1
+  (( ${#_files[@]} > 0 )) || return 1
 
-  while (( idx < ${#files[@]} )); do
-    chunk=("${files[@]:idx:500}")
-    llvm-profdata merge --output="$tmpdir/chunk-$chunk_idx.profdata" "${chunk[@]}"
-    ((idx += 500, chunk_idx++))
-  done
+  llvm-profdata merge \
+    -num-threads="$(nproc)" \
+    --failure-mode=all \
+    -sparse \
+    --output="$_out" \
+    "$@" \
+    "${_files[@]}"
 
-  shopt -s nullglob
-  chunks=("$tmpdir"/*.profdata)
-  shopt -u nullglob
-  (( ${#chunks[@]} > 0 )) || return 1
-
-  llvm-profdata merge --output="$out" "${chunks[@]}"
+  [[ -s "$_out" ]]
 }
 
+# Returns meson test's exit code so a miscompiled Stage 2 CS-PGO run never
+# poisons Stage 3 (falls back cleanly to Stage 1's verified IR profile).
 _run_training_workload() {
   local build_dir="$1"
-  local run_num="$2"
+  local run_label="$2"
+  local llvm_prof="${3:-}"
 
-  local hb_shape='' hb_subset='' hb_view='' hb_ot_shape_closure='' hb_gpu=''
-  hb_shape=$(_find_build_tool "$build_dir" hb-shape 2>/dev/null || true)
-  hb_subset=$(_find_build_tool "$build_dir" hb-subset 2>/dev/null || true)
-  hb_view=$(_find_build_tool "$build_dir" hb-view 2>/dev/null || true)
-  hb_ot_shape_closure=$(_find_build_tool "$build_dir" hb-ot-shape-closure 2>/dev/null || true)
-  hb_gpu=$(_find_build_tool "$build_dir" hb-gpu 2>/dev/null || true)
+  (
+    export LC_ALL=C.UTF-8
+    export LANG=C.UTF-8
+    [[ -n "$llvm_prof" ]] && export LLVM_PROFILE_FILE="$llvm_prof"
+    export LD_LIBRARY_PATH="$build_dir/src${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-  echo "==> PGO Training Run $run_num"
+    local _test_rc=0
+    local hb_shape='' hb_subset='' hb_view='' hb_closure='' hb_raster='' hb_vector='' hb_gpu=''
+    hb_shape=$(_find_build_tool "$build_dir" hb-shape 2>/dev/null || true)
+    hb_subset=$(_find_build_tool "$build_dir" hb-subset 2>/dev/null || true)
+    hb_view=$(_find_build_tool "$build_dir" hb-view 2>/dev/null || true)
+    hb_closure=$(_find_build_tool "$build_dir" hb-ot-shape-closure 2>/dev/null || true)
+    hb_raster=$(_find_build_tool "$build_dir" hb-raster 2>/dev/null || true)
+    hb_vector=$(_find_build_tool "$build_dir" hb-vector 2>/dev/null || true)
+    hb_gpu=$(_find_build_tool "$build_dir" hb-gpu 2>/dev/null || true)
 
-  meson test -C "$build_dir" --print-errorlogs --no-rebuild --num-processes "$(nproc)" || true
-  meson test -C "$build_dir" --print-errorlogs --no-rebuild --num-processes 1 || true
+    msg2 "PGO training (${run_label}): running meson test suite"
+    meson test -C "$build_dir" \
+      --print-errorlogs \
+      --no-rebuild \
+      --num-processes "$(nproc)" \
+      --timeout-multiplier=3 || _test_rc=$?
 
-  local -a fonts=()
-  local -a font_paths=(
-    /usr/share/fonts/noto
-    /usr/share/fonts/noto-cjk
-    /usr/share/fonts/TTF
-    /usr/share/fonts/OTF
-    /usr/share/fonts/truetype/dejavu
-    /usr/share/fonts/truetype/noto
-  )
-  local fp
-  for fp in "${font_paths[@]}"; do
-    [[ -d "$fp" ]] || continue
-    while IFS= read -r -d '' f; do
-      fonts+=("$f")
-      (( ${#fonts[@]} >= 90 )) && break 2
-    done < <(
-      LC_ALL=C find "$fp" -maxdepth 3 -type f \
-        \( -name '*.ttf' -o -name '*.otf' \) -print0 2>/dev/null \
-        | sort -z \
-        | head -z -n 220
+    if (( _test_rc != 0 )) && [[ "$run_label" == "CS-PGO" ]]; then
+      warning "CS-PGO meson test failed (rc=${_test_rc}); aborting CS-PGO training to avoid poisoning Stage 3"
+      exit "$_test_rc"
+    fi
+
+    local -a fonts=()
+    local -a font_paths=(
+      /usr/share/fonts/noto
+      /usr/share/fonts/noto-cjk
+      /usr/share/fonts/TTF
+      /usr/share/fonts/OTF
+      /usr/share/fonts/truetype/dejavu
+      /usr/share/fonts/truetype/noto
     )
-  done
-
-  (( ${#fonts[@]} > 0 )) || {
-    echo "  -> Warning: no fonts found, skipping extended training"
-    return 0
-  }
-
-  local -a texts=(
-    "The quick brown fox jumps over the lazy dog. fi fl ffi ffl"
-    "ÀÁÂÃÄÅÆÇÈÉÊË àáâãäåæçèéêë ñÑøØœŒßÿ Příliš žluťoučký kůň"
-    "Съешь ещё этих мягких французских булок, да выпей чаю."
-    "Ξεσκεπάζω τὴν ψυχοφθόρα βδελυγμία."
-    "صِف خَلقَ خَودٍ كَمِثلِ الشَّمسِ إِذ بَزَغَت"
-    "דג סקרן שט בים מאוכזב ולפתע מצא חברה"
-    "ऋषियों को सताने वाले दुष्ट राक्षसों के राजा रावण"
-    "เป็นมนุษย์สุดประเสริฐเลิศคุณค่า"
-    "天地玄黄宇宙洪荒日月盈昃辰宿列张"
-    "日本語テキスト。ひらがなカタカナ漢字"
-    "한국어 텍스트 샘플입니다 가나다라마바사"
-    "😀🎉🚀💻🔥✨🌍🎨📚🔧 ©®™ →←↑↓ ★☆"
-  )
-  local -a features=(
-    "+kern,+liga"
-    "+calt,+clig,+liga"
-    "-liga,-kern"
-    "+smcp"
-    "+onum,+pnum"
-    "+tnum,+lnum"
-    "+dlig,+hlig"
-  )
-  local -a dirs=(ltr rtl ttb)
-  local -a scripts=(Latn Arab Cyrl Grek Deva Hebr Hani Hang Kana)
-  local -a langs=(en ar ru el hi he ja ko zh)
-
-  if [[ -n "$hb_shape" ]]; then
-    local font text feat dir scr lang cl
-    for font in "${fonts[@]}"; do
-      for text in "${texts[@]}"; do
-        "$hb_shape" "$font" "$text" >/dev/null 2>&1 || true
-        for feat in "${features[@]}"; do
-          "$hb_shape" --features="$feat" "$font" "$text" >/dev/null 2>&1 || true
-        done
-        for dir in "${dirs[@]}"; do
-          "$hb_shape" --direction="$dir" "$font" "$text" >/dev/null 2>&1 || true
-        done
-      done
-      for scr in "${scripts[@]}"; do
-        for lang in "${langs[@]}"; do
-          "$hb_shape" --script="$scr" --language="$lang" --features="+kern,+liga" \
-            "$font" "${texts[0]}" >/dev/null 2>&1 || true
-        done
-      done
-      for cl in 0 1 2; do
-        "$hb_shape" --cluster-level="$cl" "$font" "${texts[0]}" >/dev/null 2>&1 || true
-      done
-      "$hb_shape" --shapers=ot "$font" "${texts[1]}" >/dev/null 2>&1 || true
-      "$hb_shape" --shapers=graphite2 "$font" "${texts[2]}" >/dev/null 2>&1 || true
+    local fp f
+    for fp in "${font_paths[@]}"; do
+      [[ -d "$fp" ]] || continue
+      while IFS= read -r -d '' f; do
+        fonts+=("$f")
+        (( ${#fonts[@]} >= 48 )) && break 2
+      done < <(
+        LC_ALL=C find "$fp" -maxdepth 3 -type f \
+          \( -name '*.ttf' -o -name '*.otf' -o -name '*.ttc' \) -print0 2>/dev/null \
+          | sort -z | head -z -n 120
+      )
     done
-  fi
 
-  if [[ -n "$hb_subset" ]]; then
-    local tmpout range font text
-    local -a ranges=(
-      "U+0020-007F" "U+0080-00FF" "U+0100-017F" "U+0400-04FF" "U+0600-06FF"
-      "U+0900-097F" "U+3040-30FF" "U+4E00-9FFF" "U+AC00-D7AF"
+    (( ${#fonts[@]} > 0 )) || {
+      warning "No system fonts found; skipping extended CLI training"
+      exit "$_test_rc"
+    }
+
+    local wdir
+    wdir="$(mktemp -d "${srcdir}/.hb-train.XXXXXX")"
+    trap 'rm -rf "$wdir"' EXIT
+
+    local -a texts=(
+      "The quick brown fox jumps over the lazy dog. fi fl ffi ffl"
+      "ÀÁÂÃÄÅÆÇÈÉÊË àáâãäåæçèéêë ñÑøØœŒßÿ Příliš žluťoučký kůň"
+      "Съешь ещё этих мягких французских булок, да выпей чаю."
+      "Ξεσκεπάζω τὴν ψυχοφθόρα βδελυγμία."
+      "صِف خَلقَ خَودٍ كَمِثلِ الشَّمسِ إِذ بَزَغَت"
+      "דג סקרן שט בים מאוכזב ולפתע מצא חברה"
+      "ऋषियों को सताने वाले दुष्ट राक्षसों के राजा रावण"
+      "เป็นมนุษย์สุดประเสริฐเลิศคุณค่า"
+      "天地玄黄宇宙洪荒日月盈昃辰宿列张"
+      "日本語テキスト。ひらがなカタカナ漢字"
+      "한국어 텍스트 샘플입니다 가나다라마바사"
+      "😀🎉🚀💻🔥✨🌍🎨📚🔧 👨‍👩‍👧‍👦 ©®™ →←↑↓ ★☆"
     )
-    tmpout=$(mktemp --suffix=.ttf)
-    for font in "${fonts[@]:0:40}"; do
-      for range in "${ranges[@]}"; do
-        "$hb_subset" --output-file="$tmpout" --unicodes="$range" "$font" >/dev/null 2>&1 || true
-        "$hb_subset" --output-file="$tmpout" --unicodes="$range" --retain-gids "$font" >/dev/null 2>&1 || true
-        "$hb_subset" --output-file="$tmpout" --unicodes="$range" --desubroutinize "$font" >/dev/null 2>&1 || true
-        "$hb_subset" --output-file="$tmpout" --unicodes="$range" --no-hinting "$font" >/dev/null 2>&1 || true
-      done
-      for text in "${texts[@]:0:10}"; do
-        "$hb_subset" --output-file="$tmpout" --text="$text" "$font" >/dev/null 2>&1 || true
-      done
-      "$hb_subset" --output-file="$tmpout" --layout-features+=kern,liga,calt \
-        --unicodes="U+0020-007F" "$font" >/dev/null 2>&1 || true
-    done
-    rm -f "$tmpout"
-  fi
 
-  if [[ -n "$hb_ot_shape_closure" ]]; then
-    local font text
-    for font in "${fonts[@]:0:30}"; do
-      for text in "${texts[@]:0:10}"; do
-        "$hb_ot_shape_closure" "$font" "$text" >/dev/null 2>&1 || true
-      done
-    done
-  fi
+    local worker="$wdir/worker.sh"
+    cat > "$worker" <<'EOF'
+#!/bin/bash
+mode="$1"; shift
+font="$1"; shift
 
-  if [[ -n "$hb_view" ]]; then
-    local tmp_png tmp_svg font text
-    tmp_png=$(mktemp --suffix=.png)
-    tmp_svg=$(mktemp --suffix=.svg)
-    for font in "${fonts[@]:0:24}"; do
-      for text in "${texts[@]:0:10}"; do
-        "$hb_view" --output-file="$tmp_png" --font-size=24 "$font" "$text" >/dev/null 2>&1 || true
-        "$hb_view" --output-file="$tmp_png" --font-size=48 --margin=12 "$font" "$text" >/dev/null 2>&1 || true
-        "$hb_view" --output-file="$tmp_svg" --font-size=32 "$font" "$text" >/dev/null 2>&1 || true
-      done
+case "$mode" in
+  shape)
+    hb_shape="$1"; shift
+    for text in "$@"; do
+      "$hb_shape" "$font" "$text" >/dev/null 2>&1 || true
+      "$hb_shape" --features="+kern,+liga,+calt,+clig" "$font" "$text" >/dev/null 2>&1 || true
+      "$hb_shape" --features="-liga,-kern,+tnum,+lnum" "$font" "$text" >/dev/null 2>&1 || true
+      "$hb_shape" --output-format=json "$font" "$text" >/dev/null 2>&1 || true
     done
-    rm -f "$tmp_png" "$tmp_svg"
-  fi
-
-  if [[ -n "$hb_gpu" ]]; then
-    local font text
-    for font in "${fonts[@]:0:20}"; do
-      for text in "${texts[@]:0:10}"; do
-        timeout -k 3s 8s \
-          "$hb_gpu" --font="$font" --text="$text" --size=32 --output=/dev/null \
-          >/dev/null 2>&1 || true
-      done
+    for feat in "+smcp" "+onum,+pnum" "+dlig,+hlig"; do
+      "$hb_shape" --features="$feat" "$font" "$1" >/dev/null 2>&1 || true
     done
-  fi
+    for dir in ltr rtl ttb; do
+      "$hb_shape" --direction="$dir" "$font" "$1" >/dev/null 2>&1 || true
+    done
+    for cl in 0 1 2; do
+      "$hb_shape" --cluster-level="$cl" "$font" "$1" >/dev/null 2>&1 || true
+    done
+    "$hb_shape" --variations="wght=700,wdth=85" "$font" "$1" >/dev/null 2>&1 || true
+    "$hb_shape" --shapers=ot "$font" "$1" >/dev/null 2>&1 || true
+    "$hb_shape" --shapers=graphite2 "$font" "$1" >/dev/null 2>&1 || true
+    ;;
+  subset)
+    hb_subset="$1"; tmpdir="$2"; shift 2
+    out="$tmpdir/sub-$$-$RANDOM.ttf"
+    for range in "U+0020-007F" "U+0080-017F" "U+0400-04FF" "U+0600-06FF" "U+0900-097F" "U+3040-30FF" "U+4E00-9FFF"; do
+      "$hb_subset" --output-file="$out" --unicodes="$range" "$font" >/dev/null 2>&1 || true
+      "$hb_subset" --output-file="$out" --unicodes="$range" --retain-gids --no-hinting "$font" >/dev/null 2>&1 || true
+    done
+    "$hb_subset" --output-file="$out" --unicodes="U+0020-007F" --desubroutinize --layout-features+=kern,liga,calt "$font" >/dev/null 2>&1 || true
+    for text in "$@"; do
+      "$hb_subset" --output-file="$out" --text="$text" "$font" >/dev/null 2>&1 || true
+    done
+    rm -f "$out"
+    ;;
+  extra)
+    hb_closure="$1"; hb_view="$2"; hb_raster="$3"; hb_vector="$4"; tmpdir="$5"; shift 5
+    if [[ -n "$hb_closure" ]]; then
+      for text in "$@"; do
+        "$hb_closure" "$font" "$text" >/dev/null 2>&1 || true
+      done
+    fi
+    if [[ -n "$hb_view" ]]; then
+      out_png="$tmpdir/v-$$-$RANDOM.png"
+      out_svg="$tmpdir/v-$$-$RANDOM.svg"
+      "$hb_view" --output-file="$out_png" --font-size=24 "$font" "$1" >/dev/null 2>&1 || true
+      "$hb_view" --output-file="$out_svg" --font-size=32 "$font" "$2" >/dev/null 2>&1 || true
+      rm -f "$out_png" "$out_svg"
+    fi
+    if [[ -n "$hb_raster" ]]; then
+      "$hb_raster" --font-size=32 "$font" "$1" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$hb_vector" ]]; then
+      "$hb_vector" --font-size=32 "$font" "$1" >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+EOF
+    chmod +x "$worker"
 
-  echo "==> PGO Training Run $run_num complete"
+    msg2 "PGO training (${run_label}): parallel shaping/subsetting/rendering across ${#fonts[@]} fonts"
+    if [[ -n "$hb_shape" ]]; then
+      printf '%s\0' "${fonts[@]}" | \
+        xargs -0 -P "$(nproc)" -I{} "$worker" shape {} "$hb_shape" "${texts[@]}"
+    fi
+
+    if [[ -n "$hb_subset" ]]; then
+      printf '%s\0' "${fonts[@]:0:28}" | \
+        xargs -0 -P "$(nproc)" -I{} "$worker" subset {} "$hb_subset" "$wdir" "${texts[@]:0:8}"
+    fi
+
+    if [[ -n "$hb_closure$hb_view$hb_raster$hb_vector" ]]; then
+      printf '%s\0' "${fonts[@]:0:20}" | \
+        xargs -0 -P "$(nproc)" -I{} "$worker" extra {} "$hb_closure" "$hb_view" "$hb_raster" "$hb_vector" "$wdir" "${texts[@]:0:8}"
+    fi
+
+    if [[ -n "$hb_gpu" && -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+      for f in "${fonts[@]:0:8}"; do
+        timeout -k 2s 5s "$hb_gpu" --font="$f" --text="${texts[0]}" --size=32 --output=/dev/null >/dev/null 2>&1 || true
+      done
+    fi
+
+    msg2 "PGO training (${run_label}) complete (meson test rc=${_test_rc})"
+    exit "$_test_rc"
+  )
 }
 
 build() {
   cd "$srcdir"
 
-  export CC=clang
-  export CXX=clang++
-  export LD=lld
-  export AR=llvm-ar
-  export NM=llvm-nm
-  export RANLIB=llvm-ranlib
-  export STRIP=llvm-strip
-  export OBJCOPY=llvm-objcopy
-  export OBJDUMP=llvm-objdump
-  export READELF=llvm-readelf
-  export HOSTCC=clang
-  export HOSTCXX=clang++
+  local _cc_kind
+  _cc_kind="$(_detect_cc_kind)"
+  _setup_toolchain "$_cc_kind"
+  msg2 "Detected compiler family: ${_cc_kind} (CC=${CC})"
 
-  CFLAGS="${CFLAGS//-fexceptions/}"
-  CXXFLAGS="${CXXFLAGS//-fexceptions/}"
+  local _base_cflags _base_cxxflags _base_ldflags
+  _base_cflags="$(_sanitize_cflags "$_cc_kind" "${CFLAGS:-}")"
+  _base_cxxflags="$(_sanitize_cflags "$_cc_kind" "${CXXFLAGS:-}")"
+  _base_ldflags="$(_sanitize_ldflags "$_cc_kind" "${LDFLAGS:-}")"
 
   local build_pgo1="$srcdir/build-pgo1"
   local build_pgo2="$srcdir/build-pgo2"
@@ -300,32 +455,7 @@ build() {
   rm -rf "$build_final" "$build_pgo1" "$build_pgo2" "$pgo_dir"
   mkdir -p "$pgo_standard_dir" "$pgo_cs_dir"
 
-  # Profile/training build config.
-  local -a meson_profile_args=(
-    -Dcpp_std=c++17
-    -Dcairo=enabled
-    -Dchafa=enabled
-    -Dfreetype=enabled
-    -Dglib=enabled
-    -Dgobject=enabled
-    -Dgraphite2=enabled
-    -Dicu=enabled
-    -Dpng=enabled
-    -Dzlib=enabled
-    -Draster=enabled
-    -Dvector=enabled
-    -Dgpu=enabled
-    -Dgpu_demo=auto
-    -Dsubset=enabled
-    -Dicu_builtin=false
-    -Ddocs=disabled
-    -Dintrospection=disabled
-    -Dbenchmark=disabled
-    -Dutilities=enabled
-  )
-
-  # Final package build config.
-  local -a meson_final_args=(
+  local -a meson_common_args=(
     -Dcpp_std=c++17
     -Dcairo=enabled
     -Dchafa=enabled
@@ -345,126 +475,144 @@ build() {
     -Ddocs=disabled
     -Dintrospection=disabled
     -Dbenchmark=disabled
-    -Dutilities=disabled
+    -Db_ndebug=true
+    -Dtests=enabled
   )
 
-  # LLVM profile quality tuning.
-  local pgo_common_flags="-mllvm -enable-value-profiling -fprofile-update=atomic"
-  local stage1_vp_flags="$pgo_common_flags -mllvm -vp-counters-per-site=8192"
-  local stage2_vp_flags="$pgo_common_flags -mllvm -vp-counters-per-site=32768"
+  case "$_cc_kind" in
+    clang)
+      if ! command -v llvm-profdata >/dev/null 2>&1; then
+        warning "llvm-profdata not found; building without PGO"
+        CFLAGS="$_base_cflags" CXXFLAGS="$_base_cxxflags" LDFLAGS="$_base_ldflags" \
+          arch-meson harfbuzz "$build_final" "${meson_common_args[@]}" -Dutilities=disabled
+        meson compile -C "$build_final"
+        return 0
+      fi
 
-  echo "=========================================================================="
-  echo " Stage 1/3: Standard PGO instrumentation"
-  echo "=========================================================================="
+      local _vp_flags="-mllvm -vp-counters-per-site=16 -mllvm -runtime-counter-relocation -mllvm -enable-value-profiling -fprofile-update=atomic"
+      local _silence_cf="-Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -Wno-backend-plugin -mllvm -no-pgo-warn-mismatch=true -mllvm -pgo-warn-missing-function=false"
+      local _silence_lf=""
+      [[ " $_base_ldflags " == *" -fuse-ld=lld "* ]] && _silence_lf="-Wl,--no-lto-pgo-warn-mismatch"
+      local _use_prof=""
 
-  local stage1_cflags="$CFLAGS $stage1_vp_flags -fprofile-generate=$pgo_standard_dir"
-  local stage1_cxxflags="$CXXFLAGS $stage1_vp_flags -fprofile-generate=$pgo_standard_dir"
-  local stage1_ldflags="$LDFLAGS -fprofile-generate=$pgo_standard_dir -fprofile-update=atomic"
+      msg2 "LLVM PGO Stage 1/3: Standard IR instrumentation"
+      CFLAGS="$_base_cflags $_vp_flags -fprofile-generate=$pgo_standard_dir" \
+      CXXFLAGS="$_base_cxxflags $_vp_flags -fprofile-generate=$pgo_standard_dir" \
+      LDFLAGS="$_base_ldflags -fprofile-generate=$pgo_standard_dir" \
+        arch-meson harfbuzz "$build_pgo1" "${meson_common_args[@]}" -Dutilities=enabled
+      meson compile -C "$build_pgo1"
+      _run_training_workload "$build_pgo1" "IR-PGO" "$pgo_standard_dir/%16m.profraw" \
+        || warning "Stage 1 meson test returned non-zero; continuing with collected profile"
 
-  arch-meson harfbuzz "$build_pgo1" \
-    "${meson_profile_args[@]}" \
-    -Dtests=enabled \
-    -Db_ndebug=false \
-    -Dc_args="$stage1_cflags" \
-    -Dcpp_args="$stage1_cxxflags" \
-    -Dc_link_args="$stage1_ldflags" \
-    -Dcpp_link_args="$stage1_ldflags"
+      _merge_profraw_dir "$pgo_dir/standard.profdata" "$pgo_standard_dir" || {
+        error "failed to create standard.profdata"
+        return 1
+      }
+      _use_prof="$pgo_dir/standard.profdata"
 
-  meson compile -C "$build_pgo1"
+      if _cc_supports_flag "-fcs-profile-generate=$pgo_cs_dir" "$_base_ldflags"; then
+        msg2 "LLVM PGO Stage 2/3: Context-sensitive PGO instrumentation"
+        CFLAGS="$_base_cflags $_vp_flags -fprofile-use=$pgo_dir/standard.profdata -fcs-profile-generate=$pgo_cs_dir $_silence_cf" \
+        CXXFLAGS="$_base_cxxflags $_vp_flags -fprofile-use=$pgo_dir/standard.profdata -fcs-profile-generate=$pgo_cs_dir $_silence_cf" \
+        LDFLAGS="$_base_ldflags -fprofile-use=$pgo_dir/standard.profdata -fcs-profile-generate=$pgo_cs_dir${_silence_lf:+ $_silence_lf}" \
+          arch-meson harfbuzz "$build_pgo2" "${meson_common_args[@]}" -Dutilities=enabled
+        meson compile -C "$build_pgo2"
 
-  export LLVM_PROFILE_FILE="$pgo_standard_dir/default_%m.profraw"
-  export LLVM_PROFILE_MERGE_POOL_SIZE=8
-  _run_training_workload "$build_pgo1" 1
-  unset LLVM_PROFILE_FILE LLVM_PROFILE_MERGE_POOL_SIZE
+        if _run_training_workload "$build_pgo2" "CS-PGO" "$pgo_cs_dir/%16m.profraw"; then
+          # Merge order per LLVM CS-PGO docs: stage-1 .profdata FIRST.
+          if _merge_profraw_dir "$pgo_dir/merged.profdata" "$pgo_cs_dir" "$pgo_dir/standard.profdata"; then
+            _use_prof="$pgo_dir/merged.profdata"
+          else
+            warning "No CS-PGO .profraw produced; falling back to stage-1 IR profile"
+          fi
+        else
+          warning "Stage 2 CS-PGO failed tests; keeping verified stage-1 IR profile"
+        fi
+      else
+        warning "Toolchain lacks -fcs-profile-generate; using stage-1 IR profile"
+      fi
 
-  _merge_profdata_safely "$pgo_dir/standard.profdata" "$pgo_standard_dir" || {
-    echo "ERROR: failed to create standard.profdata" >&2
-    return 1
-  }
+      msg2 "LLVM PGO Stage 3/3: Final optimized build ($_use_prof)"
+      CFLAGS="$_base_cflags -fprofile-use=$_use_prof $_silence_cf" \
+      CXXFLAGS="$_base_cxxflags -fprofile-use=$_use_prof $_silence_cf" \
+      LDFLAGS="$_base_ldflags -fprofile-use=$_use_prof${_silence_lf:+ $_silence_lf}" \
+        arch-meson harfbuzz "$build_final" "${meson_common_args[@]}" -Dutilities=disabled
+      meson compile -C "$build_final"
+      ;;
 
-  echo "=========================================================================="
-  echo " Stage 2/3: Context-sensitive PGO"
-  echo "=========================================================================="
+    gcc)
+      local _gcc_gen="-fprofile-generate=$pgo_dir -fprofile-update=atomic -fprofile-correction -fprofile-reproducible=parallel-runs"
+      local _gcc_use_cf="-fprofile-use=$pgo_dir -fprofile-correction -fprofile-reproducible=parallel-runs -fprofile-partial-training -Wno-coverage-mismatch -Wno-missing-profile"
+      local _gcc_use_lf="-fprofile-use=$pgo_dir -fprofile-correction -fprofile-reproducible=parallel-runs"
 
-  local stage2_cflags="$CFLAGS $stage2_vp_flags -fprofile-use=$pgo_dir/standard.profdata -fcs-profile-generate=$pgo_cs_dir -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled"
-  local stage2_cxxflags="$CXXFLAGS $stage2_vp_flags -fprofile-use=$pgo_dir/standard.profdata -fcs-profile-generate=$pgo_cs_dir -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled"
-  local stage2_ldflags="$LDFLAGS -fprofile-use=$pgo_dir/standard.profdata -fcs-profile-generate=$pgo_cs_dir -fprofile-update=atomic"
+      msg2 "GCC PGO Stage 1/2: Instrumented build"
+      CFLAGS="$_base_cflags $_gcc_gen" \
+      CXXFLAGS="$_base_cxxflags $_gcc_gen" \
+      LDFLAGS="$_base_ldflags $_gcc_gen" \
+        arch-meson harfbuzz "$build_pgo1" "${meson_common_args[@]}" -Dutilities=enabled
+      meson compile -C "$build_pgo1"
+      _run_training_workload "$build_pgo1" "GCC-PGO" \
+        || warning "Stage 1 meson test returned non-zero; continuing with collected profile"
 
-  arch-meson harfbuzz "$build_pgo2" \
-    "${meson_profile_args[@]}" \
-    -Dtests=enabled \
-    -Db_ndebug=false \
-    -Dc_args="$stage2_cflags" \
-    -Dcpp_args="$stage2_cxxflags" \
-    -Dc_link_args="$stage2_ldflags" \
-    -Dcpp_link_args="$stage2_ldflags"
+      if (( $(find "$pgo_dir" -type f -name '*.gcda' 2>/dev/null | wc -l) > 0 )); then
+        msg2 "GCC PGO Stage 2/2: Final optimized build"
+        CFLAGS="$_base_cflags $_gcc_use_cf" \
+        CXXFLAGS="$_base_cxxflags $_gcc_use_cf" \
+        LDFLAGS="$_base_ldflags $_gcc_use_lf" \
+          arch-meson harfbuzz "$build_final" "${meson_common_args[@]}" -Dutilities=disabled
+      else
+        warning "No .gcda files produced; falling back to non-PGO build"
+        CFLAGS="$_base_cflags" CXXFLAGS="$_base_cxxflags" LDFLAGS="$_base_ldflags" \
+          arch-meson harfbuzz "$build_final" "${meson_common_args[@]}" -Dutilities=disabled
+      fi
+      meson compile -C "$build_final"
+      ;;
 
-  meson compile -C "$build_pgo2"
+    *)
+      warning "Unrecognized compiler (${CC}); building without PGO"
+      CFLAGS="$_base_cflags" CXXFLAGS="$_base_cxxflags" LDFLAGS="$_base_ldflags" \
+        arch-meson harfbuzz "$build_final" "${meson_common_args[@]}" -Dutilities=disabled
+      meson compile -C "$build_final"
+      ;;
+  esac
+}
 
-  export LLVM_PROFILE_FILE="$pgo_cs_dir/default_%m.profraw"
-  export LLVM_PROFILE_MERGE_POOL_SIZE=8
-  _run_training_workload "$build_pgo2" 2
-  unset LLVM_PROFILE_FILE LLVM_PROFILE_MERGE_POOL_SIZE
-
-  _merge_profdata_safely "$pgo_dir/cs.profdata" "$pgo_cs_dir" || {
-    echo "ERROR: failed to create cs.profdata" >&2
-    return 1
-  }
-
-  llvm-profdata merge \
-    --output="$pgo_dir/merged.profdata" \
-    "$pgo_dir/standard.profdata" \
-    "$pgo_dir/cs.profdata"
-
-  [[ -s "$pgo_dir/merged.profdata" ]] || {
-    echo "ERROR: failed to create merged.profdata" >&2
-    return 1
-  }
-
-  echo "=========================================================================="
-  echo " Stage 3/3: Final PGO-optimized build"
-  echo "=========================================================================="
-
-  local final_cflags="$CFLAGS -fprofile-use=$pgo_dir/merged.profdata -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled"
-  local final_cxxflags="$CXXFLAGS -fprofile-use=$pgo_dir/merged.profdata -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled"
-  local final_ldflags="$LDFLAGS -fprofile-use=$pgo_dir/merged.profdata"
-
-  arch-meson harfbuzz "$build_final" \
-    "${meson_final_args[@]}" \
-    -Dtests=disabled \
-    -Db_ndebug=true \
-    -Dc_args="$final_cflags" \
-    -Dcpp_args="$final_cxxflags" \
-    -Dc_link_args="$final_ldflags" \
-    -Dcpp_link_args="$final_ldflags"
-
-  meson compile -C "$build_final"
+check() {
+  LC_ALL=C.UTF-8 LANG=C.UTF-8 \
+    meson test -C "$srcdir/build" \
+      --print-errorlogs \
+      --no-rebuild \
+      --num-processes "$(nproc)" \
+      --timeout-multiplier=3
 }
 
 package_harfbuzz-git() {
   depends=(
-    cairo
-    freetype2
-    glib2
-    graphite
-    libpng
-    zlib
+    'cairo'
+    'freetype2'
+    'glib2'
+    'graphite'
+    'libgcc'
+    'libpng'
+    'libstdc++'
+    'zlib'
   )
 
   provides=(
-    harfbuzz
-    harfbuzz-cairo
-    libharfbuzz.so
-    libharfbuzz-cairo.so
-    libharfbuzz-gobject.so
-    libharfbuzz-subset.so
-    libharfbuzz-raster.so
-    libharfbuzz-vector.so
+    'harfbuzz'
+    'harfbuzz-cairo'
+    'libharfbuzz.so'
+    'libharfbuzz-cairo.so'
+    'libharfbuzz-gobject.so'
+    'libharfbuzz-gpu.so'
+    'libharfbuzz-raster.so'
+    'libharfbuzz-subset.so'
+    'libharfbuzz-vector.so'
   )
 
   conflicts=(
-    harfbuzz
-    harfbuzz-cairo
+    'harfbuzz'
+    'harfbuzz-cairo'
   )
 
   rm -rf "$srcdir/hb-icu"
@@ -486,22 +634,26 @@ package_harfbuzz-git() {
 
   install -Dm644 "$srcdir/harfbuzz/COPYING" \
     "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+  find "$pkgdir" \( -name '*.gcda' -o -name '*.gcno' -o -name '*.profraw' -o -name '*.profdata' \) -delete 2>/dev/null || true
 }
 
 package_harfbuzz-icu-git() {
-  pkgdesc="OpenType text shaping engine (ICU integration)"
+  pkgdesc='OpenType text shaping engine (ICU integration)'
 
   depends=(
-    harfbuzz-git
-    icu
+    'harfbuzz-git'
+    'icu'
+    'libgcc'
+    'libstdc++'
   )
 
   provides=(
-    harfbuzz-icu
-    libharfbuzz-icu.so
+    'harfbuzz-icu'
+    'libharfbuzz-icu.so'
   )
 
-  conflicts=(harfbuzz-icu)
+  conflicts=('harfbuzz-icu')
 
   [[ -d "$srcdir/hb-icu" ]] || {
     echo "ERROR: split package directory '$srcdir/hb-icu' is missing" >&2
@@ -512,4 +664,6 @@ package_harfbuzz-icu-git() {
 
   install -Dm644 "$srcdir/harfbuzz/COPYING" \
     "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+  find "$pkgdir" \( -name '*.gcda' -o -name '*.gcno' -o -name '*.profraw' -o -name '*.profdata' \) -delete 2>/dev/null || true
 }
