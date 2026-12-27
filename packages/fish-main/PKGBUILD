@@ -1,157 +1,331 @@
-# fish — PGO-optimized build for CachyOS (Clang/LLVM toolchain, fully self-contained)
+# fish — compiler-agnostic 2-pass PGO-optimized build (Arch/CachyOS)
 #
-# Two-pass profile-guided optimization:
-#   pass 1 — instrumented Release build; training workload = upstream test
-#            suite + a realistic interactive workload (config startup,
-#            completions, git prompts, function-library parsing/indenting,
-#            heavy scripting, broad builtin/variable/glob/job coverage)
-#   pass 2 — optimized Release build consuming the merged profile
-# Clang + LLD drive the Rust link (fish 4.9.x's binary is pure Rust).
-#
-# Fix (inlined, no external patch file): fish 4.9.3's cmake/Install.cmake uses
-# the invalid `install(SCRIPT CODE ...)` signature — SCRIPT expects a script
-# *file* as its single argument. CMake >= 4 hard-fails at configure time with
-# "install SCRIPT given invalid argument: SCRIPT: missing required value".
-# Replaced with `install(CODE ...)`, the same fix fish adopted on master.
+# Strict 100% superset of upstream Arch 4.10.0-2 (pkgrel > 2, SPDX AND license,
+# explicit -DWITH_DOCS=ON, clean install(SCRIPT CODE) fix) with:
+#   * rustc-matched llvm-profdata selection + real -Cprofile-use probe
+#   * online %16m.profraw merge pool + --failure-mode=all + VP counters
+#   * strict build()/check() RUSTFLAGS parity (zero rebuild in check())
+#   * CARGO_ENCODED_RUSTFLAGS guard + sanitized C/linker flags + Ninja
+#   * upgraded self-contained A-Z interactive/scripting/git/Fish-4.10 workload
+#     (incl. IFS=: read -la, in-tree fish_indent / fish_key_reader, TERM=xterm-256color)
+#   * parallel fd-reuse unit-test fix in src/fds.rs
+
 pkgname=fish
-pkgver=4.9.3
-pkgrel=4.1
+pkgver=4.10.0
+pkgrel=2.1
 pkgdesc='Smart and user friendly shell intended mostly for interactive use (PGO-optimized)'
 url='https://fishshell.com/'
 arch=('x86_64')
-license=('GPL2')
-depends=('glibc' 'gcc-libs' 'ncurses' 'pcre2')
+license=('GPL-2.0-only AND BSD-3-Clause AND ISC AND MIT AND PSF-2.0')
+depends=('glibc' 'libgcc' 'pcre2')
+# clang/lld/llvm are optional (used if CC=clang or bundled llvm-profdata is absent).
+makedepends=('cmake' 'git' 'jq' 'ninja' 'python-sphinx' 'rust')
+checkdepends=('expect' 'procps-ng' 'python-pexpect')
 optdepends=(
   'python: man page completion parser / web config tool'
   'pkgfile: command-not-found hook'
+  'groff: --help for built-in commands'
+  'mandoc: --help for built-in commands (alternative)'
+  'xsel: X11 clipboard integration'
+  'xclip: X11 clipboard integration (alternative)'
+  'wl-clipboard: Wayland clipboard integration'
 )
-makedepends=('git' 'cmake' 'python-sphinx' 'rust' 'llvm' 'clang' 'lld')
-checkdepends=('expect' 'procps-ng' 'python-pexpect')
 install=fish.install
-backup=(etc/fish/config.fish)
-source=("${pkgname}::git+https://github.com/fish-shell/fish-shell#tag=${pkgver}?signed")
-validpgpkeys=('003837986104878835FA516D7A67D962D88A709A') # David Adam <zanchey@gmail.com>
-sha256sums=('SKIP')
+backup=('etc/fish/config.fish')
+options=('!debug')
+source=("https://github.com/fish-shell/fish-shell/releases/download/${pkgver}/fish-${pkgver}.tar.xz")
+sha256sums=('bb9e3147840f6160f0e45c495981ae78409e699df1f99df81f93f0b408482e98')
+
+_detect_cc_kind() {
+  local -a _cc_cmd=(${CC:-cc})
+  local _ver
+  _ver="$("${_cc_cmd[@]}" --version 2>/dev/null | head -n1 || true)"
+  if [[ "$_ver" == *clang* || "$_ver" == *LLVM* ]]; then
+    printf 'clang'
+  elif [[ "$_ver" == *gcc* || "$_ver" == *GCC* || "$_ver" == *"Free Software Foundation"* ]]; then
+    printf 'gcc'
+  else
+    printf 'unknown'
+  fi
+}
+
+_setup_toolchain() {
+  local _kind="$1"
+  local _cand _ar_name _nm_name _ranlib_name _cc_base
+  export CC="${CC:-cc}"
+
+  case "$_kind" in
+    clang)
+      command -v llvm-ar     >/dev/null 2>&1 && export AR="$(command -v llvm-ar)"
+      command -v llvm-nm     >/dev/null 2>&1 && export NM="$(command -v llvm-nm)"
+      command -v llvm-ranlib >/dev/null 2>&1 && export RANLIB="$(command -v llvm-ranlib)"
+      ;;
+    gcc)
+      _cc_base="$(basename "${CC%% *}")"
+      case "$_cc_base" in
+        gcc-*)
+          _ar_name="${_cc_base/gcc/gcc-ar}"
+          _nm_name="${_cc_base/gcc/gcc-nm}"
+          _ranlib_name="${_cc_base/gcc/gcc-ranlib}"
+          ;;
+        *)
+          _ar_name=gcc-ar
+          _nm_name=gcc-nm
+          _ranlib_name=gcc-ranlib
+          ;;
+      esac
+      for _cand in "$_ar_name" gcc-ar; do
+        command -v "$_cand" >/dev/null 2>&1 && { export AR="$(command -v "$_cand")"; break; }
+      done
+      for _cand in "$_nm_name" gcc-nm; do
+        command -v "$_cand" >/dev/null 2>&1 && { export NM="$(command -v "$_cand")"; break; }
+      done
+      for _cand in "$_ranlib_name" gcc-ranlib; do
+        command -v "$_cand" >/dev/null 2>&1 && { export RANLIB="$(command -v "$_cand")"; break; }
+      done
+      ;;
+  esac
+}
+
+_sanitize_cflags() {
+  local _kind="$1" _in="$2"
+  local -a _toks _out=()
+  read -r -a _toks <<< "$_in"
+  local _i=0 _n="${#_toks[@]}" _t _nxt
+
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+    if [[ "$_kind" == clang && "$_t" == "-mllvm" ]]; then
+      case "$_nxt" in
+        -polly*|-enable-dfa-jump-thread*|-enable-gvn-hoist*|-adce-remove-loops*)
+          _i=$(( _i + 2 ))
+          continue
+          ;;
+      esac
+    fi
+    case "$_t" in
+      -fopenmp|-fopenmp-version=*|-fmerge-all-constants)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+    esac
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  if [[ "$_kind" == clang ]]; then
+    _out+=(-mllvm -enable-dfa-jump-thread=false)
+  fi
+
+  printf '%s' "${_out[*]}"
+}
+
+_sanitize_ldflags() {
+  local _kind="$1" _in="$2"
+  local -a _toks _out=()
+  read -r -a _toks <<< "$_in"
+  local _i=0 _j _n="${#_toks[@]}" _t _nxt _has_mimalloc
+
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+    if [[ "$_t" == "-Wl,--push-state" ]]; then
+      _j=$(( _i + 1 ))
+      _has_mimalloc=0
+      while (( _j < _n )) && [[ "${_toks[_j]}" != "-Wl,--pop-state" ]]; do
+        [[ "${_toks[_j]}" == "-lmimalloc" ]] && _has_mimalloc=1
+        _j=$(( _j + 1 ))
+      done
+      if (( _j < _n && _has_mimalloc )); then
+        _i=$(( _j + 1 ))
+        continue
+      fi
+    fi
+    if [[ "$_kind" == clang && "$_t" == "-Wl,-mllvm" ]]; then
+      case "$_nxt" in
+        -Wl,-polly*|-Wl,-enable-dfa-jump-thread*|-Wl,-enable-gvn-hoist*|-Wl,-adce-remove-loops*)
+          _i=$(( _i + 2 ))
+          continue
+          ;;
+      esac
+    fi
+    case "$_t" in
+      -lmimalloc|-lpthread|-lstdc++|-lm|-ldl|-fopenmp|-fopenmp-version=*|-fmerge-all-constants)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+      -Wl,--icf=all)
+        _out+=("-Wl,--icf=safe")
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+    esac
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  if [[ "$_kind" == clang && " ${_out[*]} " == *" -fuse-ld=lld "* ]]; then
+    _out+=(-Wl,-mllvm -Wl,-enable-dfa-jump-thread=false)
+  fi
+
+  printf '%s' "${_out[*]}"
+}
+
+# Match llvm-profdata to rustc's own LLVM version first:
+#   1) rustc sysroot bundled llvm-profdata (exact match)
+#   2) /usr/bin/llvm-profdata when using /usr/bin/rustc (avoids llvm-ultimate mismatch)
+#   3) first llvm-profdata in PATH
+_find_llvm_profdata() {
+  local _rustc_bin _sysroot _host _cand
+  _rustc_bin="$(command -v rustc 2>/dev/null || true)"
+  _sysroot="$(rustc --print sysroot 2>/dev/null || true)"
+  _host="$(rustc -vV 2>/dev/null | awk '/^host:/{print $2}')"
+
+  _cand="${_sysroot}/lib/rustlib/${_host}/bin/llvm-profdata"
+  if [[ -x "$_cand" ]]; then
+    printf '%s' "$_cand"
+    return 0
+  fi
+
+  if [[ "$_rustc_bin" == "/usr/bin/rustc" && -x /usr/bin/llvm-profdata ]]; then
+    printf '%s' /usr/bin/llvm-profdata
+    return 0
+  fi
+
+  if command -v llvm-profdata >/dev/null 2>&1; then
+    command -v llvm-profdata
+    return 0
+  fi
+
+  return 1
+}
+
+_strip_rust_pgo_flags() {
+  local -a _toks=() _out=()
+  read -r -a _toks <<< "${1:-}"
+  local _i=0 _n="${#_toks[@]}" _t _nxt
+
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+    case "$_t" in
+      -Cprofile-generate*|-Cprofile-use*|\
+      -Cllvm-args=-vp-counters-per-site*|\
+      -Cllvm-args=-no-pgo-warn-mismatch*|\
+      -Cllvm-args=-pgo-warn-missing-function*)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+      -C)
+        case "$_nxt" in
+          profile-generate*|profile-use*|\
+          llvm-args=-vp-counters-per-site*|\
+          llvm-args=-no-pgo-warn-mismatch*|\
+          llvm-args=-pgo-warn-missing-function*)
+            _i=$(( _i + 2 ))
+            continue
+            ;;
+        esac
+        ;;
+    esac
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  printf '%s' "${_out[*]}"
+}
+
+_compute_base_rustflags() {
+  local _cc_kind="$1" _rf
+  local _cc_bin="${CC%% *}"
+  _rf="$(_strip_rust_pgo_flags "${RUSTFLAGS:-}")"
+
+  if [[ " $_rf " != *" -Clinker="* ]]; then
+    _rf="${_rf:+${_rf} }-Clinker=${_cc_bin}"
+  fi
+  if [[ "$_cc_kind" == clang && "$_rf" != *fuse-ld=* ]] && command -v ld.lld >/dev/null 2>&1; then
+    _rf="${_rf:+${_rf} }-Clink-arg=-fuse-ld=lld"
+  fi
+
+  printf '%s' "$_rf"
+}
+
+_rustc_supports() {
+  local _flag="$1" _base_rf="${2:-}" _tdir _rc
+  _tdir="$(mktemp -d "${srcdir:-.}/.rustc-check.XXXXXX")"
+  printf 'fn main() {}\n' > "$_tdir/t.rs"
+  rustc "$_tdir/t.rs" -o "$_tdir/t" $_base_rf $_flag >/dev/null 2>&1
+  _rc=$?
+  rm -rf "$_tdir"
+  return $_rc
+}
 
 prepare() {
-  cd "${pkgname}"
+  cd "${pkgname}-${pkgver}"
 
-  # ============ CMake 4.x fix: install(SCRIPT CODE ...) -> install(CODE ...) ============
-  # Idempotent: skip if the tree is already fixed.
-  if grep -q 'install(SCRIPT CODE' cmake/Install.cmake; then
-    patch -p1 <<'PATCH_EOF'
-diff --git a/cmake/Install.cmake b/cmake/Install.cmake
-index 37c2ebe..d9d5625 100644
---- a/cmake/Install.cmake
-+++ b/cmake/Install.cmake
-@@ -71,7 +71,7 @@ function(FISH_TRY_CREATE_DIRS)
-         else()
-             set(abs_dir "\$ENV{DESTDIR}${dir}")
-         endif()
--        install(SCRIPT CODE "
-+        install(CODE "
-             EXECUTE_PROCESS(COMMAND mkdir -p ${abs_dir} OUTPUT_QUIET ERROR_QUIET)
-             execute_process(COMMAND chmod 755 ${abs_dir} OUTPUT_QUIET ERROR_QUIET)
-         ")
-PATCH_EOF
-    grep -q 'install(CODE "' cmake/Install.cmake || {
-      echo "ERROR: could not apply the install(SCRIPT CODE) -> install(CODE) fix"
-      exit 1
+  # CMake 4.x rejects `install(SCRIPT CODE ...)`; the intended form is `install(CODE ...)`.
+  if [[ -f cmake/Install.cmake ]] && grep -q 'install(SCRIPT CODE' cmake/Install.cmake; then
+    sed -i 's/install(SCRIPT CODE/install(CODE/' cmake/Install.cmake
+    grep -q 'install(CODE' cmake/Install.cmake || {
+      error "Could not apply install(SCRIPT CODE) -> install(CODE) fix"
+      return 1
     }
   fi
 
-  # keep `fish --version` at the release version instead of "4.x.y-dirty"
-  # (covers every file modified below)
-  git update-index --assume-unchanged cmake/Install.cmake Cargo.toml crates/xtask/Cargo.toml src/fds.rs
-
-  # ============ Flaky unit-test fix: fd-number-reuse race (inlined) ============
-  # src/fds.rs::test_borrowed_fd_file_does_not_close asserts fcntl(fd, F_GETFD)
-  # < 0 after dropping the File. Unit tests run in parallel threads in one
-  # process, so once the fd is closed the kernel can hand the same fd number to
-  # another test thread opening a file at that instant and the assertion fails
-  # spuriously. Rewrite the check to verify closure by file identity (dev+ino
-  # via fstat) instead of by the raw fd number.
-  if grep -q 'assert!(flags < 0);' src/fds.rs; then
-    patch -p1 <<'FDSP_EOF'
-diff --git a/src/fds.rs b/src/fds.rs
-index 30b99cb..ee3b734 100644
---- a/src/fds.rs
-+++ b/src/fds.rs
-@@ -362,8 +362,27 @@ fn test_borrowed_fd_file_does_not_close() {
-         drop(borrowed);
-         let flags = unsafe { libc::fcntl(fd, libc::F_GETFD, 0) };
-         assert!(flags >= 0);
-+        // Record the file's identity before closing it: after `drop(file)` closes
-+        // the fd, the kernel may hand the same fd number to another thread running
-+        // tests in parallel, so `fcntl(fd, F_GETFD) < 0` races with fd allocation.
-+        // Verify closure by identity instead: the number must no longer refer to
-+        // this file.
-+        let mut orig_stat: libc::stat = unsafe { std::mem::zeroed() };
-+        assert_eq!(unsafe { libc::fstat(fd, &mut orig_stat) }, 0);
-         drop(file);
--        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD, 0) };
--        assert!(flags < 0);
-+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-+        let res = unsafe { libc::fstat(fd, &mut stat) };
-+        if res == 0 {
-+            // fd number reused by another thread: it must now refer to a different file
-+            assert_ne!(
-+                (stat.st_dev, stat.st_ino),
-+                (orig_stat.st_dev, orig_stat.st_ino),
-+                "fd {} still refers to the dropped file",
-+                fd,
-+            );
-+        } else {
-+            assert_eq!(res, -1);
-+            assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
-+        }
-     }
- }
-FDSP_EOF
-    grep -q 'Verify closure by identity instead' src/fds.rs || {
-      echo "ERROR: could not apply the fd-reuse race fix to src/fds.rs"
-      exit 1
-    }
+  # Fix flaky parallel unit test src/fds.rs::test_borrowed_fd_file_does_not_close
+  # (verify closure by fstat dev+ino identity instead of raw fd number reuse).
+  if [[ -f src/fds.rs ]] && grep -q 'assert!(flags < 0);' src/fds.rs; then
+    python3 - <<'PY'
+from pathlib import Path
+p = Path("src/fds.rs")
+s = p.read_text()
+old = """        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD, 0) };
+        assert!(flags >= 0);
+        drop(file);
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD, 0) };
+        assert!(flags < 0);"""
+new = """        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD, 0) };
+        assert!(flags >= 0);
+        let mut orig_stat: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(fd, &mut orig_stat) }, 0);
+        drop(file);
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        let res = unsafe { libc::fstat(fd, &mut stat) };
+        if res == 0 {
+            assert_ne!((stat.st_dev, stat.st_ino), (orig_stat.st_dev, orig_stat.st_ino),
+                       "fd {} still refers to the dropped file", fd);
+        } else {
+            assert_eq!(res, -1);
+            assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
+        }"""
+if old in s:
+    p.write_text(s.replace(old, new, 1))
+    print("Applied fd-reuse race fix to src/fds.rs")
+PY
   fi
 
-  # ============ Cargo manifest warning fixes (inlined) ============
-  # fish 4.9.3 ships two unused workspace dependencies and an xtask crate
-  # that doesn't inherit workspace lints; cargo warns about all three.
-  # Remove/fix them at the source instead of suppressing the warnings.
-  sed -i '\|^fish-localization-extraction = { path = "crates/localization-extraction" }$|d' Cargo.toml
-  sed -i '\|^regex = "1.12.3"$|d' Cargo.toml
-  grep -q '^fish-localization-extraction = ' Cargo.toml && {
-    echo "ERROR: could not remove unused workspace dep fish-localization-extraction"
-    exit 1
-  }
-  grep -q '^regex = ' Cargo.toml && {
-    echo "ERROR: could not remove unused workspace dep regex"
-    exit 1
-  }
-  grep -q '^\[lints\]' crates/xtask/Cargo.toml || \
-    printf '\n[lints]\nworkspace = true\n' >> crates/xtask/Cargo.toml
-  grep -q '^\[lints\]' crates/xtask/Cargo.toml || {
-    echo "ERROR: could not add [lints] inheritance to crates/xtask/Cargo.toml"
-    exit 1
-  }
+  if [[ -d .git ]]; then
+    git update-index --assume-unchanged cmake/Install.cmake src/fds.rs 2>/dev/null || true
+  fi
 
-  # ============ PGO training workload (inlined) ============
-  # Usage: fish --no-config pgo-training.fish <fish-binary> <fish-source-dir> <scratch-dir>
-  # Union of the best coverage: interactive startup with a config, completions
-  # (what <TAB> runs), prompts including the git prompt, parsing/indenting of
-  # fish's function library, heavy everyday scripting, plus broad builtin,
-  # variable, glob, control-flow, job-control and error-handling coverage.
-  cat > pgo-training.fish <<'FISH_EOF'
+  # ============ Comprehensive PGO training workload ============
+  cat > "${srcdir}/pgo-training.fish" <<'FISH_EOF'
 set -l fish $argv[1]
+set -l bindir (path dirname -- $fish)
 set -l src $argv[2]
 set -l T $argv[3]
-rm -rf $T; mkdir -p $T/config/fish/conf.d $T/data $T/home
+rm -rf $T
+mkdir -p $T/config/fish/conf.d $T/data $T/home $T/globtest
 set -gx XDG_CONFIG_HOME $T/config
 set -gx XDG_DATA_HOME $T/data
 set -gx HOME $T/home
 set -gx GIT_OPTIONAL_LOCKS 0
+set -gx LC_ALL C.UTF-8
+set -gx LANG C.UTF-8
+set -gx TERM xterm-256color
 
-# 1) interactive startup with a typical user config
+# 1) Interactive startup with realistic config, colors, abbreviations, aliases
 printf '%s\n' \
     'set -g fish_greeting' \
     'abbr -a gs git status; abbr -a gco git checkout; abbr -a ll ls -lah' \
@@ -159,65 +333,97 @@ printf '%s\n' \
     'set -gx EDITOR nano; fish_add_path -g /usr/local/bin' \
     'function mkcd; mkdir -p $argv[1]; and cd $argv[1]; end' \
     'if status is-interactive; set -g fish_color_command blue; end' >$T/config/fish/config.fish
-for i in (seq 15)
-    $fish -i -c 'fish_prompt >/dev/null; fish_right_prompt >/dev/null; abbr --list >/dev/null' </dev/null >/dev/null 2>&1
+for i in (seq 20)
+    $fish -i -c 'fish_prompt >/dev/null; fish_right_prompt >/dev/null; abbr --list >/dev/null; abbr --show >/dev/null; set_color --bold green >/dev/null' </dev/null >/dev/null 2>&1
 end
 
-# 2) completions: load and run completion scripts (A-L), like pressing <TAB>
+# 2) Completions across ALL commands (A-Z, incl. pacman/makepkg/meson/ninja/rustc/systemctl/sudo)
 $fish -c '
-    set -l n 0
-    for f in (string match -r "/[a-l][^/]*\\.fish$" -- '$src'/share/completions/*.fish)
-        set -l cmd (string replace -r ".fish$" "" -- (path basename $f))
+    set -l s $argv[1]
+    for f in $s/share/completions/*.fish
+        set -l cmd (string replace -r "\.fish\$" "" -- (path basename -- $f))
         complete -C "$cmd -" >/dev/null 2>&1
         complete -C "$cmd --" >/dev/null 2>&1
         complete -C "$cmd " >/dev/null 2>&1
-        set n (math $n + 1)
     end
-    complete -C "ls /usr/" >/dev/null; complete -C "cd ../" >/dev/null
-    complete -C "set fish_" >/dev/null; complete -C "functions __fish_" >/dev/null
-' >/dev/null 2>&1
+    for probe in "ls /usr/" "cd ../" "set fish_" "functions __fish_" "systemctl st" "pacman -S" "git ch" "cargo b"
+        complete -C "$probe" >/dev/null 2>&1
+    end
+' -- $src >/dev/null 2>&1
 
-# 3) prompts in a git repository (fish_git_prompt runs a lot of fish code)
-cd $src
-$fish -c '
-    set -g __fish_git_prompt_showdirtystate 1
-    set -g __fish_git_prompt_showuntrackedfiles 1
-    set -g __fish_git_prompt_showupstream auto
-    set -g __fish_git_prompt_showstashstate 1
-    for i in (seq 20)
-        fish_git_prompt >/dev/null; fish_prompt >/dev/null; fish_vcs_prompt >/dev/null
-    end
-    for p in (fish_config prompt list 2>/dev/null)[1..8]
-        fish_config prompt choose $p 2>/dev/null; and fish_prompt >/dev/null
-    end
-' >/dev/null 2>&1
-cd $T
+# 3) Git prompt in a real temporary git repo (dirty + untracked; works from release tarballs)
+set -l repo $T/repo
+mkdir -p $repo
+if command -q git
+    git -C $repo init -q -b main 2>/dev/null; or git -C $repo init -q 2>/dev/null
+    git -C $repo config user.name pgo
+    git -C $repo config user.email pgo@example.invalid
+    printf 'hello\nworld\n' >$repo/a.txt
+    git -C $repo add a.txt
+    git -C $repo commit -q -m init 2>/dev/null
+    printf 'changed\n' >>$repo/a.txt
+    printf 'new\n' >$repo/untracked.txt
+    cd $repo
+    $fish -c '
+        set -g __fish_git_prompt_showdirtystate 1
+        set -g __fish_git_prompt_showuntrackedfiles 1
+        set -g __fish_git_prompt_showupstream auto
+        set -g __fish_git_prompt_showstashstate 1
+        for i in (seq 25)
+            fish_git_prompt >/dev/null; fish_prompt >/dev/null; fish_vcs_prompt >/dev/null
+        end
+        for p in (fish_config prompt list 2>/dev/null)[1..8]
+            fish_config prompt choose $p 2>/dev/null; and fish_prompt >/dev/null
+        end
+        fish_config prompt choose default 2>/dev/null
+    ' >/dev/null 2>&1
+    cd /
+end
 
-# 4) parsing and indenting fish's own function library
+# 4) Parsing and indenting fish function library using IN-TREE binaries
 for f in $src/share/functions/*.fish
     $fish -n $f 2>/dev/null
 end
-$fish -c 'for f in '$src'/share/functions/*.fish; fish_indent <$f >/dev/null; end' 2>/dev/null
+if test -x $bindir/fish_indent
+    for f in $src/share/functions/*.fish
+        $bindir/fish_indent <$f >/dev/null 2>&1
+    end
+end
+if test -x $bindir/fish_key_reader
+    $bindir/fish_key_reader --version >/dev/null 2>&1
+end
+$fish --print-debug-categories >/dev/null 2>&1
 
-# 5) everyday scripting with builtins
+# 5) Heavy everyday scripting, PCRE2 regex, argparse, math, string, path, IFS, Fish 4.10 features
 $fish -c '
+    set -l s $argv[1]
+    set -l files
+    for doc in $s/README.rst $s/CHANGELOG.rst
+        test -f $doc; and set -a files $doc
+    end
     set -l words
-    for line in (string split \n -- (cat '$src'/README.rst '$src'/CHANGELOG.rst))
-        for w in (string split " " -- $line)
-            set -l w (string lower -- (string trim -c ".,:;()`*" -- $w))
-            test -n "$w"; and set -a words $w
+    if count $files >/dev/null
+        for line in (string split \n -- (cat $files))
+            for w in (string split " " -- $line)
+                set -l w (string lower -- (string trim -c ".,:;()`*" -- $w))
+                test -n "$w"; and set -a words $w
+            end
         end
     end
     set -l uniq (printf "%s\n" $words | sort -u)
     for w in $uniq[1..2000]
-        string match -q -r "^[a-z]+$" -- $w; and string length -- $w >/dev/null
-        string replace -a e E -- $w >/dev/null; string sub -s 2 -l 3 -- $w >/dev/null
-        string pad -w 20 -- $w >/dev/null; string escape -- "$w ! \$" >/dev/null
+        string match -q -r "^[a-z][a-z0-9_-]*\$" -- $w; and string length -- $w >/dev/null
+        string replace -a -r "([aeiou])" "\$1\$1" -- $w >/dev/null
+        string sub -s 2 -l 3 -- $w >/dev/null
+        string pad -w 20 -- $w >/dev/null
+        string escape -- "$w ! \$" >/dev/null
+        string shorten -m 12 -- "$w-extension" >/dev/null 2>&1; or true
         contains -- $w $uniq[1..50]; and set -l found 1
     end
     string join , -- $uniq[1..500] | string split , | count >/dev/null
-    for p in (path filter -f '$src'/src/*.rs)
-        path basename -- $p >/dev/null; path change-extension txt -- $p >/dev/null
+    for p in (path filter -f $s/src/*.rs)
+        path basename -- $p >/dev/null
+        path change-extension txt -- $p >/dev/null
     end
     function fib; if test $argv[1] -lt 2; echo $argv[1]; return; end
         math (fib (math $argv[1] - 1)) + (fib (math $argv[1] - 2)); end
@@ -225,29 +431,37 @@ $fish -c '
     function opts; argparse h/help "n/name=" "c/count=!_validate_int" -- $argv; or return; echo $_flag_name; end
     for i in (seq 500); opts -n x -c $i a b >/dev/null; end
     set -l t (mktemp); printf "%s=%s\n" (seq 2000) (seq 2000) >$t
-    while read -l -d = k v; set -a keys $k; end <$t; rm $t
+    while read -l -d = k v; set -a keys $k; end <$t; rm -f $t
     for i in (seq 300); test $i -gt 100 -a $i -lt 200; and set -l x (math "$i * 2 / 3"); end
     for i in (seq 200); echo $i | read -l x; end
-    for i in (seq 100); set -l s (printf "%05d:%s" $i (string upper abc)); end
-    switch (uname); case Linux; set -l os linux; case "*"; set -l os other; end
+    for i in (seq 100); set -l z (printf "%05d:%s" $i (string upper abc)); end
+    # Fish 4.10 pipeline function capture, functions --query, cmdsub, _DIRS, -- separators
+    function sus; echo ok; functions --erase sus; end
+    sus | sus >/dev/null 2>&1; or true
+    functions --query fish_prompt nonexistent_fn_xyz >/dev/null 2>&1; or true
+    eval "$(echo echo) cmdsub_ok" >/dev/null 2>&1; or true
+    set -l FOO_DIRS /usr/share /usr/local/share
+    echo $FOO_DIRS >/dev/null
+    command -- true; builtin -- true
+    diff (printf "a\nb\n" | psub) (printf "a\nb\n" | psub) >/dev/null 2>&1; or true
+    printf "one\0two\0three\0" | read -z -la zparts
     begin; set -l IFS :; echo $PATH | read -la parts; end
-    history append "git status" "make -j8" "cd /tmp" 2>/dev/null
-' >/dev/null 2>&1
+    history append -- "git status" "pacman -Syu" "rg pattern" "cd /tmp" 2>/dev/null
+' -- $src >/dev/null 2>&1
 
-# 6) broad builtin / variable / glob / control-flow / job / error coverage
+# 6) Variables, globs, control flow, functions, history, bindings, job control, errors
 $fish -c '
-    # builtins & commands
+    set -l T $argv[1]
     for cmd in ls pwd echo printf test true false cat head tail grep sed
         type -q $cmd; and eval $cmd --version 2>&1 | head -n1 >/dev/null
     end
     builtin -n | head -n 20 >/dev/null
-    # variables
-    set -l local_var "value"; set -g global_var "persistent"; set -x exported_var "env"
+    functions --all | head -n 20 >/dev/null
+    functions --details fish_prompt >/dev/null 2>&1; or true
     set -l list one two three four five
     echo $list[1] $list[-1] $list[2..4] >/dev/null
     set -a list six seven; count $list >/dev/null
-    # globs & paths
-    set -l testdir /tmp/fish_pgo_test
+    set -l testdir $T/globtest
     mkdir -p $testdir/{a,b,c}/{1,2}
     touch $testdir/{a,b}/file{1..5}.{txt,log}
     echo $testdir/**/*.txt | string split " " | head -n 3 >/dev/null
@@ -255,149 +469,177 @@ $fish -c '
     path dirname $testdir/a/file1.txt >/dev/null
     realpath $testdir/./a/../b/file1.txt >/dev/null
     rm -rf $testdir
-    # control flow
     for i in (seq 1 10); math "$i * $i" >/dev/null; end
+    math "22/7" >/dev/null; math "sqrt(144)" >/dev/null; math "log2(1024)" >/dev/null
+    math "sin(1.0) + cos(0.5)" >/dev/null; math -b 16 "bitand(0xFF0F, 0x0FFF)" >/dev/null
     set -l counter 5
     while test $counter -gt 0; set counter (math "$counter - 1"); end
     switch (uname); case Linux; echo linux >/dev/null; case "*"; echo other >/dev/null; end
-    # functions
     function add --argument a b; math "$a + $b"; end
     add 5 7 >/dev/null
-    function multiline
-        set -l lines one two three
-        for line in $lines; string upper -- $line; end
-    end
-    multiline >/dev/null
-    # abbreviations & history & keybindings
-    abbr -a gco "git checkout"; abbr -a gst "git status"; abbr -a ll "ls -lah"
-    abbr -l | head -n 3 >/dev/null
-    for i in (seq 20); echo "history_entry_$i" >/dev/null; eval "set test_$i value_$i"; end
-    history --save 2>/dev/null; history | head -n 10 >/dev/null
     bind | head -n 20 >/dev/null
-    # job control
-    sleep 0.05 &; set -l j1 $last_pid
-    sleep 0.05 &; set -l j2 $last_pid
+    history --save 2>/dev/null; history | head -n 10 >/dev/null
+    sleep 0.05 &
+    sleep 0.05 &
     jobs >/dev/null; wait >/dev/null 2>&1
-    # command substitution, math, redirection, error handling
-    set -l result (echo nested (echo deeply (echo "level 3")))
-    math "22/7" >/dev/null; math "sqrt(144)" >/dev/null; math "log2(1024)" >/dev/null
+    set -l nested (echo nested (echo deeply (echo "level 3")))
     echo "test" | string upper >/dev/null
     printf "%s\n" one two three | string collect | string length >/dev/null
     if not command -v nonexistent_binary_12345 >/dev/null 2>&1
         echo "expected not found" >/dev/null
     end
     false; or echo recovered >/dev/null; true; and echo executed >/dev/null
-    # config path resolution
     echo $__fish_config_dir >/dev/null; echo $__fish_data_dir >/dev/null
-' >/dev/null 2>&1
+' -- $T >/dev/null 2>&1
 
+cd /
 rm -rf $T
 exit 0
 FISH_EOF
 }
 
-# PGO: build() and check() must pass cargo identical RUSTFLAGS, otherwise
-# `cargo test` in check() rebuilds fish without the profile before package()
-_rustflags_pgo() {
-  export RUSTFLAGS="${RUSTFLAGS%% -Cprofile-*} -Cprofile-$1"
-}
-
-# use the profile if training produced one, otherwise build without PGO
-_rustflags_final() {
-  if [[ -s "${srcdir}/fish.profdata" ]]; then
-    _rustflags_pgo "use=${srcdir}/fish.profdata"
-  else
-    export RUSTFLAGS="${RUSTFLAGS%% -Cprofile-*}"
-  fi
-}
-
 build() {
-  cd "${pkgname}"
+  cd "${pkgname}-${pkgver}"
 
-  # Clang/LLVM toolchain; clang drives the Rust link through lld.
-  # (fish 4.9.3's CMake project is C-only — there is no C++ to configure.)
-  export CC=clang
-  export AR=llvm-ar
-  export NM=llvm-nm
-  export RANLIB=llvm-ranlib
-  export LLVM_PROFDATA=llvm-profdata
-  export RUSTFLAGS="-Clinker=clang -Clink-arg=-fuse-ld=lld"
+  if [[ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
+    warning "Unsetting CARGO_ENCODED_RUSTFLAGS so RUSTFLAGS PGO flags are honored"
+    unset CARGO_ENCODED_RUSTFLAGS
+  fi
 
-  local cmake_options=(
+  local _cc_kind _profdata="" _base_rustflags _pgo_dir="${srcdir}/pgo"
+  local _base_cflags _base_cxxflags _base_ldflags
+  local _vp_arg="" _warn_arg=""
+  _cc_kind="$(_detect_cc_kind)"
+  _setup_toolchain "$_cc_kind"
+
+  _base_cflags="${CPPFLAGS:+${CPPFLAGS} }$(_sanitize_cflags "$_cc_kind" "${CFLAGS:-}")"
+  _base_cxxflags="${CPPFLAGS:+${CPPFLAGS} }$(_sanitize_cflags "$_cc_kind" "${CXXFLAGS:-}")"
+  _base_ldflags="$(_sanitize_ldflags "$_cc_kind" "${LDFLAGS:-}")"
+  _base_rustflags="$(_compute_base_rustflags "$_cc_kind")"
+
+  _profdata="$(_find_llvm_profdata || true)"
+  msg2 "Detected CC=${CC} (${_cc_kind}) | llvm-profdata=${_profdata:-MISSING}"
+  [[ -n "$_profdata" ]] && msg2 "llvm-profdata version: $($_profdata --version | head -n1)"
+
+  rm -rf "$_pgo_dir" "${srcdir}/fish.profdata" "${srcdir}/.pgo-warn-arg" build-pgo build
+  mkdir -p "$_pgo_dir"
+
+  local -a cmake_options=(
+    -G Ninja
     -DCMAKE_INSTALL_PREFIX=/usr
     -DCMAKE_INSTALL_SYSCONFDIR=/etc
     -DCMAKE_BUILD_TYPE=Release
-    -DCMAKE_C_COMPILER=clang
-    -DCMAKE_AR=llvm-ar
-    -DCMAKE_NM=llvm-nm
-    -DCMAKE_RANLIB=llvm-ranlib
+    -DCMAKE_C_COMPILER="${CC%% *}"
+    -DCMAKE_C_FLAGS="$_base_cflags"
+    -DCMAKE_C_FLAGS_RELEASE="-DNDEBUG"
+    -DCMAKE_EXE_LINKER_FLAGS="$_base_ldflags"
+    -DCMAKE_SHARED_LINKER_FLAGS="$_base_ldflags"
     -DFISH_USE_SYSTEM_PCRE2=ON
     -DWITH_MESSAGE_LOCALIZATION=ON
     -Wno-dev
   )
+  [[ -x "${AR:-}" ]]     && cmake_options+=(-DCMAKE_AR="$AR")
+  [[ -x "${NM:-}" ]]     && cmake_options+=(-DCMAKE_NM="$NM")
+  [[ -x "${RANLIB:-}" ]] && cmake_options+=(-DCMAKE_RANLIB="$RANLIB")
 
-  local pgo_dir="${srcdir}/pgo"
-  rm -rf "${pgo_dir}"
+  if [[ -n "$_profdata" ]]; then
+    _rustc_supports "-Cllvm-args=-vp-counters-per-site=16" "$_base_rustflags" \
+      && _vp_arg="-Cllvm-args=-vp-counters-per-site=16"
+    _rustc_supports "-Cllvm-args=-pgo-warn-missing-function=false" "$_base_rustflags" \
+      && _warn_arg="-Cllvm-args=-pgo-warn-missing-function=false"
 
-  # ============ PASS 1: INSTRUMENTED BUILD =========
-  echo "==> Building instrumented binaries for PGO profiling..."
-  _rustflags_pgo "generate=${pgo_dir}"
-  cmake -B build-pgo "${cmake_options[@]}" -DWITH_DOCS=OFF
-  cmake --build build-pgo --parallel
+    # ============ PASS 1: INSTRUMENTED BUILD ============
+    msg2 "Stage 1/2: Building PGO-instrumented fish..."
+    local _gen_rf="${_base_rustflags} -Cprofile-generate=${_pgo_dir}${_vp_arg:+ ${_vp_arg}}"
+    CFLAGS="$_base_cflags" CXXFLAGS="$_base_cxxflags" LDFLAGS="$_base_ldflags" \
+    RUSTFLAGS="$_gen_rf" \
+      cmake -B build-pgo "${cmake_options[@]}" -DWITH_DOCS=OFF
+    RUSTFLAGS="$_gen_rf" \
+      cmake --build build-pgo --parallel
 
-  # ============ TRAINING PHASE ============
-  echo "==> Executing PGO training workload..."
-  # all profile data lands in one directory via LLVM_PROFILE_FILE
-  export LLVM_PROFILE_FILE="${pgo_dir}/fish-%p.profraw"
-  # upstream test suite (thousands of assertions across the whole shell)
-  tests/test_driver.py build-pgo >/dev/null 2>&1 || true
-  # realistic interactive + scripting workload
-  build-pgo/fish --no-config "${srcdir}/pgo-training.fish" \
-    "${PWD}/build-pgo/fish" "${PWD}" "${pgo_dir}/train" || true
-  unset LLVM_PROFILE_FILE
+    # ============ TRAINING PHASE ============
+    msg2 "Stage 1/2: Running test suite + comprehensive interactive workload..."
+    export LLVM_PROFILE_FILE="${_pgo_dir}/fish-%16m.profraw"
+    LC_ALL=C.UTF-8 LANG=C.UTF-8 TERM=xterm-256color \
+      tests/test_driver.py build-pgo >"${_pgo_dir}/test_driver.log" 2>&1 || true
+    tail -n 3 "${_pgo_dir}/test_driver.log" 2>/dev/null || true
 
-  # fail fast if training produced nothing
-  local profraw_count
-  profraw_count=$(find "${pgo_dir}" -name '*.profraw' -print 2>/dev/null | wc -l)
-  echo "Found ${profraw_count} profile file(s)"
-  [[ "${profraw_count}" -gt 0 ]] || {
-    echo "ERROR: No .profraw files generated! PGO will be ineffective."
-    return 1
-  }
+    build-pgo/fish --no-config "${srcdir}/pgo-training.fish" \
+      "${PWD}/build-pgo/fish" "${PWD}" "${_pgo_dir}/train" || true
+    rm -rf "${_pgo_dir}/train"
+    unset LLVM_PROFILE_FILE
 
-  # ============ PROFILE PROCESSING ============
-  echo "==> Merging profile data..."
-  # llvm-profdata must understand rustc's LLVM profile format; if it doesn't,
-  # fall back to a regular build instead of failing
-  if ! "${LLVM_PROFDATA}" merge -o "${srcdir}/fish.profdata" "${pgo_dir}"/*.profraw; then
-    rm -f "${srcdir}/fish.profdata"
-    warning "llvm-profdata merge failed, building without PGO"
-  elif ! "${LLVM_PROFDATA}" show -counts "${srcdir}/fish.profdata" >/dev/null 2>&1; then
-    rm -f "${srcdir}/fish.profdata"
-    warning "merged profile is invalid, building without PGO"
+    shopt -s nullglob
+    local -a _raws=("${_pgo_dir}"/*.profraw)
+    shopt -u nullglob
+    msg2 "Found ${#_raws[@]} profile pool file(s)"
+
+    if (( ${#_raws[@]} > 0 )); then
+      if "$_profdata" merge -num-threads="$(nproc)" --failure-mode=all -sparse \
+           -o "${srcdir}/fish.profdata" "${_raws[@]}" \
+         && "$_profdata" show -counts "${srcdir}/fish.profdata" >/dev/null 2>&1 \
+         && _rustc_supports "-Cprofile-use=${srcdir}/fish.profdata" "$_base_rustflags"; then
+        msg2 "Profile verified with rustc! Top functions:"
+        "$_profdata" show --topn=10 "${srcdir}/fish.profdata" 2>&1 | head -n 15 || true
+      else
+        rm -f "${srcdir}/fish.profdata"
+        warning "Profile merge or rustc format check failed (LLVM mismatch?); building without PGO"
+      fi
+    else
+      warning "No .profraw files generated; building without PGO"
+    fi
   else
-    echo "Profile summary (top functions):"
-    "${LLVM_PROFDATA}" show --topn=10 "${srcdir}/fish.profdata" 2>&1 | head -n 15 || true
+    warning "llvm-profdata not found; building without PGO"
   fi
 
-  # ============ PASS 2: OPTIMIZED BUILD =========
-  echo "==> Building optimized binaries with PGO..."
-  _rustflags_final
-  cmake -B build "${cmake_options[@]}"
-  cmake --build build --parallel
+  # Persist _warn_arg so check() uses byte-for-byte identical RUSTFLAGS (zero rebuild).
+  printf '%s' "$_warn_arg" > "${srcdir}/.pgo-warn-arg"
 
-  echo "==> PGO build complete! Profile-guided optimizations applied."
+  # ============ PASS 2: FINAL OPTIMIZED BUILD ============
+  local _final_rf="$_base_rustflags"
+  if [[ -s "${srcdir}/fish.profdata" ]]; then
+    msg2 "Stage 2/2: Building final PGO-optimized fish..."
+    _final_rf="${_base_rustflags} -Cprofile-use=${srcdir}/fish.profdata${_warn_arg:+ ${_warn_arg}}"
+  else
+    msg2 "Stage 2/2: Building final fish (no PGO profile)..."
+  fi
+
+  CFLAGS="$_base_cflags" CXXFLAGS="$_base_cxxflags" LDFLAGS="$_base_ldflags" \
+  RUSTFLAGS="$_final_rf" \
+    cmake -B build "${cmake_options[@]}" -DWITH_DOCS=ON
+  RUSTFLAGS="$_final_rf" \
+    cmake --build build --parallel
 }
 
 check() {
-  cd "${pkgname}"
-  _rustflags_final
-  cmake --build build --target fish_run_tests
+  cd "${pkgname}-${pkgver}"
+
+  if [[ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
+    unset CARGO_ENCODED_RUSTFLAGS
+  fi
+
+  local _cc_kind _base_rf _warn_arg="" _final_rf
+  _cc_kind="$(_detect_cc_kind)"
+  _setup_toolchain "$_cc_kind"
+  _base_rf="$(_compute_base_rustflags "$_cc_kind")"
+  [[ -f "${srcdir}/.pgo-warn-arg" ]] && _warn_arg="$(<"${srcdir}/.pgo-warn-arg")"
+
+  if [[ -s "${srcdir}/fish.profdata" ]]; then
+    _final_rf="${_base_rf} -Cprofile-use=${srcdir}/fish.profdata${_warn_arg:+ ${_warn_arg}}"
+  else
+    _final_rf="$_base_rf"
+  fi
+
+  RUSTFLAGS="$_final_rf" \
+  LC_ALL=C.UTF-8 LANG=C.UTF-8 \
+    cmake --build build --target fish_run_tests
 }
 
 package() {
-  cd "${pkgname}"
+  cd "${pkgname}-${pkgver}"
   DESTDIR="${pkgdir}" cmake --install build
+  rm -f "${srcdir}/pgo-training.fish" "${srcdir}/.pgo-warn-arg"
+  find "$pkgdir" \( -name '*.profraw' -o -name '*.profdata' \) -delete 2>/dev/null || true
 }
 
 # vim: ts=2 sw=2 et:
