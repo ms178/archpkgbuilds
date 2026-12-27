@@ -1,120 +1,445 @@
+# Perfected compiler-agnostic PGO/CS-PGO build (GCC 2-stage / LLVM 3-stage CS-PGO + opt-in BOLT).
+# Set ABSL_BOLT=1 to enable Stage 4 validated BOLT optimization.
+
 pkgname=abseil-cpp
 pkgver=20260817.0
-pkgrel=1.1
-pkgdesc="Collection of C++ library code designed to augment the C++ standard library"
+pkgrel=3.3
+pkgdesc='Collection of C++ library code designed to augment the C++ standard library (compiler-agnostic PGO)'
 arch=('x86_64')
 url='https://abseil.io'
 license=('Apache-2.0')
-depends=('gcc-libs' 'glibc' 'gtest')
-makedepends=('cmake' 'clang' 'llvm')
-source=("https://github.com/abseil/abseil-cpp/archive/$pkgver/$pkgname-$pkgver.tar.gz"
-        scoped-mock-log.patch)
+depends=('glibc' 'gtest' 'libgcc' 'libstdc++')
+# clang/llvm/lld are only needed when CC=clang; gcc is in base-devel.
+makedepends=('cmake' 'ninja')
+options=('!debug')
+source=("https://github.com/abseil/abseil-cpp/archive/${pkgver}/${pkgname}-${pkgver}.tar.gz"
+        'scoped-mock-log.patch')
 sha256sums=('f7e05179df39c45434cad433f5783840bb3788ef322976f9138bc6b72b3a107d'
             'a6cbc612a2b96fcbd52d081e03e8581107ceb4827edb19d96510a31c568e1396')
 
-# Instrumentation-only flags (kept identical to upstream PKGBUILD).
-_common_instrument_flags=" -g3 -fno-omit-frame-pointer -mllvm -vp-counters-per-site=10 -mllvm -runtime-counter-relocation -mllvm -enable-value-profiling"
-
 # ===========================================================================
 # *** PRIMARY FIX: do NOT link abseil's shared libraries with
-#     -Wl,-Bsymbolic-functions. ***
+#     -Wl,-Bsymbolic-functions, and downgrade -Wl,--icf=all to -Wl,--icf=safe. ***
 #
-# Root cause of `absl_stacktrace_test ... ***Failed` (proven by reproducing the
-# exact failure on the real test): the failing assertion is in
-# StackTrace.FixupLowStackUsage (stacktrace_test.cc:244):
-#     Expected: (stack_usage) < (kPageSize), actual: 1407... vs 4096
-# `stack_usage = frame_address - g_last_fixup_frame_address`. The huge "actual"
-# value is a raw stack address, i.e. g_last_fixup_frame_address == 0, i.e. the
-# test's strong override of the WEAK symbol
-#     absl::internal_stacktrace::FixUpStack()
-# was never called. abseil ships *weak* defaults of ShouldFixUpStack()/
-# FixUpStack() and expects a consumer's *strong* definition to interpose them.
-#
-# The maintainer's LDFLAGS contain -Wl,-Bsymbolic-functions, which CMake imports
-# into CMAKE_*_LINKER_FLAGS. -Bsymbolic-functions makes the .so bind its OWN
-# intra-library calls to its OWN weak defaults, so no external strong symbol can
-# interpose -> FixUpStack() is never called -> the test fails. (Frame pointers
-# are NOT the cause: the failing run used the instrumented build, which already
-# has -fno-omit-frame-pointer. Verified directly: building abseil's debugging
-# .so WITH -Bsymbolic-functions reproduces the exact failure; WITHOUT it the
-# test PASSES. -fno-semantic-interposition and -Wl,--icf=all do NOT cause it.)
-#
-# This is a real correctness defect, not a test artifact: abseil relies on weak-
-# symbol interposition across MANY production modules (synchronization mutex
-# hooks AbslInternalPerThreadSem*, time AbslInternalSleepFor, tracing, logging,
-# leak_check, cctz zone_info_source, ...). -Bsymbolic-functions silently breaks
-# every one of those documented override points for the shared library.
-#
-# Fix: strip -Bsymbolic-functions from the linker flags used for the abseil
-# build (helper below), and pass the cleaned flags explicitly so CMake's env
-# import cannot reintroduce it.
-#
-# Secondary hardening (kept, honestly labeled): -fno-omit-frame-pointer. abseil's
-# x86 unwinder walks the %rbp chain; frame pointers make GetStackTrace() robust
-# for all consumers (failure_signal_handler, logging, leak checks). It is NOT
-# what fixes this test, but it is correct for a debugging library and ~free.
+#  * -Bsymbolic-functions prevents strong consumer overrides of abseil's weak
+#    symbols (FixUpStack()/ShouldFixUpStack(), mutex hooks, sleep hooks,
+#    tracing, logging, cctz zone_info_source) -> breaks stacktrace_test.
+#  * --icf=all folds identical split-text-section functions with distinct
+#    addresses -> breaks Symbolize.SymbolizeSplitTextSections.
+#  * -fno-omit-frame-pointer is kept uniformly across all stages for abseil's
+#    %rbp-based x86 unwinder (GetStackTrace, failure_signal_handler, logging).
 # ===========================================================================
-_frame_pointer_flags=" -fno-omit-frame-pointer"
+_frame_pointer_flags='-fno-omit-frame-pointer'
 
-# Remove -Bsymbolic-functions (and the -Wl, comma-joined variants) from a flag
-# string. Handles `-Wl,-Bsymbolic-functions` standalone and when comma-joined
-# with neighbours, e.g. `-Wl,-O3,-Bsymbolic-functions,--as-needed`.
-_strip_bsymbolic() {
-  local s=" $1 "
-  s="${s//-Wl,-Bsymbolic-functions /  }"        # standalone -Wl, form
-  s="${s// -Bsymbolic-functions /  }"           # bare form
-  s="${s//,-Bsymbolic-functions,/,}"            # middle of a -Wl, list
-  s="${s//,-Bsymbolic-functions /  }"           # end of a -Wl, list (-> trailing)
-  s="${s//-Bsymbolic-functions,/}"              # start of a -Wl, list
-  printf '%s' "$s"
+_bolt_enabled() { [[ "${ABSL_BOLT:-0}" == 1 ]]; }
+_bolt_tool() { command -v "$1" 2>/dev/null || command -v "llvm-$1" 2>/dev/null || true; }
+
+_detect_cc_kind() {
+  local -a _cc_cmd=(${CC:-cc})
+  local _ver
+  _ver="$("${_cc_cmd[@]}" --version 2>/dev/null | head -n1 || true)"
+  if [[ "$_ver" == *clang* || "$_ver" == *LLVM* ]]; then
+    printf 'clang'
+  elif [[ "$_ver" == *gcc* || "$_ver" == *GCC* || "$_ver" == *"Free Software Foundation"* ]]; then
+    printf 'gcc'
+  else
+    printf 'unknown'
+  fi
 }
-# Downgrade aggressive identical-code-folding to the address-significance-aware
-# "safe" variant for the abseil build. --icf=all folds byte-identical functions
-# even when their address is taken/compared; abseil's symbolize_test defines
-# several identical `return 0;` functions in distinct text sections and asserts
-# each symbolizes to its OWN name. --icf=all folds them together so they all
-# report one name -> Symbolize.SymbolizeSplitTextSections fails. --icf=safe
-# honors the .llvm_addrsig table (clang emits it, even with your flags -- verified)
-# so address-taken functions are NOT folded, while genuinely-safe duplicates are
-# still folded -> keeps almost all the size/locality benefit, restores correctness.
-_icf_safe() { printf '%s' "${1//-Wl,--icf=all/-Wl,--icf=safe}"; }
 
-# The abseil-safe link flags:
-#   * minus -Bsymbolic-functions (breaks weak-symbol interposition; see above),
-#   * --icf=all downgraded to --icf=safe (fixes symbolize split-text-sections).
-_absl_ldflags() { _icf_safe "$(_strip_bsymbolic "${LDFLAGS:-}")"; }
+_setup_toolchain() {
+  local _kind="$1"
+  local _cand _ar_name _nm_name _ranlib_name _cc_base
+  export CC="${CC:-cc}"
+  export CXX="${CXX:-c++}"
 
-# ---------------------------------------------------------------------------
-# Optional, SAFE BOLT post-link optimization of the shared libraries.
-#
-# Disabled by default (set ABSL_BOLT=1 to enable). Rationale: abseil produces
-# ~90 SMALL shared objects (the largest, libabsl_strings.so, is ~180 KB; most
-# are 6-30 KB). BOLT's wins come from I-cache/branch layout on LARGE binaries;
-# on libs this small the measured benefit is marginal (a real run here reordered
-# 2 functions / 212 hot bytes on libabsl_strings) while the machinery adds build
-# time and a real miscompilation surface. So BOLT is provided, correct, and
-# self-validating -- but opt-in. When enabled it is hardened the same way as the
-# mold-git pipeline:
-#   * every BOLT flag/value is capability-probed (so e.g. --icf=safe vs --icf=1
-#     version differences can never hard-fail the build),
-#   * the profile is gathered by running the REAL ctest suite against the
-#     instrumented libraries (LD_LIBRARY_PATH), shards merged tolerantly,
-#   * EACH optimized .so is self-tested (loaded + a symbol resolved) and only
-#     kept if it validates; otherwise the original .so is retained.
-# Requires -Wl,--emit-relocs on the final build (added below) -- without it
-# BOLT cannot reorder functions in a .so (verified: "function reordering only
-# works when relocations are enabled").
-# ---------------------------------------------------------------------------
-_bolt_enabled() { [[ "${ABSL_BOLT:-1}" == 1 ]]; }
+  case "$_kind" in
+    clang)
+      command -v llvm-ar      >/dev/null 2>&1 && export AR="$(command -v llvm-ar)"
+      command -v llvm-nm      >/dev/null 2>&1 && export NM="$(command -v llvm-nm)"
+      command -v llvm-ranlib  >/dev/null 2>&1 && export RANLIB="$(command -v llvm-ranlib)"
+      command -v llvm-strip   >/dev/null 2>&1 && export STRIP="$(command -v llvm-strip)"
+      command -v llvm-objcopy >/dev/null 2>&1 && export OBJCOPY="$(command -v llvm-objcopy)"
+      command -v llvm-objdump >/dev/null 2>&1 && export OBJDUMP="$(command -v llvm-objdump)"
+      command -v llvm-readelf >/dev/null 2>&1 && export READELF="$(command -v llvm-readelf)"
+      if [[ " ${LDFLAGS:-} " != *" -fuse-ld="* ]] && command -v ld.lld >/dev/null 2>&1; then
+        export LDFLAGS="${LDFLAGS:+${LDFLAGS} }-fuse-ld=lld"
+      fi
+      ;;
+    gcc)
+      _cc_base="$(basename "${CC%% *}")"
+      case "$_cc_base" in
+        gcc-*)
+          _ar_name="${_cc_base/gcc/gcc-ar}"
+          _nm_name="${_cc_base/gcc/gcc-nm}"
+          _ranlib_name="${_cc_base/gcc/gcc-ranlib}"
+          ;;
+        *)
+          _ar_name=gcc-ar
+          _nm_name=gcc-nm
+          _ranlib_name=gcc-ranlib
+          ;;
+      esac
+      for _cand in "$_ar_name" gcc-ar; do
+        command -v "$_cand" >/dev/null 2>&1 && { export AR="$(command -v "$_cand")"; break; }
+      done
+      for _cand in "$_nm_name" gcc-nm; do
+        command -v "$_cand" >/dev/null 2>&1 && { export NM="$(command -v "$_cand")"; break; }
+      done
+      for _cand in "$_ranlib_name" gcc-ranlib; do
+        command -v "$_cand" >/dev/null 2>&1 && { export RANLIB="$(command -v "$_cand")"; break; }
+      done
+      ;;
+  esac
+}
 
-# Resolve the BOLT toolchain (allow override; fall back to PATH).
-_bolt_tool() { command -v "${1}" 2>/dev/null || command -v "llvm-${1}" 2>/dev/null || true; }
+_sanitize_cxxflags() {
+  local _kind="$1" _in="$2"
+  local -a _toks _out=()
+  read -r -a _toks <<< "$_in"
+  local _i=0 _n="${#_toks[@]}" _t _nxt
 
-# Self-test a single optimized .so: it must be a valid ELF shared object that
-# the dynamic loader can open and whose symbols resolve. We dlopen it from a
-# tiny probe; if anything fails, the caller keeps the original .so.
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+    if [[ "$_kind" == clang && "$_t" == "-mllvm" ]]; then
+      case "$_nxt" in
+        -polly*|-enable-dfa-jump-thread*|-enable-gvn-hoist*|-adce-remove-loops*|\
+        -enable-loop-flatten*|-enable-unroll-and-jam*|-enable-loop-distribute*|\
+        -unroll-runtime-multi-exit*|-aggressive-ext-opt*)
+          _i=$(( _i + 2 ))
+          continue
+          ;;
+      esac
+    fi
+    case "$_t" in
+      -fopenmp|-fopenmp-version=*|-fmerge-all-constants)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+    esac
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  if [[ "$_kind" == clang ]]; then
+    _out+=(-mllvm -enable-dfa-jump-thread=false)
+  fi
+
+  printf '%s' "${_out[*]}"
+}
+
+# Token-level sanitizer: removes -Bsymbolic-functions (standalone, bare, and
+# inside comma-joined -Wl, lists), downgrades --icf=all -> --icf=safe, and
+# strips mimalloc whole-archive, forced host libs, OpenMP, Polly, and known-
+# buggy/experimental LLVM passes.
+_sanitize_ldflags() {
+  local _kind="$1" _in="$2"
+  local -a _toks _out=() _parts=()
+  read -r -a _toks <<< "$_in"
+  local _i=0 _j _n="${#_toks[@]}" _t _nxt _has_mimalloc _list _part _new_list
+
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+
+    if [[ "$_t" == "-Wl,--push-state" ]]; then
+      _j=$(( _i + 1 ))
+      _has_mimalloc=0
+      while (( _j < _n )) && [[ "${_toks[_j]}" != "-Wl,--pop-state" ]]; do
+        [[ "${_toks[_j]}" == "-lmimalloc" ]] && _has_mimalloc=1
+        _j=$(( _j + 1 ))
+      done
+      if (( _j < _n && _has_mimalloc )); then
+        _i=$(( _j + 1 ))
+        continue
+      fi
+    fi
+
+    if [[ "$_kind" == clang && "$_t" == "-Wl,-mllvm" ]]; then
+      case "$_nxt" in
+        -Wl,-polly*|-Wl,-enable-dfa-jump-thread*|-Wl,-enable-gvn-hoist*|-Wl,-adce-remove-loops*|\
+        -Wl,-enable-loop-flatten*|-Wl,-enable-unroll-and-jam*|-Wl,-enable-loop-distribute*|\
+        -Wl,-unroll-runtime-multi-exit*|-Wl,-aggressive-ext-opt*)
+          _i=$(( _i + 2 ))
+          continue
+          ;;
+      esac
+    fi
+
+    if [[ "$_t" == -Wl,* ]]; then
+      _list="${_t#-Wl,}"
+      _new_list=""
+      IFS=',' read -r -a _parts <<< "$_list"
+      for _part in "${_parts[@]}"; do
+        case "$_part" in
+          -Bsymbolic-functions|"")
+            ;;
+          --icf=all)
+            _new_list+="${_new_list:+,}--icf=safe"
+            ;;
+          *)
+            _new_list+="${_new_list:+,}${_part}"
+            ;;
+        esac
+      done
+      [[ -n "$_new_list" ]] && _out+=("-Wl,${_new_list}")
+      _i=$(( _i + 1 ))
+      continue
+    fi
+
+    case "$_t" in
+      -Bsymbolic-functions|-lmimalloc|-lpthread|-lstdc++|-lm|-ldl|-fopenmp|-fopenmp-version=*|-fmerge-all-constants)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+    esac
+
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  if [[ "$_kind" == clang && " ${_out[*]} " == *" -fuse-ld=lld "* ]]; then
+    _out+=(-Wl,-mllvm -Wl,-enable-dfa-jump-thread=false)
+  fi
+
+  printf '%s' "${_out[*]}"
+}
+
+_cc_supports_flag() {
+  local _flag="$1" _ldflags="${2:-}" _tdir _rc
+  local -a _cc_cmd=(${CC:-cc})
+  _tdir="$(mktemp -d "${srcdir:-.}/.absl-check.XXXXXX")"
+  printf 'int main(void){return 0;}\n' > "$_tdir/x.c"
+  "${_cc_cmd[@]}" "$_tdir/x.c" -o "$_tdir/x" $_ldflags "$_flag" >/dev/null 2>&1
+  _rc=$?
+  rm -rf "$_tdir"
+  return $_rc
+}
+
+_merge_profraw_dir() {
+  local _out="$1" _in_dir="$2"
+  shift 2
+
+  shopt -s nullglob
+  local -a _files=("$_in_dir"/*.profraw)
+  shopt -u nullglob
+  (( ${#_files[@]} > 0 )) || return 1
+
+  llvm-profdata merge \
+    -num-threads="$(nproc)" \
+    --failure-mode=all \
+    -sparse \
+    -output="$_out" \
+    "$@" \
+    "${_files[@]}"
+
+  [[ -s "$_out" ]]
+}
+
+# Realistic hot-path trainer covering the APIs hammered by protobuf, grpc,
+# re2, chromium, electron, and webrtc (abseil 20260817.0 non-deprecated APIs).
+_write_absl_trainer() {
+  cat > "$1" <<'EOF'
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
+#include "absl/container/inlined_vector.h"
+#include "absl/crc/crc32c.h"
+#include "absl/hash/hash.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/ascii.h"
+#include "absl/strings/cord.h"
+#include "absl/strings/escaping.h"
+#include "absl/strings/numbers.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_format.h"
+#include "absl/strings/str_join.h"
+#include "absl/strings/str_split.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+static volatile uint64_t g_sink = 0;
+
+static void train_swisstables() {
+  absl::flat_hash_map<int64_t, uint64_t> imap;
+  absl::flat_hash_map<std::string, int> smap;
+  absl::flat_hash_set<uint64_t> iset;
+  imap.reserve(1024);
+
+  for (int r = 0; r < 6; ++r) {
+    for (int64_t i = 0; i < 12000; ++i) {
+      int64_t k = (i * 2654435761LL + r * 17) & 0xFFFF;
+      imap[k] = static_cast<uint64_t>(i);
+      iset.insert(static_cast<uint64_t>(k));
+      if ((i & 3) == 0) {
+        auto it = imap.find(k ^ 0x5555);
+        if (it != imap.end()) g_sink ^= it->second;
+      }
+      if ((i & 7) == 0) imap.erase(k - 3);
+    }
+    for (const auto& kv : imap) g_sink ^= kv.second;
+    imap.clear();
+    iset.clear();
+  }
+
+  for (int i = 0; i < 15000; ++i) {
+    std::string k = absl::StrCat("key_", i & 2047, "_v", i & 7);
+    smap[k] = i;
+    auto it = smap.find(k);
+    if (it != smap.end()) g_sink ^= static_cast<uint64_t>(it->second);
+    if ((i & 15) == 0) smap.erase(k);
+  }
+  g_sink ^= static_cast<uint64_t>(absl::HashOf(smap.size(), 42u, std::string_view("abseil")));
+}
+
+static void train_strings_cord_crc() {
+  absl::Cord cord;
+  std::string payload = "alpha,beta,gamma,delta,epsilon,zeta,eta,theta";
+  absl::InlinedVector<uint64_t, 16> iv;
+
+  for (int i = 0; i < 6000; ++i) {
+    std::string s = absl::StrCat("item=", i, ",ts=", i * 13, ",name=", payload);
+    absl::StrAppend(&s, "|", absl::StrFormat("%08x:%d:%.2f", i, i & 255, i * 0.25));
+    std::vector<std::string_view> parts = absl::StrSplit(s, ',');
+    std::string joined = absl::StrJoin(parts, ";");
+
+    int iv_val = 0;
+    double dv = 0.0;
+    absl::SimpleAtoi("123456789", &iv_val);
+    absl::SimpleAtod("3.1415926535", &dv);
+    absl::AsciiStrToLower(&joined);
+    absl::AsciiStrToUpper(&joined);
+
+    std::string esc = absl::CEscape(joined);
+    std::string b64, dec;
+    absl::Base64Escape(joined, &b64);
+    absl::Base64Unescape(b64, &dec);
+
+    auto c = absl::ComputeCrc32c(esc);
+    c = absl::ExtendCrc32c(c, dec);
+
+    cord.Append(dec);
+    if (cord.size() > 65536) cord.Clear();
+
+    iv.push_back(static_cast<uint64_t>(c) ^ static_cast<uint64_t>(iv_val));
+    if (iv.size() > 32) iv.clear();
+
+    absl::StatusOr<int> ok(iv_val);
+    absl::StatusOr<int> err = absl::InvalidArgumentError("err");
+    if (ok.ok() && !err.ok()) g_sink ^= static_cast<uint64_t>(*ok) ^ static_cast<uint64_t>(dv);
+  }
+}
+
+static void train_sync_and_time() {
+  absl::Mutex mu;
+  absl::Notification started;
+  uint64_t counter = 0;
+  std::vector<std::thread> workers;
+
+  for (int t = 0; t < 4; ++t) {
+    workers.emplace_back([&]() {
+      started.WaitForNotification();
+      for (int i = 0; i < 20000; ++i) {
+        absl::MutexLock lock(mu);
+        counter += static_cast<uint64_t>(i & 7) + 1u;
+      }
+    });
+  }
+  started.Notify();
+  for (auto& w : workers) w.join();
+  g_sink ^= counter;
+
+  absl::TimeZone tz;
+  if (!absl::LoadTimeZone("Europe/Berlin", &tz)) tz = absl::UTCTimeZone();
+  for (int i = 0; i < 4000; ++i) {
+    absl::Time now = absl::Now() + absl::Milliseconds(i);
+    std::string fmt = absl::FormatTime(absl::RFC3339_full, now, tz);
+    absl::Time parsed;
+    std::string err;
+    if (absl::ParseTime(absl::RFC3339_full, fmt, &parsed, &err))
+      g_sink ^= static_cast<uint64_t>(absl::ToUnixNanos(parsed));
+  }
+}
+
+int main() {
+  train_swisstables();
+  train_strings_cord_crc();
+  train_sync_and_time();
+  return 0;
+}
+EOF
+}
+
+_run_pgo_workload() {
+  local _bdir="$1"
+  local _label="$2"
+  local _llvm_prof="${3:-}"
+  local _trainer_ld="${4:-}"
+  local _src="$srcdir/absl-pgo-trainer.cc"
+  local _bin="$srcdir/absl-pgo-trainer"
+  local _log="$srcdir/absl-trainer-build.log"
+  local -a _cxx_cmd=(${CXX:-c++})
+  local -a _ldirs=() _libs=() _ld_extra=()
+  local _rpath="" _d _so _test_rc=0
+
+  [[ " $_trainer_ld " == *" -fuse-ld=lld "* ]] && _ld_extra+=(-fuse-ld=lld)
+
+  (
+    [[ -n "$_llvm_prof" ]] && export LLVM_PROFILE_FILE="$_llvm_prof"
+
+    msg2 "PGO training (${_label}): running ctest in ${_bdir}"
+    ctest --test-dir "$_bdir" --output-on-failure -j"$(nproc)" || _test_rc=$?
+
+    if (( _test_rc != 0 )) && [[ "$_label" == "CS-PGO" ]]; then
+      warning "CS-PGO ctest failed (rc=${_test_rc}); aborting CS-PGO training to avoid poisoning Stage 3"
+      exit "$_test_rc"
+    fi
+
+    # Collect non-test/non-mock shared libs dynamically (no hardcoded internal names)
+    while IFS= read -r _d; do
+      _ldirs+=("-L$_d" "-Wl,-rpath,$_d" "-Wl,-rpath-link,$_d")
+      _rpath+="${_rpath:+:}$_d"
+    done < <(find "$_bdir" -type f -name 'libabsl_*.so.*' -printf '%h\n' 2>/dev/null | sort -u)
+
+    while IFS= read -r _so; do
+      _libs+=("$_so")
+    done < <(find "$_bdir" -type f -name 'libabsl_*.so.*' \
+              ! -name '*test*' ! -name '*mock*' ! -name '*gmock*' ! -name '*gtest*' \
+              2>/dev/null | sort -u)
+
+    if (( ${#_libs[@]} )); then
+      _write_absl_trainer "$_src"
+      if "${_cxx_cmd[@]}" -O2 -std=c++17 -I"$srcdir/$pkgname-$pkgver" "$_src" \
+           "${_ld_extra[@]}" "${_ldirs[@]}" \
+           -Wl,--allow-shlib-undefined -Wl,--as-needed \
+           -Wl,--start-group "${_libs[@]}" -Wl,--end-group \
+           -pthread -o "$_bin" 2>"$_log"; then
+        msg2 "PGO training (${_label}): running custom Abseil trainer"
+        LD_LIBRARY_PATH="${_rpath}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+          timeout --kill-after=5 120 "$_bin" || true
+      else
+        warning "Failed to build custom Abseil trainer (see ${_log}); relying on ctest profile"
+        head -n 10 "$_log" >&2 || true
+      fi
+      rm -f "$_bin" "$_src"
+    fi
+
+    exit "$_test_rc"
+  )
+}
+
 _bolt_selftest_so() {
   local so="$1" t
+  local -a _cc_cmd=(${CC:-cc})
   t="$(mktemp -d)" || return 1
   cat > "$t/probe.c" <<'EOF'
 #include <dlfcn.h>
@@ -125,233 +450,294 @@ int main(int argc, char** argv) {
   return 0;
 }
 EOF
-  local cc; cc="$(command -v clang || command -v gcc)"
-  "$cc" "$t/probe.c" -o "$t/probe" -ldl 2>/dev/null || { rm -rf "$t"; return 1; }
-  # RTLD_NOW forces immediate symbol binding -> catches BOLT relocation breakage.
+  "${_cc_cmd[@]}" "$t/probe.c" -o "$t/probe" -ldl 2>/dev/null || { rm -rf "$t"; return 1; }
   LD_LIBRARY_PATH="$(dirname "$so"):${LD_LIBRARY_PATH:-}" "$t/probe" "$so" >/dev/null 2>&1
   local rc=$?
   rm -rf "$t"
   return "$rc"
 }
 
-# The whole safe BOLT pipeline for abseil's shared libraries.
 _bolt_optimize_libs() {
   local _bolt _merge
-  _bolt="$(_bolt_tool bolt)"; _merge="$(_bolt_tool merge-fdata)"
+  _bolt="$(_bolt_tool bolt)"
+  _merge="$(_bolt_tool merge-fdata)"
   if [[ -z "$_bolt" || -z "$_merge" ]]; then
-    warning "BOLT: llvm-bolt/merge-fdata not found; skipping BOLT (libraries unchanged)."
+    warning "BOLT: llvm-bolt/merge-fdata not found; skipping BOLT."
     return 0
   fi
-  msg2 "=== BOLT: optimizing abseil shared libraries (safe, validated) ==="
+  msg2 "=== BOLT: optimizing abseil shared libraries (opt-in, validated) ==="
 
   local _bdir="$srcdir/build"
   local _profdir="$srcdir/bolt-profiles"
   local _instdir="$srcdir/bolt-inst-libs"
-  rm -rf "$_profdir" "$_instdir"; mkdir -p "$_profdir" "$_instdir"
+  local _origdir="$srcdir/bolt-orig-libs"
+  rm -rf "$_profdir" "$_instdir" "$_origdir"
+  mkdir -p "$_profdir" "$_instdir" "$_origdir"
 
-  # Collect the real (versioned) .so files, excluding symlinks.
   local -a _libs=()
-  local f
+  local f _so base
   while IFS= read -r -d '' f; do _libs+=("$f"); done \
     < <(find "$_bdir" -type f -name '*.so.*' -print0 2>/dev/null)
-  if (( ${#_libs[@]} == 0 )); then
-    warning "BOLT: no shared libraries found; skipping."
-    return 0
-  fi
-  msg2 "  -> ${#_libs[@]} shared libraries to consider."
+  (( ${#_libs[@]} )) || { warning "BOLT: no shared libraries found."; return 0; }
 
-  # ---- capability-probe the BOLT flag set (version-robust) ----------------
-  local _bhelp; _bhelp="$("$_bolt" --help 2>&1; "$_bolt" --help-hidden 2>&1)"
-  _bhas() { printf '%s\n' "$_bhelp" | grep -q -- "$1"; }
+  local _bhelp
+  _bhelp="$("$_bolt" --help 2>&1; "$_bolt" --help-hidden 2>&1)"
+  _bhas() { printf '%s\n' "$_bhelp" | grep -qF -- "$1"; }
   _bhas_val() {
     printf '%s\n' "$_bhelp" | awk -v fl="$1" -v vl="$2" '
-      $0 ~ ("^[[:space:]]*"fl"=")          { grab=1; next }
-      grab && $0 ~ /^[[:space:]]*--[a-z]/  { grab=0 }
+      $0 ~ ("^[[:space:]]*"fl"=") { grab=1; next }
+      grab && $0 ~ /^[[:space:]]*--[a-z]/ { grab=0 }
       grab && $0 ~ ("^[[:space:]]*="vl"([[:space:]]|$)") { ok=1 }
       END { exit(ok?0:1) }'
   }
-  local -a _opt=( --dyno-stats )
-  _bhas -- '--eliminate-unreachable' && _opt+=( --eliminate-unreachable )
-  _bhas -- '--reorder-blocks'        && _opt+=( --reorder-blocks=ext-tsp )
-  _bhas -- '--reorder-functions'     && _opt+=( --reorder-functions=cdsort )
-  _bhas -- '--split-functions'       && _opt+=( --split-functions )
-  _bhas_val '--split-strategy' 'cdsplit' && _opt+=( --split-strategy=cdsplit )
-  _bhas -- '--split-all-cold'        && _opt+=( --split-all-cold )
-  _bhas -- '--split-eh'              && _opt+=( --split-eh )
-  _bhas -- '--infer-stale-profile'   && _opt+=( --infer-stale-profile=1 )
-  # icf: prefer the correctness-safe value, fall back across versions.
-  if   _bhas_val '--icf' 'safe'; then _opt+=( --icf=safe )
-  elif _bhas_val '--icf' 'all';  then _opt+=( --icf=all )
-  elif _bhas -- '--icf';         then _opt+=( --icf=1 )
-  fi
+
+  local -a _opt=(--dyno-stats)
+  _bhas '--eliminate-unreachable'        && _opt+=(--eliminate-unreachable)
+  _bhas '--reorder-blocks'               && _opt+=(--reorder-blocks=ext-tsp)
+  _bhas '--reorder-functions'            && _opt+=(--reorder-functions=cdsort)
+  _bhas '--split-functions'              && _opt+=(--split-functions)
+  _bhas_val '--split-strategy' 'cdsplit' && _opt+=(--split-strategy=cdsplit)
+  _bhas '--split-all-cold'               && _opt+=(--split-all-cold)
+  _bhas '--split-eh'                     && _opt+=(--split-eh)
+  _bhas '--infer-stale-profile'          && _opt+=(--infer-stale-profile=1)
+  # Only use address-significance-safe ICF (never --icf=all, breaks symbolize_test).
+  _bhas_val '--icf' 'safe'               && _opt+=(--icf=safe)
   msg2 "  -> BOLT flags: ${_opt[*]}"
 
-  # ---- Stage A: instrument each .so into bolt-inst-libs/ -------------------
-  # Keep the SAME basename so the loader picks the instrumented copy first.
-  local _so base instok=0
+  local instok=0
   for _so in "${_libs[@]}"; do
     base="$(basename "$_so")"
+    cp -f "$_so" "$_origdir/$base"
     if "$_bolt" "$_so" --instrument \
          --instrumentation-file="$_profdir/${base}.fdata" \
          --instrumentation-file-append-pid \
          -o "$_instdir/$base" 2>/dev/null; then
-      # provide the unversioned symlink the SONAME refers to
       ln -sf "$base" "$_instdir/$(printf '%s' "$base" | sed -E 's/\.so\..*/.so/')" 2>/dev/null || true
-      instok=$((instok+1))
+      instok=$((instok + 1))
     fi
   done
-  msg2 "  -> instrumented $instok/${#_libs[@]} libraries."
-  if (( instok == 0 )); then warning "BOLT: instrumentation produced nothing; skipping."; return 0; fi
+  (( instok > 0 )) || { warning "BOLT: instrumentation produced nothing."; return 0; }
 
-  # ---- Stage B: run the real test suite against the instrumented libs ------
-  # LD_LIBRARY_PATH puts the instrumented copies first; the test binaries (built
-  # in Stage above against the originals, same SONAME) load them, exercising and
-  # profiling the library code paths.
-  msg2 "  -> collecting BOLT profile via ctest against instrumented libs..."
-  ( cd "$_bdir" && LD_LIBRARY_PATH="$_instdir:${LD_LIBRARY_PATH:-}" ctest --output-on-failure ) \
-    >/dev/null 2>&1 || true
+  msg2 "  -> collecting BOLT profile via ctest against $instok instrumented libraries..."
+  (
+    LD_LIBRARY_PATH="$_instdir:${LD_LIBRARY_PATH:-}" \
+      ctest --test-dir "$_bdir" -j"$(nproc)" --output-on-failure >/dev/null 2>&1 || true
+  )
 
-  # ---- Stage C: per-lib merge + optimize + self-test ----------------------
-  local kept=0 fellback=0 nodata=0
+  local kept=0 fellback=0 nodata=0 s
   for _so in "${_libs[@]}"; do
     base="$(basename "$_so")"
-    local -a _shards=()
+    local -a _shards=() _good=()
     while IFS= read -r -d '' f; do _shards+=("$f"); done \
       < <(find "$_profdir" -maxdepth 1 -type f -name "${base}.fdata*" -print0 2>/dev/null)
-    if (( ${#_shards[@]} == 0 )); then nodata=$((nodata+1)); continue; fi
+    if (( ! ${#_shards[@]} )); then nodata=$((nodata + 1)); continue; fi
 
-    # Validate + merge shards tolerantly (a corrupt/empty shard must not abort).
-    local -a _good=()
-    local s
     for s in "${_shards[@]}"; do
       [[ -s "$s" ]] && "$_merge" "$s" -o /dev/null >/dev/null 2>&1 && _good+=("$s")
     done
-    (( ${#_good[@]} == 0 )) && { nodata=$((nodata+1)); continue; }
+    (( ${#_good[@]} )) || { nodata=$((nodata + 1)); continue; }
     "$_merge" "${_good[@]}" -o "$_profdir/${base}.merged" >/dev/null 2>&1 \
-      || { nodata=$((nodata+1)); continue; }
+      || { nodata=$((nodata + 1)); continue; }
 
-    # Optimize, then self-test; only replace the real .so on success.
     if "$_bolt" "$_so" --data="$_profdir/${base}.merged" "${_opt[@]}" \
          -o "$_profdir/${base}.bolt" 2>/dev/null \
        && _bolt_selftest_so "$_profdir/${base}.bolt"; then
-      cp -f "$_profdir/${base}.bolt" "$_so"
-      kept=$((kept+1))
+      install -m755 "$_profdir/${base}.bolt" "$_so"
+      kept=$((kept + 1))
     else
-      fellback=$((fellback+1))
+      fellback=$((fellback + 1))
     fi
   done
 
-  msg2 "  -> BOLT summary: $kept optimized+validated, $fellback fell back to original, $nodata had no profile."
-  rm -rf "$_instdir" "$_profdir"
+  if (( kept > 0 )); then
+    if ! ctest --test-dir "$_bdir" -j"$(nproc)" --output-on-failure >/dev/null 2>&1; then
+      warning "BOLT: post-BOLT ctest failed; rolling back all libraries to PGO originals."
+      for _so in "${_libs[@]}"; do
+        base="$(basename "$_so")"
+        [[ -f "$_origdir/$base" ]] && cp -f "$_origdir/$base" "$_so"
+      done
+      kept=0
+    fi
+  fi
+
+  msg2 "  -> BOLT summary: $kept optimized+validated, $fellback fell back, $nodata had no profile."
+  rm -rf "$_instdir" "$_profdir" "$_origdir"
 }
 
 prepare() {
   cd "$srcdir/$pkgname-$pkgver"
-  patch -p1 -i ../scoped-mock-log.patch # Install target needed by protobuf
+  if patch -p1 -Rsf --dry-run -i ../scoped-mock-log.patch >/dev/null 2>&1; then
+    msg2 "Patch scoped-mock-log.patch already applied, skipping"
+  else
+    patch -p1 -i ../scoped-mock-log.patch # Install target needed by protobuf
+  fi
 }
 
 build() {
-  # abseil-safe linker flags: the maintainer's LDFLAGS minus -Bsymbolic-functions
-  # (which breaks abseil's weak-symbol interposition; see top-of-file rationale).
-  # We set CMAKE_*_LINKER_FLAGS explicitly so CMake's import of the LDFLAGS env
-  # var cannot silently reintroduce -Bsymbolic-functions into the link.
-  local _ld; _ld="$(_absl_ldflags)"
+  local _cc_kind
+  _cc_kind="$(_detect_cc_kind)"
+  _setup_toolchain "$_cc_kind"
+  msg2 "Detected compiler family: ${_cc_kind} (CC=${CC})"
+
+  local _orig_cxxflags _ld
+  _orig_cxxflags="${CPPFLAGS:+${CPPFLAGS} }$(_sanitize_cxxflags "$_cc_kind" "${CXXFLAGS:-}") ${_frame_pointer_flags}"
+  _ld="$(_sanitize_ldflags "$_cc_kind" "${LDFLAGS:-}")"
+
   if [[ " ${LDFLAGS:-} " == *Bsymbolic-functions* ]]; then
-    msg2 "abseil: stripped -Bsymbolic-functions from the link (preserves weak-symbol interposition; fixes stacktrace_test)."
+    msg2 "abseil: stripped -Bsymbolic-functions (preserves weak-symbol interposition; fixes stacktrace_test)."
   fi
 
-  # First build - standard PGO instrumentation
-  cmake -S "$srcdir/$pkgname-$pkgver" -B build-pgo-standard \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_CXX_COMPILER=clang++ \
-    -DCMAKE_CXX_FLAGS="${CXXFLAGS} ${_common_instrument_flags} -fprofile-generate=$srcdir/pgo-profiles/standard" \
-    -DCMAKE_EXE_LINKER_FLAGS="${_ld}" \
-    -DCMAKE_SHARED_LINKER_FLAGS="${_ld}" \
-    -DCMAKE_MODULE_LINKER_FLAGS="${_ld}" \
-    -DCMAKE_INSTALL_PREFIX=/usr \
-    -DCMAKE_CXX_STANDARD=17 \
-    -DBUILD_SHARED_LIBS=ON \
-    -DABSL_BUILD_TEST_HELPERS=ON \
-    -DABSL_USE_EXTERNAL_GOOGLETEST=ON \
-    -DABSL_FIND_GOOGLETEST=ON \
+  local _pgo_dir="$srcdir/pgo-profiles"
+  rm -rf "$_pgo_dir" "$srcdir/bolt-profiles" "$srcdir/bolt-inst-libs" "$srcdir/bolt-orig-libs" \
+         "$srcdir/absl-trainer-build.log" build-pgo-standard build-pgo-cs build
+  mkdir -p "$_pgo_dir"
+
+  # Abseil is a C++-only CMake project; omit CMAKE_C_FLAGS* to avoid unused-cli warnings.
+  local -a _cm_common=(
+    -DCMAKE_BUILD_TYPE=Release
+    -DCMAKE_CXX_FLAGS_RELEASE="-DNDEBUG"
+    -DCMAKE_INSTALL_PREFIX=/usr
+    -DCMAKE_CXX_STANDARD=17
+    -DABSL_PROPAGATE_CXX_STD=ON
+    -DBUILD_SHARED_LIBS=ON
+    -DABSL_BUILD_TEST_HELPERS=ON
+    -DABSL_USE_EXTERNAL_GOOGLETEST=ON
+    -DABSL_FIND_GOOGLETEST=ON
     -DABSL_BUILD_TESTING=ON
-  cmake --build build-pgo-standard
+  )
+  [[ -x "${AR:-}" ]]     && _cm_common+=(-DCMAKE_AR="$AR")
+  [[ -x "${NM:-}" ]]     && _cm_common+=(-DCMAKE_NM="$NM")
+  [[ -x "${RANLIB:-}" ]] && _cm_common+=(-DCMAKE_RANLIB="$RANLIB")
 
-  # Run tests to generate profile data
-  cd build-pgo-standard
-  ctest
-  cd ..
+  case "$_cc_kind" in
+    clang)
+      if ! command -v llvm-profdata >/dev/null 2>&1; then
+        warning "llvm-profdata not found; building without PGO"
+        cmake -S "$srcdir/$pkgname-$pkgver" -B build -G Ninja "${_cm_common[@]}" \
+          -DCMAKE_CXX_FLAGS="$_orig_cxxflags" \
+          -DCMAKE_EXE_LINKER_FLAGS="$_ld" \
+          -DCMAKE_SHARED_LINKER_FLAGS="$_ld" \
+          -DCMAKE_MODULE_LINKER_FLAGS="$_ld"
+        cmake --build build
+        return 0
+      fi
 
-  # Merge standard profile data
-  llvm-profdata merge -output="$srcdir/pgo-profiles/standard.profdata" "$srcdir/pgo-profiles/standard"/*.profraw
+      local _std_raw="$_pgo_dir/standard"
+      local _cs_raw="$_pgo_dir/context-sensitive"
+      local _std_data="$_pgo_dir/standard.profdata"
+      local _combined="$_pgo_dir/combined.profdata"
+      local _use_prof=""
+      local _vp_flags="-mllvm -vp-counters-per-site=16 -mllvm -runtime-counter-relocation -mllvm -enable-value-profiling -fprofile-update=atomic"
+      local _silence_cf="-Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -Wno-backend-plugin -mllvm -no-pgo-warn-mismatch=true -mllvm -pgo-warn-missing-function=false"
+      local _silence_lf=""
+      [[ " $_ld " == *" -fuse-ld=lld "* ]] && _silence_lf="-Wl,--no-lto-pgo-warn-mismatch"
+      local _bolt_lf=""
+      _bolt_enabled && _bolt_lf="-Wl,--emit-relocs"
 
-  # Second build - context-sensitive PGO instrumentation
-  cmake -S "$srcdir/$pkgname-$pkgver" -B build-pgo-cs \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_CXX_COMPILER=clang++ \
-    -DCMAKE_CXX_FLAGS="${CXXFLAGS} ${_common_instrument_flags} -fprofile-use=$srcdir/pgo-profiles/standard.profdata -fcs-profile-generate=$srcdir/pgo-profiles/context-sensitive" \
-    -DCMAKE_EXE_LINKER_FLAGS="${_ld}" \
-    -DCMAKE_SHARED_LINKER_FLAGS="${_ld}" \
-    -DCMAKE_MODULE_LINKER_FLAGS="${_ld}" \
-    -DCMAKE_INSTALL_PREFIX=/usr \
-    -DCMAKE_CXX_STANDARD=17 \
-    -DBUILD_SHARED_LIBS=ON \
-    -DABSL_BUILD_TEST_HELPERS=ON \
-    -DABSL_USE_EXTERNAL_GOOGLETEST=ON \
-    -DABSL_FIND_GOOGLETEST=ON \
-    -DABSL_BUILD_TESTING=ON
-  cmake --build build-pgo-cs
+      mkdir -p "$_std_raw" "$_cs_raw"
 
-  # Run tests again to generate context-sensitive profile data
-  cd build-pgo-cs
-  ctest
-  cd ..
+      msg2 "LLVM PGO Stage 1/3: IR instrumentation"
+      cmake -S "$srcdir/$pkgname-$pkgver" -B build-pgo-standard -G Ninja "${_cm_common[@]}" \
+        -DCMAKE_CXX_FLAGS="$_orig_cxxflags $_vp_flags -fprofile-generate=$_std_raw" \
+        -DCMAKE_EXE_LINKER_FLAGS="$_ld -fprofile-generate=$_std_raw" \
+        -DCMAKE_SHARED_LINKER_FLAGS="$_ld -fprofile-generate=$_std_raw" \
+        -DCMAKE_MODULE_LINKER_FLAGS="$_ld -fprofile-generate=$_std_raw"
+      cmake --build build-pgo-standard
+      _run_pgo_workload "$PWD/build-pgo-standard" "IR-PGO" "$_std_raw/%16m.profraw" "$_ld" \
+        || warning "Stage 1 ctest returned non-zero; continuing with collected profile"
 
-  # Merge both profile data sets
-  llvm-profdata merge -output="$srcdir/pgo-profiles/combined.profdata" "$srcdir/pgo-profiles/standard.profdata" "$srcdir/pgo-profiles/context-sensitive"/*.profraw
+      _merge_profraw_dir "$_std_data" "$_std_raw" || {
+        error "No Stage 1 .profraw files produced."
+        return 1
+      }
+      _use_prof="$_std_data"
 
-  # Final build with combined profile data.
-  #   * ${_ld}: LDFLAGS minus -Bsymbolic-functions (the actual fix).
-  #   * ${_frame_pointer_flags}: secondary hardening for the x86 unwinder.
-  #   * When BOLT is enabled, add -Wl,--emit-relocs to the SHARED-library link so
-  #     BOLT can rewrite/reorder functions in the .so (required; verified).
-  local _bolt_link_flags=""
-  if _bolt_enabled; then
-    _bolt_link_flags="-Wl,--emit-relocs"
-  fi
+      if _cc_supports_flag "-fcs-profile-generate=$_cs_raw" "$_ld"; then
+        msg2 "LLVM PGO Stage 2/3: CS-PGO instrumentation"
+        cmake -S "$srcdir/$pkgname-$pkgver" -B build-pgo-cs -G Ninja "${_cm_common[@]}" \
+          -DCMAKE_CXX_FLAGS="$_orig_cxxflags $_vp_flags -fprofile-use=$_std_data -fcs-profile-generate=$_cs_raw $_silence_cf" \
+          -DCMAKE_EXE_LINKER_FLAGS="$_ld -fprofile-use=$_std_data -fcs-profile-generate=$_cs_raw${_silence_lf:+ $_silence_lf}" \
+          -DCMAKE_SHARED_LINKER_FLAGS="$_ld -fprofile-use=$_std_data -fcs-profile-generate=$_cs_raw${_silence_lf:+ $_silence_lf}" \
+          -DCMAKE_MODULE_LINKER_FLAGS="$_ld -fprofile-use=$_std_data -fcs-profile-generate=$_cs_raw${_silence_lf:+ $_silence_lf}"
+        cmake --build build-pgo-cs
 
-  cmake -S "$srcdir/$pkgname-$pkgver" -B build \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_CXX_COMPILER=clang++ \
-    -DCMAKE_CXX_FLAGS="${CXXFLAGS} ${_frame_pointer_flags} -DNDEBUG -fprofile-use=$srcdir/pgo-profiles/combined.profdata" \
-    -DCMAKE_SHARED_LINKER_FLAGS="${_ld} ${_bolt_link_flags}" \
-    -DCMAKE_MODULE_LINKER_FLAGS="${_ld} ${_bolt_link_flags}" \
-    -DCMAKE_EXE_LINKER_FLAGS="${_ld}" \
-    -DCMAKE_INSTALL_PREFIX=/usr \
-    -DCMAKE_CXX_STANDARD=17 \
-    -DBUILD_SHARED_LIBS=ON \
-    -DABSL_BUILD_TEST_HELPERS=ON \
-    -DABSL_USE_EXTERNAL_GOOGLETEST=ON \
-    -DABSL_FIND_GOOGLETEST=ON \
-    -DABSL_BUILD_TESTING=ON
-  cmake --build build
+        if _run_pgo_workload "$PWD/build-pgo-cs" "CS-PGO" "$_cs_raw/%16m.profraw" "$_ld"; then
+          # Merge order per LLVM CS-PGO docs: stage-1 .profdata FIRST.
+          if _merge_profraw_dir "$_combined" "$_cs_raw" "$_std_data"; then
+            _use_prof="$_combined"
+          else
+            warning "No CS-PGO .profraw produced; keeping stage-1 IR profile"
+          fi
+        else
+          warning "Stage 2 CS-PGO failed ctest; keeping verified stage-1 IR profile"
+        fi
+      fi
 
-  # ---- Optional safe BOLT stage (opt-in via ABSL_BOLT=1) -------------------
-  if _bolt_enabled; then
-    _bolt_optimize_libs
-  fi
+      msg2 "LLVM PGO Stage 3/3: final optimized build ($_use_prof)"
+      cmake -S "$srcdir/$pkgname-$pkgver" -B build -G Ninja "${_cm_common[@]}" \
+        -DCMAKE_CXX_FLAGS="$_orig_cxxflags -fprofile-use=$_use_prof $_silence_cf" \
+        -DCMAKE_EXE_LINKER_FLAGS="$_ld -fprofile-use=$_use_prof${_silence_lf:+ $_silence_lf}" \
+        -DCMAKE_SHARED_LINKER_FLAGS="$_ld -fprofile-use=$_use_prof${_silence_lf:+ $_silence_lf}${_bolt_lf:+ $_bolt_lf}" \
+        -DCMAKE_MODULE_LINKER_FLAGS="$_ld -fprofile-use=$_use_prof${_silence_lf:+ $_silence_lf}${_bolt_lf:+ $_bolt_lf}"
+      cmake --build build
+
+      if _bolt_enabled; then
+        _bolt_optimize_libs
+      fi
+      ;;
+
+    gcc)
+      local _gcc_gen="-fprofile-generate=$_pgo_dir -fprofile-update=atomic -fprofile-correction -fprofile-reproducible=parallel-runs"
+      local _gcc_use_cf="-fprofile-use=$_pgo_dir -fprofile-correction -fprofile-reproducible=parallel-runs -fprofile-partial-training -Wno-coverage-mismatch -Wno-missing-profile"
+      local _gcc_use_lf="-fprofile-use=$_pgo_dir -fprofile-correction -fprofile-reproducible=parallel-runs"
+
+      msg2 "GCC PGO Stage 1/2: instrumented build"
+      cmake -S "$srcdir/$pkgname-$pkgver" -B build-pgo-standard -G Ninja "${_cm_common[@]}" \
+        -DCMAKE_CXX_FLAGS="$_orig_cxxflags $_gcc_gen" \
+        -DCMAKE_EXE_LINKER_FLAGS="$_ld $_gcc_gen" \
+        -DCMAKE_SHARED_LINKER_FLAGS="$_ld $_gcc_gen" \
+        -DCMAKE_MODULE_LINKER_FLAGS="$_ld $_gcc_gen"
+      cmake --build build-pgo-standard
+      _run_pgo_workload "$PWD/build-pgo-standard" "GCC-PGO" "" "$_ld" \
+        || warning "Stage 1 ctest returned non-zero; continuing with collected profile"
+
+      if (( $(find "$_pgo_dir" -type f -name '*.gcda' 2>/dev/null | wc -l) > 0 )); then
+        msg2 "GCC PGO Stage 2/2: final optimized build"
+        cmake -S "$srcdir/$pkgname-$pkgver" -B build -G Ninja "${_cm_common[@]}" \
+          -DCMAKE_CXX_FLAGS="$_orig_cxxflags $_gcc_use_cf" \
+          -DCMAKE_EXE_LINKER_FLAGS="$_ld $_gcc_use_lf" \
+          -DCMAKE_SHARED_LINKER_FLAGS="$_ld $_gcc_use_lf" \
+          -DCMAKE_MODULE_LINKER_FLAGS="$_ld $_gcc_use_lf"
+      else
+        warning "No .gcda files produced; falling back to non-PGO build"
+        cmake -S "$srcdir/$pkgname-$pkgver" -B build -G Ninja "${_cm_common[@]}" \
+          -DCMAKE_CXX_FLAGS="$_orig_cxxflags" \
+          -DCMAKE_EXE_LINKER_FLAGS="$_ld" \
+          -DCMAKE_SHARED_LINKER_FLAGS="$_ld" \
+          -DCMAKE_MODULE_LINKER_FLAGS="$_ld"
+      fi
+      cmake --build build
+      ;;
+
+    *)
+      warning "Unrecognized compiler (${CC}); building without PGO"
+      cmake -S "$srcdir/$pkgname-$pkgver" -B build -G Ninja "${_cm_common[@]}" \
+        -DCMAKE_CXX_FLAGS="$_orig_cxxflags" \
+        -DCMAKE_EXE_LINKER_FLAGS="$_ld" \
+        -DCMAKE_SHARED_LINKER_FLAGS="$_ld" \
+        -DCMAKE_MODULE_LINKER_FLAGS="$_ld"
+      cmake --build build
+      ;;
+  esac
 }
 
 check() {
-  cd build
-  ctest
+  ctest --test-dir "$srcdir/build" --output-on-failure -j"$(nproc)"
 }
 
 package() {
-  # build/ already contains the (optionally BOLT-optimized + ctest-validated)
-  # libraries, so the normal install ships them.
   DESTDIR="$pkgdir" cmake --install build
-
-  # Clean up profile / BOLT scratch data.
-  rm -rf "$srcdir/pgo-profiles" "$srcdir/bolt-profiles" "$srcdir/bolt-inst-libs"
+  rm -rf "$srcdir/pgo-profiles" "$srcdir/bolt-profiles" "$srcdir/bolt-inst-libs" "$srcdir/bolt-orig-libs" \
+         "$srcdir/absl-trainer-build.log"
+  find "$pkgdir" \( -name '*.gcda' -o -name '*.gcno' -o -name '*.profraw' -o -name '*.profdata' \) -delete 2>/dev/null || true
 }
