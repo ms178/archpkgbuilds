@@ -1,274 +1,504 @@
+# Perfected compiler-agnostic PGO/CS-PGO build (GCC 2-stage / LLVM 3-stage CS-PGO)
+# Fixes: real gtls*/ossl* example binaries + --htdocs + libev + --with-openssl in Stage 3
+#        + clean SIGINT shutdown + no SIGPIPE on make check + real multi-stream/0-RTT/CC workload.
+
 pkgname=libngtcp2
-pkgver=1.27.0
-pkgrel=2.1
-pkgdesc='Implementation of IETF QUIC protocol'
+pkgver=1.27.1
+pkgrel=2.2
+pkgdesc='Implementation of IETF QUIC protocol (compiler-agnostic PGO)'
 url='https://github.com/ngtcp2/ngtcp2'
 arch=('x86_64')
 license=('MIT')
 depends=(
   'glibc'
   'gnutls'
+  'openssl'
 )
+# clang/llvm/lld are only needed when CC=clang; gcc is in base-devel.
 makedepends=(
   'brotli'
   'git'
-  'llvm'
-  'clang'
-  'openssl'
+  'libev'
   'libnghttp3'
 )
 provides=(
   'libngtcp2.so'
   'libngtcp2_crypto_gnutls.so'
+  'libngtcp2_crypto_ossl.so'
 )
+options=('!debug')
 source=("git+https://github.com/ngtcp2/ngtcp2.git#tag=v${pkgver}")
 sha256sums=('SKIP')
 
+_detect_cc_kind() {
+  local -a _cc_cmd=(${CC:-cc})
+  local _ver
+  _ver="$("${_cc_cmd[@]}" --version 2>/dev/null | head -n1 || true)"
+  if [[ "$_ver" == *clang* || "$_ver" == *LLVM* ]]; then
+    printf 'clang'
+  elif [[ "$_ver" == *gcc* || "$_ver" == *GCC* || "$_ver" == *"Free Software Foundation"* ]]; then
+    printf 'gcc'
+  else
+    printf 'unknown'
+  fi
+}
+
+_setup_toolchain() {
+  local _kind="$1"
+  local _cand _ar_name _nm_name _ranlib_name _cc_base
+  export CC="${CC:-cc}"
+  export CXX="${CXX:-c++}"
+
+  case "$_kind" in
+    clang)
+      command -v llvm-ar      >/dev/null 2>&1 && export AR="$(command -v llvm-ar)"
+      command -v llvm-nm      >/dev/null 2>&1 && export NM="$(command -v llvm-nm)"
+      command -v llvm-ranlib  >/dev/null 2>&1 && export RANLIB="$(command -v llvm-ranlib)"
+      command -v llvm-strip   >/dev/null 2>&1 && export STRIP="$(command -v llvm-strip)"
+      command -v llvm-objcopy >/dev/null 2>&1 && export OBJCOPY="$(command -v llvm-objcopy)"
+      command -v llvm-objdump >/dev/null 2>&1 && export OBJDUMP="$(command -v llvm-objdump)"
+      command -v llvm-readelf >/dev/null 2>&1 && export READELF="$(command -v llvm-readelf)"
+      if [[ " ${LDFLAGS:-} " != *" -fuse-ld="* ]] && command -v ld.lld >/dev/null 2>&1; then
+        export LDFLAGS="${LDFLAGS:+${LDFLAGS} }-fuse-ld=lld"
+      fi
+      ;;
+    gcc)
+      _cc_base="$(basename "${CC%% *}")"
+      case "$_cc_base" in
+        gcc-*)
+          _ar_name="${_cc_base/gcc/gcc-ar}"
+          _nm_name="${_cc_base/gcc/gcc-nm}"
+          _ranlib_name="${_cc_base/gcc/gcc-ranlib}"
+          ;;
+        *)
+          _ar_name=gcc-ar
+          _nm_name=gcc-nm
+          _ranlib_name=gcc-ranlib
+          ;;
+      esac
+      for _cand in "$_ar_name" gcc-ar; do
+        command -v "$_cand" >/dev/null 2>&1 && { export AR="$(command -v "$_cand")"; break; }
+      done
+      for _cand in "$_nm_name" gcc-nm; do
+        command -v "$_cand" >/dev/null 2>&1 && { export NM="$(command -v "$_cand")"; break; }
+      done
+      for _cand in "$_ranlib_name" gcc-ranlib; do
+        command -v "$_cand" >/dev/null 2>&1 && { export RANLIB="$(command -v "$_cand")"; break; }
+      done
+      ;;
+  esac
+}
+
+_sanitize_cflags() {
+  local _kind="$1" _in="$2"
+  local -a _toks _out=()
+  read -r -a _toks <<< "$_in"
+  local _i=0 _n="${#_toks[@]}" _t _nxt
+
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+    if [[ "$_kind" == clang && "$_t" == "-mllvm" ]]; then
+      case "$_nxt" in
+        -polly*|-enable-dfa-jump-thread*|-enable-gvn-hoist*|-adce-remove-loops*|\
+        -enable-loop-flatten*|-enable-unroll-and-jam*|-enable-loop-distribute*|\
+        -unroll-runtime-multi-exit*|-aggressive-ext-opt*)
+          _i=$(( _i + 2 ))
+          continue
+          ;;
+      esac
+    fi
+    case "$_t" in
+      -fopenmp|-fopenmp-version=*|-fwhole-program-vtables|-fsplit-lto-unit|-fmerge-all-constants)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+    esac
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  if [[ "$_kind" == clang ]]; then
+    _out+=(-mllvm -enable-dfa-jump-thread=false)
+  fi
+
+  printf '%s' "${_out[*]}"
+}
+
+_sanitize_ldflags() {
+  local _kind="$1" _in="$2"
+  local -a _toks _out=()
+  read -r -a _toks <<< "$_in"
+  local _i=0 _j _n="${#_toks[@]}" _t _nxt _has_mimalloc
+
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+    if [[ "$_t" == "-Wl,--push-state" ]]; then
+      _j=$(( _i + 1 ))
+      _has_mimalloc=0
+      while (( _j < _n )) && [[ "${_toks[_j]}" != "-Wl,--pop-state" ]]; do
+        [[ "${_toks[_j]}" == "-lmimalloc" ]] && _has_mimalloc=1
+        _j=$(( _j + 1 ))
+      done
+      if (( _j < _n && _has_mimalloc )); then
+        _i=$(( _j + 1 ))
+        continue
+      fi
+    fi
+    if [[ "$_kind" == clang && "$_t" == "-Wl,-mllvm" ]]; then
+      case "$_nxt" in
+        -Wl,-polly*|-Wl,-enable-dfa-jump-thread*|-Wl,-enable-gvn-hoist*|-Wl,-adce-remove-loops*|\
+        -Wl,-enable-loop-flatten*|-Wl,-enable-unroll-and-jam*|-Wl,-enable-loop-distribute*|\
+        -Wl,-unroll-runtime-multi-exit*|-Wl,-aggressive-ext-opt*)
+          _i=$(( _i + 2 ))
+          continue
+          ;;
+      esac
+    fi
+    case "$_t" in
+      -lmimalloc|-lpthread|-lstdc++|-lm|-ldl|-fopenmp|-fopenmp-version=*|-fwhole-program-vtables|-fsplit-lto-unit|-fmerge-all-constants)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+      -Wl,--icf=all)
+        _out+=("-Wl,--icf=safe")
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+    esac
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  if [[ "$_kind" == clang && " ${_out[*]} " == *" -fuse-ld=lld "* ]]; then
+    _out+=(-Wl,-mllvm -Wl,-enable-dfa-jump-thread=false)
+  fi
+
+  printf '%s' "${_out[*]}"
+}
+
+_cc_supports_flag() {
+  local _flag="$1" _ldflags="${2:-}" _tdir _rc
+  local -a _cc_cmd=(${CC:-cc})
+  _tdir="$(mktemp -d "${srcdir:-.}/.ngtcp2-check.XXXXXX")"
+  printf 'int main(void){return 0;}\n' > "$_tdir/x.c"
+  "${_cc_cmd[@]}" "$_tdir/x.c" -o "$_tdir/x" $_ldflags "$_flag" >/dev/null 2>&1
+  _rc=$?
+  rm -rf "$_tdir"
+  return $_rc
+}
+
+_merge_profraw_dir() {
+  local _raw_dir="$1"
+  local _out_file="$2"
+  shift 2
+
+  shopt -s nullglob
+  local -a _files=("$_raw_dir"/*.profraw)
+  shopt -u nullglob
+  (( ${#_files[@]} > 0 )) || return 1
+
+  llvm-profdata merge \
+    -num-threads="$(nproc)" \
+    --failure-mode=all \
+    -sparse \
+    -output="$_out_file" \
+    "$@" \
+    "${_files[@]}"
+
+  [[ -s "$_out_file" ]]
+}
+
+_run_pgo_workload() {
+  local _label="$1"
+  local _llvm_prof="${2:-}"
+  local _repo="$PWD"
+
+  (
+    [[ -n "$_llvm_prof" ]] && export LLVM_PROFILE_FILE="$_llvm_prof"
+    export LD_LIBRARY_PATH="$_repo/lib/.libs:$_repo/crypto/gnutls/.libs:$_repo/crypto/ossl/.libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+    local _test_rc=0
+    local _svpid=""
+    cleanup_server() {
+      if [[ -n "${_svpid:-}" ]]; then
+        # SIGINT lets ngtcp2's example server exit cleanly and flush .profraw/.gcda.
+        kill -INT "$_svpid" 2>/dev/null || true
+        sleep 0.2
+        kill -TERM "$_svpid" 2>/dev/null || true
+        wait "$_svpid" 2>/dev/null || true
+        _svpid=""
+      fi
+    }
+    trap cleanup_server EXIT
+
+    msg2 "PGO training (${_label}): running full make check"
+    make check || _test_rc=$?
+
+    if (( _test_rc != 0 )) && [[ "$_label" == "CS-PGO" ]]; then
+      warning "CS-PGO make check failed (rc=${_test_rc}); aborting CS-PGO to avoid poisoning Stage 3"
+      exit "$_test_rc"
+    fi
+
+    if [[ -x "$_repo/examples/examplestest" ]]; then
+      ( cd "$_repo/examples" && ./examplestest ) >/dev/null 2>&1 || true
+    fi
+
+    local _wdir="$srcdir/ngtcp2-pgo-work"
+    rm -rf "$_wdir"
+    mkdir -p "$_wdir/certs" "$_wdir/htdocs" "$_wdir/state"
+
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+      -keyout "$_wdir/certs/server.key" \
+      -out "$_wdir/certs/server.crt" \
+      -subj '/CN=localhost' \
+      -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' >/dev/null 2>&1 || true
+
+    local _kb
+    for _kb in 1 16 128 1024 4096; do
+      dd if=/dev/urandom of="$_wdir/htdocs/test_${_kb}k.bin" bs=1024 count="$_kb" status=none 2>/dev/null || true
+    done
+
+    local _ok=0 _fail=0 _port _srv _cli _cc _ver _pair _sess _tp _tok
+    local -a _pairs=()
+    [[ -x "$_repo/examples/gtlsserver" && -x "$_repo/examples/gtlsclient" ]] \
+      && _pairs+=("gtlsserver:gtlsclient")
+    [[ -x "$_repo/examples/osslserver" && -x "$_repo/examples/osslclient" ]] \
+      && _pairs+=("osslserver:osslclient")
+    [[ -x "$_repo/examples/osslserver" && -x "$_repo/examples/gtlsclient" ]] \
+      && _pairs+=("osslserver:gtlsclient")
+    [[ -x "$_repo/examples/gtlsserver" && -x "$_repo/examples/osslclient" ]] \
+      && _pairs+=("gtlsserver:osslclient")
+
+    if (( ${#_pairs[@]} && -s "$_wdir/certs/server.crt" )); then
+      msg2 "PGO training (${_label}): running live QUIC/HTTP3 transfers (${_pairs[*]})"
+      for _pair in "${_pairs[@]}"; do
+        _srv="${_pair%%:*}"
+        _cli="${_pair##*:}"
+        _port=$((24000 + RANDOM % 16000))
+        _sess="$_wdir/state/${_srv}_${_cli}.sess"
+        _tp="$_wdir/state/${_srv}_${_cli}.tp"
+        _tok="$_wdir/state/${_srv}_${_cli}.tok"
+
+        "$_repo/examples/${_srv}" -q --htdocs="$_wdir/htdocs" \
+          127.0.0.1 "$_port" \
+          "$_wdir/certs/server.key" "$_wdir/certs/server.crt" >/dev/null 2>&1 &
+        _svpid=$!
+        sleep 0.3
+
+        # 1) Multi-stream transfer across congestion controllers (cubic, bbr, reno)
+        for _cc in cubic bbr reno; do
+          if timeout -k 2 8 "$_repo/examples/${_cli}" -q \
+               --cc="$_cc" --exit-on-all-streams-close \
+               127.0.0.1 "$_port" \
+               "https://127.0.0.1:${_port}/test_1k.bin" \
+               "https://127.0.0.1:${_port}/test_16k.bin" \
+               "https://127.0.0.1:${_port}/test_128k.bin" \
+               "https://127.0.0.1:${_port}/test_1024k.bin" >/dev/null 2>&1; then
+            _ok=$((_ok + 1))
+          else
+            _fail=$((_fail + 1))
+          fi
+        done
+
+        # 2) Large 4 MiB stream + QUIC v1/v2 negotiation
+        for _ver in v1 v2; do
+          if timeout -k 2 10 "$_repo/examples/${_cli}" -q \
+               --version="$_ver" --exit-on-all-streams-close \
+               127.0.0.1 "$_port" \
+               "https://127.0.0.1:${_port}/test_4096k.bin" >/dev/null 2>&1; then
+            _ok=$((_ok + 1))
+          else
+            _fail=$((_fail + 1))
+          fi
+        done
+
+        # 3) Session ticket fetch + resumption + token reuse
+        timeout -k 2 8 "$_repo/examples/${_cli}" -q \
+          --session-file="$_sess" --tp-file="$_tp" --token-file="$_tok" \
+          --wait-for-ticket --exit-on-all-streams-close \
+          127.0.0.1 "$_port" "https://127.0.0.1:${_port}/test_16k.bin" >/dev/null 2>&1 || true
+        if [[ -s "$_sess" && -s "$_tp" ]]; then
+          if timeout -k 2 8 "$_repo/examples/${_cli}" -q \
+               --session-file="$_sess" --tp-file="$_tp" --token-file="$_tok" \
+               --exit-on-all-streams-close \
+               127.0.0.1 "$_port" \
+               "https://127.0.0.1:${_port}/test_1k.bin" \
+               "https://127.0.0.1:${_port}/test_128k.bin" >/dev/null 2>&1; then
+            _ok=$((_ok + 1))
+          else
+            _fail=$((_fail + 1))
+          fi
+        fi
+
+        cleanup_server
+      done
+      msg2 "QUIC training transfers (${_label}): ok=${_ok} failed=${_fail}"
+    else
+      warning "Example QUIC binaries not built; relying on make check profile"
+    fi
+
+    rm -rf "$_wdir"
+    exit "$_test_rc"
+  )
+}
+
 prepare() {
   cd ngtcp2
-
-  # Initialize submodules for examples and third-party deps
   git submodule update --init --recursive
-
   autoreconf -vfi
 }
 
 build() {
   cd ngtcp2
 
-  # Store original flags
-  local orig_cflags="$CFLAGS"
-  local orig_cxxflags="$CXXFLAGS"
-  local orig_ldflags="$LDFLAGS"
+  local _cc_kind
+  _cc_kind="$(_detect_cc_kind)"
+  _setup_toolchain "$_cc_kind"
+  msg2 "Detected compiler family: ${_cc_kind} (CC=${CC})"
 
-  # PGO directories
-  local pgo_dir="$srcdir/pgo-data"
-  mkdir -p "$pgo_dir"
+  local _orig_cppflags="${CPPFLAGS:-}"
+  local _orig_cflags _orig_cxxflags _orig_ldflags
+  _orig_cflags="$(_sanitize_cflags "$_cc_kind" "${CFLAGS:-}")"
+  _orig_cxxflags="$(_sanitize_cflags "$_cc_kind" "${CXXFLAGS:-}")"
+  _orig_ldflags="$(_sanitize_ldflags "$_cc_kind" "${LDFLAGS:-}")"
 
-  # Use clang
-  export CC=clang
-  export CXX=clang++
+  local _pgo_dir="$srcdir/pgo-data"
+  rm -rf "$_pgo_dir" "$srcdir/ngtcp2-pgo-work"
+  mkdir -p "$_pgo_dir"
 
-  ######################################################################
-  # STAGE 1: Standard PGO Instrumentation
-  ######################################################################
-  msg2 "════════════════════════════════════════════════════════════"
-  msg2 "STAGE 1/3: Standard PGO Instrumentation"
-  msg2 "════════════════════════════════════════════════════════════"
-
-  # Configure with instrumentation
-  export CFLAGS="$orig_cflags -fprofile-generate"
-  export CXXFLAGS="$orig_cxxflags -fprofile-generate"
-  export LDFLAGS="$orig_ldflags -fprofile-generate"
-  export LLVM_PROFILE_FILE="$pgo_dir/stage1-%p-%m.profraw"
-
-  ./configure \
-    --prefix=/usr \
-    --with-libbrotlienc \
-    --with-libbrotlidec \
-    --with-gnutls \
+  local -a _cfg_common=(
+    --prefix=/usr
+    --with-libbrotlienc
+    --with-libbrotlidec
+    --with-gnutls
     --with-openssl
+  )
 
-  make -j"$(nproc)"
+  case "$_cc_kind" in
+    clang)
+      if ! command -v llvm-profdata >/dev/null 2>&1; then
+        warning "llvm-profdata not found; building without PGO"
+        CPPFLAGS="$_orig_cppflags" CFLAGS="$_orig_cflags" CXXFLAGS="$_orig_cxxflags" LDFLAGS="$_orig_ldflags" \
+          ./configure "${_cfg_common[@]}" --enable-lib-only
+        make
+        return 0
+      fi
 
-  # Run comprehensive training workload
-  msg2 "Running Stage 1 training workload..."
+      local _ir_raw="$_pgo_dir/ir-raw"
+      local _cs_raw="$_pgo_dir/cs-raw"
+      local _ir_data="$_pgo_dir/stage1.profdata"
+      local _merged="$_pgo_dir/merged.profdata"
+      local _use_prof=""
+      local _mllvm="-mllvm -vp-counters-per-site=16 -mllvm -runtime-counter-relocation -mllvm -enable-value-profiling"
+      local _silence_cf="-Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -Wno-backend-plugin -mllvm -no-pgo-warn-mismatch=true -mllvm -pgo-warn-missing-function=false"
+      local _silence_lf=""
+      [[ " $_orig_ldflags " == *" -fuse-ld=lld "* ]] && _silence_lf="-Wl,--no-lto-pgo-warn-mismatch"
 
-  # Build-in tests
-  msg2 "→ Running library tests..."
-  make -j1 check 2>&1 | head -100 || true
+      mkdir -p "$_ir_raw" "$_cs_raw"
 
-  # If examples were built, use them
-  if [[ -x examples/client ]] && [[ -x examples/server ]]; then
-    msg2 "→ Running QUIC protocol tests..."
+      msg2 "LLVM PGO Stage 1/3: IR instrumentation"
+      make distclean >/dev/null 2>&1 || true
+      CPPFLAGS="$_orig_cppflags" \
+      CFLAGS="$_orig_cflags -fprofile-generate=$_ir_raw -fprofile-update=atomic $_mllvm" \
+      CXXFLAGS="$_orig_cxxflags -fprofile-generate=$_ir_raw -fprofile-update=atomic $_mllvm" \
+      LDFLAGS="$_orig_ldflags -fprofile-generate=$_ir_raw" \
+        ./configure "${_cfg_common[@]}"
+      make
+      _run_pgo_workload "IR-PGO" "$_ir_raw/%16m.profraw" \
+        || warning "Stage 1 make check returned non-zero; continuing with collected profile"
 
-    # Generate test certificate
-    local cert_dir="$srcdir/certs"
-    mkdir -p "$cert_dir"
-    openssl req -new -x509 -days 365 -nodes \
-      -out "$cert_dir/server.crt" \
-      -keyout "$cert_dir/server.key" \
-      -subj "/CN=localhost" 2>/dev/null
-
-    # Comprehensive QUIC workload
-    local test_dir="$srcdir/test-stage1"
-    mkdir -p "$test_dir"
-    cd "$test_dir"
-
-    # Create test data
-    for size in 1 10 100 1000; do
-      dd if=/dev/urandom of="test_${size}k.bin" bs=1024 count=$size 2>/dev/null
-    done
-
-    # Test scenarios
-    for test in {1..10}; do
-      msg2 "  Test $test/10: Connection and transfer..."
-
-      # Start server in background
-      timeout 10 "$srcdir/ngtcp2/examples/server" \
-        127.0.0.1 4433 \
-        "$cert_dir/server.key" \
-        "$cert_dir/server.crt" \
-        --document-root="$test_dir" >/dev/null 2>&1 &
-      local server_pid=$!
-      sleep 1
-
-      # Run client tests
-      for i in {1..3}; do
-        timeout 3 "$srcdir/ngtcp2/examples/client" \
-          127.0.0.1 4433 \
-          https://127.0.0.1:4433/ \
-          >/dev/null 2>&1 || true
-      done
-
-      # Cleanup
-      kill $server_pid 2>/dev/null || true
-      wait $server_pid 2>/dev/null || true
-      sleep 0.5
-    done
-
-    cd "$srcdir/ngtcp2"
-  else
-    msg2 "→ Examples not available, running extended tests..."
-    make -j1 check || true
-  fi
-
-  # Verify and merge profiles
-  msg2 "Collecting Stage 1 profiles..."
-  local prof_count=$(find "$pgo_dir" -name "stage1-*.profraw" 2>/dev/null | wc -l)
-  msg2 "  Found $prof_count profile files"
-
-  if [[ $prof_count -eq 0 ]]; then
-    error "No Stage 1 profiles generated!"
-    return 1
-  fi
-
-  llvm-profdata merge \
-    -output="$pgo_dir/stage1.profdata" \
-    "$pgo_dir"/stage1-*.profraw || {
-    error "Failed to merge Stage 1 profiles"
-    return 1
-  }
-
-  msg2 "✓ Stage 1 complete: $(stat -c%s "$pgo_dir/stage1.profdata" 2>/dev/null || echo '0') bytes"
-
-  ######################################################################
-  # STAGE 2: Context-Sensitive PGO
-  ######################################################################
-  msg2 "════════════════════════════════════════════════════════════"
-  msg2 "STAGE 2/3: CS-PGO Instrumentation"
-  msg2 "════════════════════════════════════════════════════════════"
-
-  # Clean previous build
-  msg2 "Cleaning previous build..."
-  make clean || true
-
-  # Reconfigure with CS-PGO
-  export CFLAGS="$orig_cflags -fprofile-use=$pgo_dir/stage1.profdata -fcs-profile-generate"
-  export CXXFLAGS="$orig_cxxflags -fprofile-use=$pgo_dir/stage1.profdata -fcs-profile-generate"
-  export LDFLAGS="$orig_ldflags -fprofile-use=$pgo_dir/stage1.profdata -fcs-profile-generate"
-  export LLVM_PROFILE_FILE="$pgo_dir/stage2-%p-%m.profraw"
-
-  ./configure \
-    --prefix=/usr \
-    --with-libbrotlienc \
-    --with-libbrotlidec \
-    --with-gnutls \
-    --with-openssl
-
-  make -j"$(nproc)"
-
-  # Run abbreviated training for CS-PGO
-  msg2 "Running Stage 2 training workload..."
-  make -j1 check 2>&1 | head -50 || true
-
-  if [[ -x examples/client ]] && [[ -x examples/server ]]; then
-    msg2 "→ CS-PGO protocol tests..."
-    cd "$srcdir/test-stage1"  # Reuse test dir
-
-    for test in {1..5}; do
-      timeout 10 "$srcdir/ngtcp2/examples/server" \
-        127.0.0.1 4433 \
-        "$cert_dir/server.key" \
-        "$cert_dir/server.crt" \
-        --document-root="$test_dir" >/dev/null 2>&1 &
-      local server_pid=$!
-      sleep 1
-
-      timeout 3 "$srcdir/ngtcp2/examples/client" \
-        127.0.0.1 4433 \
-        https://127.0.0.1:4433/ >/dev/null 2>&1 || true
-
-      kill $server_pid 2>/dev/null || true
-      wait $server_pid 2>/dev/null || true
-      sleep 0.5
-    done
-
-    cd "$srcdir/ngtcp2"
-  fi
-
-  # Merge CS profiles
-  msg2 "Collecting Stage 2 profiles..."
-  local cs_count=$(find "$pgo_dir" -name "stage2-*.profraw" 2>/dev/null | wc -l)
-  msg2 "  Found $cs_count CS profile files"
-
-  if [[ $cs_count -gt 0 ]]; then
-    llvm-profdata merge \
-      -output="$pgo_dir/stage2.profdata" \
-      "$pgo_dir"/stage2-*.profraw || {
-      msg2 "⚠ Failed to merge Stage 2 profiles, using Stage 1 only"
-      cp "$pgo_dir/stage1.profdata" "$pgo_dir/merged.profdata"
-    }
-
-    if [[ -f "$pgo_dir/stage2.profdata" ]]; then
-      llvm-profdata merge \
-        -output="$pgo_dir/merged.profdata" \
-        "$pgo_dir/stage1.profdata" \
-        "$pgo_dir/stage2.profdata" || {
-        msg2 "⚠ Failed to merge combined profiles, using Stage 1 only"
-        cp "$pgo_dir/stage1.profdata" "$pgo_dir/merged.profdata"
+      _merge_profraw_dir "$_ir_raw" "$_ir_data" || {
+        error "No Stage 1 .profraw files produced!"
+        return 1
       }
-      msg2 "✓ Merged: $(stat -c%s "$pgo_dir/merged.profdata" 2>/dev/null || echo '0') bytes"
-    fi
-  else
-    msg2 "⚠ No CS profiles, using Stage 1 only"
-    cp "$pgo_dir/stage1.profdata" "$pgo_dir/merged.profdata"
-  fi
+      _use_prof="$_ir_data"
 
-  ######################################################################
-  # STAGE 3: Final Optimized Build
-  ######################################################################
-  msg2 "════════════════════════════════════════════════════════════"
-  msg2 "STAGE 3/3: Final Optimized Build"
-  msg2 "════════════════════════════════════════════════════════════"
+      if _cc_supports_flag "-fcs-profile-generate=$_cs_raw" "$_orig_ldflags"; then
+        msg2 "LLVM PGO Stage 2/3: CS-PGO instrumentation"
+        make distclean >/dev/null 2>&1 || true
+        CPPFLAGS="$_orig_cppflags" \
+        CFLAGS="$_orig_cflags -fprofile-use=$_ir_data -fcs-profile-generate=$_cs_raw -fprofile-update=atomic $_mllvm $_silence_cf" \
+        CXXFLAGS="$_orig_cxxflags -fprofile-use=$_ir_data -fcs-profile-generate=$_cs_raw -fprofile-update=atomic $_mllvm $_silence_cf" \
+        LDFLAGS="$_orig_ldflags -fprofile-use=$_ir_data -fcs-profile-generate=$_cs_raw${_silence_lf:+ $_silence_lf}" \
+          ./configure "${_cfg_common[@]}"
+        make
 
-  # Clean
-  make clean || true
+        if _run_pgo_workload "CS-PGO" "$_cs_raw/%16m.profraw"; then
+          # Merge order per LLVM CS-PGO docs: stage-1 .profdata FIRST.
+          if _merge_profraw_dir "$_cs_raw" "$_merged" "$_ir_data"; then
+            _use_prof="$_merged"
+          else
+            warning "No CS-PGO .profraw files produced; keeping stage-1 IR profile"
+          fi
+        else
+          warning "Stage 2 CS-PGO failed make check; keeping verified stage-1 IR profile"
+        fi
+      fi
 
-  # Final build with merged profiles
-  unset LLVM_PROFILE_FILE
+      msg2 "LLVM PGO Stage 3/3: final optimized build ($_use_prof)"
+      make distclean >/dev/null 2>&1 || true
+      CPPFLAGS="$_orig_cppflags" \
+      CFLAGS="$_orig_cflags -fprofile-use=$_use_prof $_silence_cf" \
+      CXXFLAGS="$_orig_cxxflags -fprofile-use=$_use_prof $_silence_cf" \
+      LDFLAGS="$_orig_ldflags -fprofile-use=$_use_prof${_silence_lf:+ $_silence_lf}" \
+        ./configure "${_cfg_common[@]}" --enable-lib-only
+      make
+      ;;
 
-  export CFLAGS="$orig_cflags -fprofile-use=$pgo_dir/merged.profdata"
-  export CXXFLAGS="$orig_cxxflags -fprofile-use=$pgo_dir/merged.profdata"
-  export LDFLAGS="$orig_ldflags -fprofile-use=$pgo_dir/merged.profdata"
+    gcc)
+      local _gcc_gen="-fprofile-generate=$_pgo_dir -fprofile-update=atomic -fprofile-correction -fprofile-reproducible=parallel-runs"
+      local _gcc_use_cf="-fprofile-use=$_pgo_dir -fprofile-correction -fprofile-reproducible=parallel-runs -fprofile-partial-training -Wno-coverage-mismatch -Wno-missing-profile"
+      local _gcc_use_lf="-fprofile-use=$_pgo_dir -fprofile-correction -fprofile-reproducible=parallel-runs"
 
-  ./configure \
-    --prefix=/usr \
-    --with-libbrotlienc \
-    --with-libbrotlidec \
-    --with-gnutls \
-    --enable-lib-only
+      msg2 "GCC PGO Stage 1/2: instrumented build"
+      make distclean >/dev/null 2>&1 || true
+      CPPFLAGS="$_orig_cppflags" \
+      CFLAGS="$_orig_cflags $_gcc_gen" \
+      CXXFLAGS="$_orig_cxxflags $_gcc_gen" \
+      LDFLAGS="$_orig_ldflags $_gcc_gen" \
+        ./configure "${_cfg_common[@]}"
+      make
+      _run_pgo_workload "GCC-PGO" \
+        || warning "Stage 1 make check returned non-zero; continuing with collected profile"
 
-  make -j"$(nproc)"
+      make distclean >/dev/null 2>&1 || true
+      if (( $(find "$_pgo_dir" -type f -name '*.gcda' 2>/dev/null | wc -l) > 0 )); then
+        msg2 "GCC PGO Stage 2/2: final optimized build"
+        CPPFLAGS="$_orig_cppflags" \
+        CFLAGS="$_orig_cflags $_gcc_use_cf" \
+        CXXFLAGS="$_orig_cxxflags $_gcc_use_cf" \
+        LDFLAGS="$_orig_ldflags $_gcc_use_lf" \
+          ./configure "${_cfg_common[@]}" --enable-lib-only
+      else
+        warning "No .gcda files produced; falling back to non-PGO build"
+        CPPFLAGS="$_orig_cppflags" CFLAGS="$_orig_cflags" CXXFLAGS="$_orig_cxxflags" LDFLAGS="$_orig_ldflags" \
+          ./configure "${_cfg_common[@]}" --enable-lib-only
+      fi
+      make
+      ;;
 
-  msg2 "✓ PGO optimization complete"
-  msg2 "════════════════════════════════════════════════════════════"
+    *)
+      warning "Unrecognized compiler (${CC}); building without PGO"
+      CPPFLAGS="$_orig_cppflags" CFLAGS="$_orig_cflags" CXXFLAGS="$_orig_cxxflags" LDFLAGS="$_orig_ldflags" \
+        ./configure "${_cfg_common[@]}" --enable-lib-only
+      make
+      ;;
+  esac
+}
+
+check() {
+  cd ngtcp2
+  _setup_toolchain "$(_detect_cc_kind)"
+  make check
 }
 
 package() {
   cd ngtcp2
   make DESTDIR="${pkgdir}" install
   install -Dm644 COPYING -t "${pkgdir}/usr/share/licenses/${pkgname}"
+  find "$pkgdir" \( -name '*.gcda' -o -name '*.gcno' -o -name '*.profraw' -o -name '*.profdata' \) -delete 2>/dev/null || true
 }
 
 # vim:set sw=2 sts=-1 et:
