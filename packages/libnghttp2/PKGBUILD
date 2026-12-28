@@ -1,25 +1,440 @@
+# Perfected compiler-agnostic PGO/CS-PGO build (GCC 2-stage / LLVM 3-stage CS-PGO)
+# Fixes: no bare `wait` hang on nghttpd, real src/.libs/* binaries (no libtool wrapper),
+#        bounded TERM->KILL server shutdown + server timeout, -a 127.0.0.1 binding,
+#        nghttp -c (not -t) for HPACK table size, nghttpd -p <PATH>=<PUSH_PATH>,
+#        no SIGPIPE on make check, deflatehd/inflatehd HPACK eviction, --continuation,
+#        h2load POST / -f 65536, and clean Stage 3 --disable-static --enable-lib-only.
+
 pkgname=libnghttp2
-pkgver=1.71.0
-pkgrel=3.1
-pkgdesc='Framing layer of HTTP/2 is implemented as a reusable C library'
+pkgver=1.72.0
+pkgrel=3.3
+pkgdesc='Framing layer of HTTP/2 is implemented as a reusable C library (compiler-agnostic PGO)'
 arch=('x86_64')
 url='https://nghttp2.org/'
 license=('MIT')
 depends=('glibc')
-provides=('libnghttp2.so')
-makedepends=('git' 'llvm' 'clang' 'openssl' 'libev' 'c-ares' 'jansson')
+provides=('libnghttp2.so=14-64')
+# clang/llvm/lld are only needed when CC=clang; gcc is in base-devel.
+makedepends=('c-ares' 'git' 'jansson' 'libev' 'openssl' 'zlib')
 conflicts=('nghttp2<1.20.0-2')
+options=('!debug')
 validpgpkeys=('F4F3B91474D1EB29889BD0EF7E8403D5D673C366')
-source=("git+https://github.com/nghttp2/nghttp2.git#tag=v${pkgver}?signed"
-        'git+https://github.com/ngtcp2/munit.git'
-        'git+https://github.com/mruby/mruby.git'
-        'git+https://github.com/tatsuhiro-t/neverbleed.git')
+source=(
+  "git+https://github.com/nghttp2/nghttp2.git#tag=v${pkgver}?signed"
+  'git+https://github.com/ngtcp2/munit.git'
+  'git+https://github.com/mruby/mruby.git'
+  'git+https://github.com/tatsuhiro-t/neverbleed.git'
+)
 sha512sums=('SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+_detect_cc_kind() {
+  local -a _cc_cmd=(${CC:-cc})
+  local _ver
+  _ver="$("${_cc_cmd[@]}" --version 2>/dev/null | head -n1 || true)"
+  if [[ "$_ver" == *clang* || "$_ver" == *LLVM* ]]; then
+    printf 'clang'
+  elif [[ "$_ver" == *gcc* || "$_ver" == *GCC* || "$_ver" == *"Free Software Foundation"* ]]; then
+    printf 'gcc'
+  else
+    printf 'unknown'
+  fi
+}
+
+_setup_toolchain() {
+  local _kind="$1"
+  local _cand _ar_name _nm_name _ranlib_name _cc_base
+  export CC="${CC:-cc}"
+  export CXX="${CXX:-c++}"
+
+  case "$_kind" in
+    clang)
+      command -v llvm-ar      >/dev/null 2>&1 && export AR="$(command -v llvm-ar)"
+      command -v llvm-nm      >/dev/null 2>&1 && export NM="$(command -v llvm-nm)"
+      command -v llvm-ranlib  >/dev/null 2>&1 && export RANLIB="$(command -v llvm-ranlib)"
+      command -v llvm-strip   >/dev/null 2>&1 && export STRIP="$(command -v llvm-strip)"
+      command -v llvm-objcopy >/dev/null 2>&1 && export OBJCOPY="$(command -v llvm-objcopy)"
+      command -v llvm-objdump >/dev/null 2>&1 && export OBJDUMP="$(command -v llvm-objdump)"
+      command -v llvm-readelf >/dev/null 2>&1 && export READELF="$(command -v llvm-readelf)"
+      if [[ " ${LDFLAGS:-} " != *" -fuse-ld="* ]] && command -v ld.lld >/dev/null 2>&1; then
+        export LDFLAGS="${LDFLAGS:+${LDFLAGS} }-fuse-ld=lld"
+      fi
+      ;;
+    gcc)
+      _cc_base="$(basename "${CC%% *}")"
+      case "$_cc_base" in
+        gcc-*)
+          _ar_name="${_cc_base/gcc/gcc-ar}"
+          _nm_name="${_cc_base/gcc/gcc-nm}"
+          _ranlib_name="${_cc_base/gcc/gcc-ranlib}"
+          ;;
+        *)
+          _ar_name=gcc-ar
+          _nm_name=gcc-nm
+          _ranlib_name=gcc-ranlib
+          ;;
+      esac
+      for _cand in "$_ar_name" gcc-ar; do
+        command -v "$_cand" >/dev/null 2>&1 && { export AR="$(command -v "$_cand")"; break; }
+      done
+      for _cand in "$_nm_name" gcc-nm; do
+        command -v "$_cand" >/dev/null 2>&1 && { export NM="$(command -v "$_cand")"; break; }
+      done
+      for _cand in "$_ranlib_name" gcc-ranlib; do
+        command -v "$_cand" >/dev/null 2>&1 && { export RANLIB="$(command -v "$_cand")"; break; }
+      done
+      ;;
+  esac
+}
+
+_sanitize_cflags() {
+  local _kind="$1" _in="$2"
+  local -a _toks _out=()
+  read -r -a _toks <<< "$_in"
+  local _i=0 _n="${#_toks[@]}" _t _nxt
+
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+    if [[ "$_kind" == clang && "$_t" == "-mllvm" ]]; then
+      case "$_nxt" in
+        -polly*|-enable-dfa-jump-thread*|-enable-gvn-hoist*|-adce-remove-loops*|\
+        -enable-loop-flatten*|-enable-unroll-and-jam*|-enable-loop-distribute*|\
+        -unroll-runtime-multi-exit*|-aggressive-ext-opt*)
+          _i=$(( _i + 2 ))
+          continue
+          ;;
+      esac
+    fi
+    case "$_t" in
+      -fopenmp|-fopenmp-version=*|-fwhole-program-vtables|-fsplit-lto-unit|-fmerge-all-constants)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+    esac
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  if [[ "$_kind" == clang ]]; then
+    _out+=(-mllvm -enable-dfa-jump-thread=false)
+  fi
+
+  printf '%s' "${_out[*]}"
+}
+
+_sanitize_ldflags() {
+  local _kind="$1" _in="$2"
+  local -a _toks _out=()
+  read -r -a _toks <<< "$_in"
+  local _i=0 _j _n="${#_toks[@]}" _t _nxt _has_mimalloc
+
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+    if [[ "$_t" == "-Wl,--push-state" ]]; then
+      _j=$(( _i + 1 ))
+      _has_mimalloc=0
+      while (( _j < _n )) && [[ "${_toks[_j]}" != "-Wl,--pop-state" ]]; do
+        [[ "${_toks[_j]}" == "-lmimalloc" ]] && _has_mimalloc=1
+        _j=$(( _j + 1 ))
+      done
+      if (( _j < _n && _has_mimalloc )); then
+        _i=$(( _j + 1 ))
+        continue
+      fi
+    fi
+    if [[ "$_kind" == clang && "$_t" == "-Wl,-mllvm" ]]; then
+      case "$_nxt" in
+        -Wl,-polly*|-Wl,-enable-dfa-jump-thread*|-Wl,-enable-gvn-hoist*|-Wl,-adce-remove-loops*|\
+        -Wl,-enable-loop-flatten*|-Wl,-enable-unroll-and-jam*|-Wl,-enable-loop-distribute*|\
+        -Wl,-unroll-runtime-multi-exit*|-Wl,-aggressive-ext-opt*)
+          _i=$(( _i + 2 ))
+          continue
+          ;;
+      esac
+    fi
+    case "$_t" in
+      -lmimalloc|-lpthread|-lstdc++|-lm|-ldl|-fopenmp|-fopenmp-version=*|-fwhole-program-vtables|-fsplit-lto-unit|-fmerge-all-constants)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+      -Wl,--icf=all)
+        _out+=("-Wl,--icf=safe")
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+    esac
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  if [[ "$_kind" == clang && " ${_out[*]} " == *" -fuse-ld=lld "* ]]; then
+    _out+=(-Wl,-mllvm -Wl,-enable-dfa-jump-thread=false)
+  fi
+
+  printf '%s' "${_out[*]}"
+}
+
+_cc_supports_flag() {
+  local _flag="$1" _ldflags="${2:-}" _tdir _rc
+  local -a _cc_cmd=(${CC:-cc})
+  _tdir="$(mktemp -d "${srcdir:-.}/.nghttp2-check.XXXXXX")"
+  printf 'int main(void){return 0;}\n' > "$_tdir/x.c"
+  "${_cc_cmd[@]}" "$_tdir/x.c" -o "$_tdir/x" $_ldflags "$_flag" >/dev/null 2>&1
+  _rc=$?
+  rm -rf "$_tdir"
+  return $_rc
+}
+
+_merge_profraw_dir() {
+  local _raw_dir="$1"
+  local _out_file="$2"
+  shift 2
+
+  shopt -s nullglob
+  local -a _files=("$_raw_dir"/*.profraw)
+  shopt -u nullglob
+  (( ${#_files[@]} > 0 )) || return 1
+
+  llvm-profdata merge \
+    -num-threads="$(nproc)" \
+    --failure-mode=all \
+    -sparse \
+    -output="$_out_file" \
+    "$@" \
+    "${_files[@]}"
+
+  [[ -s "$_out_file" ]]
+}
+
+# Prefer the real ELF binary in src/.libs/ over the libtool shell wrapper
+# so signals hit the process directly and never orphan a child daemon.
+_resolve_app() {
+  local _repo="$1" _name="$2"
+  if [[ -x "$_repo/src/.libs/$_name" ]]; then
+    printf '%s' "$_repo/src/.libs/$_name"
+  elif [[ -x "$_repo/src/$_name" ]]; then
+    printf '%s' "$_repo/src/$_name"
+  else
+    printf ''
+  fi
+}
+
+_wait_port() {
+  local _port="$1" _i
+  for _i in $(seq 1 60); do
+    (exec 3<>"/dev/tcp/127.0.0.1/${_port}") 2>/dev/null && return 0
+    sleep 0.05
+  done
+  return 1
+}
+
+_run_pgo_workload() {
+  local _label="$1"
+  local _llvm_prof="${2:-}"
+  local _repo="$PWD"
+
+  (
+    [[ -n "$_llvm_prof" ]] && export LLVM_PROFILE_FILE="$_llvm_prof"
+    export LD_LIBRARY_PATH="$_repo/lib/.libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+    local _test_rc=0
+    local _spid=""
+    stop_server() {
+      local _k
+      if [[ -n "${_spid:-}" ]]; then
+        kill -TERM "$_spid" 2>/dev/null || true
+        for _k in $(seq 1 30); do
+          kill -0 "$_spid" 2>/dev/null || break
+          sleep 0.1
+        done
+        kill -KILL "$_spid" 2>/dev/null || true
+        wait "$_spid" 2>/dev/null || true
+        _spid=""
+      fi
+    }
+    trap stop_server EXIT
+
+    msg2 "PGO training (${_label}): running full make check"
+    make check || _test_rc=$?
+
+    if (( _test_rc != 0 )) && [[ "$_label" == "CS-PGO" ]]; then
+      warning "CS-PGO make check failed (rc=${_test_rc}); aborting CS-PGO to avoid poisoning Stage 3"
+      exit "$_test_rc"
+    fi
+
+    local _server _client _h2load _deflatehd _inflatehd
+    _server="$(_resolve_app "$_repo" nghttpd)"
+    _client="$(_resolve_app "$_repo" nghttp)"
+    _h2load="$(_resolve_app "$_repo" h2load)"
+    _deflatehd="$(_resolve_app "$_repo" deflatehd)"
+    _inflatehd="$(_resolve_app "$_repo" inflatehd)"
+
+    local _wdir="$srcdir/nghttp2-pgo-work"
+    rm -rf "$_wdir"
+    mkdir -p "$_wdir/certs" "$_wdir/htdocs"
+
+    # 1) Direct HPACK encoder/decoder workload via deflatehd | inflatehd
+    if [[ -n "$_deflatehd" && -n "$_inflatehd" ]]; then
+      msg2 "PGO training (${_label}): HPACK deflatehd/inflatehd workload"
+      cat > "$_wdir/hpack.json" <<'EOF'
+{"cases":[
+  {"headers":[{":method":"GET"},{":scheme":"https"},{":path":"/index.html"},{":authority":"127.0.0.1"},{"accept":"text/html,application/xhtml+xml,application/xml;q=0.9"},{"accept-encoding":"gzip, deflate, br, zstd"},{"accept-language":"en-US,en;q=0.9,de;q=0.8"},{"user-agent":"Mozilla/5.0 (X11; Linux x86_64) PGO"}]},
+  {"headers":[{":method":"GET"},{":scheme":"https"},{":path":"/api.json"},{":authority":"127.0.0.1"},{"accept":"application/json"},{"accept-encoding":"gzip, deflate, br"},{"cache-control":"no-cache"},{"referer":"https://127.0.0.1/index.html"},{"cookie":"session=0123456789abcdef; theme=dark; pref=compact"},{"authorization":"Bearer example-token-0123456789abcdefghijklmnopqrstuvwxyz"}]},
+  {"headers":[{":method":"POST"},{":scheme":"https"},{":path":"/upload"},{":authority":"127.0.0.1"},{"content-type":"application/octet-stream"},{"content-length":"10240"},{"x-request-id":"f47ac10b-58cc-4372-a567-0e02b2c3d479"},{"x-custom-header":"value-abcdefghijklmnopqrstuvwxyz-0123456789"}]},
+  {"headers":[{":status":"200"},{"content-type":"application/json; charset=utf-8"},{"cache-control":"public, max-age=3600"},{"etag":"\"abcdef1234567890\""},{"vary":"Accept-Encoding"},{"strict-transport-security":"max-age=63072000; includeSubDomains"}]}
+]}
+EOF
+      local _r _tbl
+      for _tbl in 4096 512 256; do
+        for _r in $(seq 1 15); do
+          timeout -k 2 10 "$_deflatehd" -c "$_tbl" < "$_wdir/hpack.json" 2>/dev/null \
+            | timeout -k 2 10 "$_inflatehd" -c "$_tbl" >/dev/null 2>&1 || true
+        done
+      done
+    fi
+
+    if [[ -n "$_server" && -n "$_client" && -n "$_h2load" ]]; then
+      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+        -keyout "$_wdir/certs/server.key" \
+        -out "$_wdir/certs/server.crt" \
+        -subj '/CN=localhost' \
+        -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' >/dev/null 2>&1 || true
+
+      dd if=/dev/urandom of="$_wdir/htdocs/tiny.bin"   bs=64  count=1   status=none 2>/dev/null || true
+      dd if=/dev/urandom of="$_wdir/htdocs/small.bin"  bs=1K  count=10  status=none 2>/dev/null || true
+      dd if=/dev/urandom of="$_wdir/htdocs/medium.bin" bs=1K  count=100 status=none 2>/dev/null || true
+      dd if=/dev/urandom of="$_wdir/htdocs/large.bin"  bs=1M  count=5   status=none 2>/dev/null || true
+      dd if=/dev/urandom of="$_wdir/htdocs/image.jpg"  bs=1K  count=50  status=none 2>/dev/null || true
+      cat > "$_wdir/htdocs/index.html" <<'EOF'
+<!DOCTYPE html><html><head><title>HTTP/2 Test</title></head>
+<body><h1>nghttp2 PGO Training</h1><img src="image.jpg"></body></html>
+EOF
+      cat > "$_wdir/htdocs/api.json" <<'EOF'
+{"status":"ok","data":[1,2,3,4,5]}
+EOF
+
+      local _tls_port=$((18443 + RANDOM % 10000))
+      local _h2c_port=$((_tls_port + 1))
+      local _ok=0 _fail=0 _i _file
+      local -a _batch_pids=()
+
+      _run_cli() {
+        if timeout -k 2 10 "$@" >/dev/null 2>&1; then
+          _ok=$((_ok + 1))
+        else
+          _fail=$((_fail + 1))
+        fi
+      }
+
+      if [[ -s "$_wdir/certs/server.crt" ]]; then
+        msg2 "PGO training (${_label}): TLS HTTP/2 workload on 127.0.0.1:${_tls_port}"
+        timeout -k 3 90 "$_server" -a 127.0.0.1 -m 128 -d "$_wdir/htdocs" \
+          -p '/index.html=/api.json,/image.jpg' --echo-upload \
+          "$_tls_port" "$_wdir/certs/server.key" "$_wdir/certs/server.crt" \
+          >/dev/null 2>&1 &
+        _spid=$!
+
+        if _wait_port "$_tls_port"; then
+          # Basic HTTPS + repeated HPACK dynamic-table hits
+          for _i in {1..10}; do
+            _run_cli "$_client" -n -y -t 5 "https://127.0.0.1:${_tls_port}/index.html"
+            _run_cli "$_client" -n -y -t 5 "https://127.0.0.1:${_tls_port}/api.json"
+          done
+
+          # Multi-request multiplexing + RFC 9218 priority + frame padding
+          _run_cli "$_client" -n -y -t 5 -m 10 -b 16 \
+            --extpri='u=1,i' --extpri='u=3' --extpri='u=5,i' \
+            "https://127.0.0.1:${_tls_port}/index.html" \
+            "https://127.0.0.1:${_tls_port}/api.json" \
+            "https://127.0.0.1:${_tls_port}/image.jpg" \
+            "https://127.0.0.1:${_tls_port}/small.bin"
+
+          # Transfer sizes (tiny 64B -> 5 MiB)
+          for _file in tiny.bin small.bin medium.bin large.bin; do
+            _run_cli "$_client" -n -y -t 10 "https://127.0.0.1:${_tls_port}/${_file}"
+          done
+
+          # HPACK dynamic table resizes (-c decoder, --encoder-header-table-size encoder) & CONTINUATION
+          _run_cli "$_client" -n -y -t 5 -c 1024 -c 4096 "https://127.0.0.1:${_tls_port}/index.html"
+          _run_cli "$_client" -n -y -t 5 -c 0 --encoder-header-table-size=8192 \
+            -H 'x-extra-a: alpha-beta-gamma-delta' -H 'x-extra-b: 0123456789abcdef' \
+            "https://127.0.0.1:${_tls_port}/medium.bin"
+          _run_cli "$_client" -n -y -t 5 --continuation "https://127.0.0.1:${_tls_port}/index.html"
+
+          # Flow control: stream (-w) and connection (-W) windows
+          _run_cli "$_client" -n -y -t 8 -w 16 -W 16 "https://127.0.0.1:${_tls_port}/medium.bin"
+          _run_cli "$_client" -n -y -t 10 -w 24 -W 24 "https://127.0.0.1:${_tls_port}/large.bin"
+
+          # POST & PUT uploads with bodies + trailers (--echo-upload)
+          _run_cli "$_client" -n -y -t 8 -H ':method: POST' \
+            -d "$_wdir/htdocs/small.bin" --trailer 'x-pgo-trailer: ok' \
+            "https://127.0.0.1:${_tls_port}/upload"
+          _run_cli "$_client" -n -y -t 10 -H ':method: PUT' \
+            -d "$_wdir/htdocs/medium.bin" --trailer 'x-pgo-put: done' \
+            "https://127.0.0.1:${_tls_port}/upload-med"
+
+          # Error path (404)
+          timeout -k 2 5 "$_client" -n -y -t 5 "https://127.0.0.1:${_tls_port}/nonexistent.html" >/dev/null 2>&1 || true
+
+          # Multi-threaded high-concurrency load (TLS: GET, flow control, POST, max-frame-size 64K)
+          msg2 "PGO training (${_label}): h2load TLS concurrency passes"
+          _run_cli "$_h2load" -t 4 -c 16 -m 16 -n 4000 \
+            "https://127.0.0.1:${_tls_port}/index.html" \
+            "https://127.0.0.1:${_tls_port}/api.json" \
+            "https://127.0.0.1:${_tls_port}/tiny.bin"
+          _run_cli "$_h2load" -t 2 -c 8 -m 8 -n 800 -w 16 -W 16 -f 65536 \
+            "https://127.0.0.1:${_tls_port}/medium.bin"
+          _run_cli "$_h2load" -t 2 -c 8 -m 8 -n 600 \
+            -d "$_wdir/htdocs/small.bin" \
+            "https://127.0.0.1:${_tls_port}/upload"
+
+          # Rapid connection open/close churn (wait ONLY on client batch PIDs, never _spid!)
+          msg2 "PGO training (${_label}): rapid connection churn"
+          _batch_pids=()
+          for _i in {1..20}; do
+            timeout -k 1 3 "$_client" -n -y -t 3 "https://127.0.0.1:${_tls_port}/api.json" >/dev/null 2>&1 &
+            _batch_pids+=($!)
+            if (( ${#_batch_pids[@]} >= 5 )); then
+              wait "${_batch_pids[@]}" 2>/dev/null || true
+              _batch_pids=()
+            fi
+          done
+          (( ${#_batch_pids[@]} > 0 )) && { wait "${_batch_pids[@]}" 2>/dev/null || true; _batch_pids=(); }
+        fi
+        stop_server
+      fi
+
+      # HTTP/2 Cleartext (h2c) + server trailer + HTTP/1.1 -> h2c Upgrade (-u) + h2load h2c
+      msg2 "PGO training (${_label}): h2c workload on 127.0.0.1:${_h2c_port}"
+      timeout -k 3 60 "$_server" --no-tls -a 127.0.0.1 -m 128 -d "$_wdir/htdocs" \
+        --trailer 'x-srv-trailer: ok' "$_h2c_port" >/dev/null 2>&1 &
+      _spid=$!
+
+      if _wait_port "$_h2c_port"; then
+        for _i in {1..6}; do
+          _run_cli "$_client" -n -t 5 "http://127.0.0.1:${_h2c_port}/index.html"
+          _run_cli "$_client" -n -t 5 -u "http://127.0.0.1:${_h2c_port}/api.json"
+        done
+        _run_cli "$_h2load" -t 4 -c 16 -m 16 -n 4000 \
+          "http://127.0.0.1:${_h2c_port}/index.html" \
+          "http://127.0.0.1:${_h2c_port}/api.json"
+      fi
+      stop_server
+
+      msg2 "HTTP/2 training transfers (${_label}): ok=${_ok} failed=${_fail}"
+    else
+      warning "nghttpd/nghttp/h2load not built; relying on make check + HPACK profile"
+    fi
+
+    rm -rf "$_wdir"
+    exit "$_test_rc"
+  )
+}
 
 prepare() {
   cd nghttp2
 
-  # Configure submodules
   git config --file=.gitmodules submodule.tests/munit.url ../munit/
   git config --file=.gitmodules submodule.third-party/mruby.url ../mruby/
   git config --file=.gitmodules submodule.third-party/neverbleed.url ../neverbleed/
@@ -28,352 +443,149 @@ prepare() {
   git -c protocol.file.allow=always submodule update
 
   autoreconf -vfi
-
-  # Generate test certificates
-  cd "$srcdir"
-  openssl req -new -x509 -days 365 -nodes \
-    -out server.crt -keyout server.key \
-    -subj "/CN=localhost" \
-    -addext "subjectAltName=DNS:localhost" 2>/dev/null
 }
 
 build() {
   cd nghttp2
 
-  # PGO directories
-  local pgo_dir="$srcdir/pgo-data"
-  mkdir -p "$pgo_dir"
+  local _cc_kind
+  _cc_kind="$(_detect_cc_kind)"
+  _setup_toolchain "$_cc_kind"
+  msg2 "Detected compiler family: ${_cc_kind} (CC=${CC})"
 
-  # Store original flags
-  local orig_cflags="$CFLAGS"
-  local orig_cxxflags="$CXXFLAGS"
-  local orig_ldflags="$LDFLAGS"
+  local _orig_cppflags="${CPPFLAGS:-}"
+  local _orig_cflags _orig_cxxflags _orig_ldflags
+  _orig_cflags="$(_sanitize_cflags "$_cc_kind" "${CFLAGS:-}")"
+  _orig_cxxflags="$(_sanitize_cflags "$_cc_kind" "${CXXFLAGS:-}")"
+  _orig_ldflags="$(_sanitize_ldflags "$_cc_kind" "${LDFLAGS:-}")"
 
-  # Use clang
-  export CC=clang
-  export CXX=clang++
+  local _pgo_dir="$srcdir/pgo-data"
+  rm -rf "$_pgo_dir" "$srcdir/nghttp2-pgo-work"
+  mkdir -p "$_pgo_dir"
 
-  ######################################################################
-  # STAGE 1: Standard PGO Instrumentation
-  ######################################################################
-  msg2 "════════════════════════════════════════════════════════════"
-  msg2 "STAGE 1/3: Standard PGO Instrumentation"
-  msg2 "════════════════════════════════════════════════════════════"
+  case "$_cc_kind" in
+    clang)
+      if ! command -v llvm-profdata >/dev/null 2>&1; then
+        warning "llvm-profdata not found; building without PGO"
+        CPPFLAGS="$_orig_cppflags" CFLAGS="$_orig_cflags" CXXFLAGS="$_orig_cxxflags" LDFLAGS="$_orig_ldflags" \
+          ./configure --prefix=/usr --disable-static --disable-examples --enable-lib-only
+        make
+        return 0
+      fi
 
-  export CFLAGS="$orig_cflags -fprofile-generate"
-  export CXXFLAGS="$orig_cxxflags -fprofile-generate"
-  export LDFLAGS="$orig_ldflags -fprofile-generate"
-  export LLVM_PROFILE_FILE="$pgo_dir/stage1-%p-%m.profraw"
+      local _ir_raw="$_pgo_dir/ir-raw"
+      local _cs_raw="$_pgo_dir/cs-raw"
+      local _ir_data="$_pgo_dir/stage1.profdata"
+      local _merged="$_pgo_dir/merged.profdata"
+      local _use_prof=""
+      local _mllvm="-mllvm -vp-counters-per-site=16 -mllvm -runtime-counter-relocation -mllvm -enable-value-profiling"
+      local _silence_cf="-Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -Wno-backend-plugin -mllvm -no-pgo-warn-mismatch=true -mllvm -pgo-warn-missing-function=false"
+      local _silence_lf=""
+      [[ " $_orig_ldflags " == *" -fuse-ld=lld "* ]] && _silence_lf="-Wl,--no-lto-pgo-warn-mismatch"
 
-  ./configure \
-    --prefix=/usr \
-    --disable-static \
-    --enable-app
+      mkdir -p "$_ir_raw" "$_cs_raw"
 
-  make -j"$(nproc)"
+      msg2 "LLVM PGO Stage 1/3: IR instrumentation"
+      make distclean >/dev/null 2>&1 || true
+      CPPFLAGS="$_orig_cppflags" \
+      CFLAGS="$_orig_cflags -fprofile-generate=$_ir_raw -fprofile-update=atomic $_mllvm" \
+      CXXFLAGS="$_orig_cxxflags -fprofile-generate=$_ir_raw -fprofile-update=atomic $_mllvm" \
+      LDFLAGS="$_orig_ldflags -fprofile-generate=$_ir_raw" \
+        ./configure --prefix=/usr --disable-static --enable-app
+      make
+      _run_pgo_workload "IR-PGO" "$_ir_raw/%16m.profraw" \
+        || warning "Stage 1 make check returned non-zero; continuing with collected profile"
 
-  # Run comprehensive HTTP/2 training workload
-  msg2 "Running Stage 1 training workload..."
-
-  # Built-in tests
-  msg2 "→ Running built-in tests..."
-  make -j1 check 2>&1 | head -100 || true
-
-  # Custom HTTP/2 protocol workload
-  if [[ -x src/nghttpd ]] && [[ -x src/nghttp ]] && [[ -x src/h2load ]]; then
-    msg2 "→ Running HTTP/2 protocol workload..."
-
-    local test_dir="$srcdir/test-stage1"
-    mkdir -p "$test_dir"
-    cd "$test_dir"
-
-    # Create test files
-    dd if=/dev/urandom of=small.bin bs=1K count=10 2>/dev/null
-    dd if=/dev/urandom of=medium.bin bs=1K count=100 2>/dev/null
-    dd if=/dev/urandom of=large.bin bs=1M count=5 2>/dev/null
-
-    cat > index.html <<'EOF'
-<!DOCTYPE html><html><head><title>HTTP/2 Test</title></head>
-<body><h1>nghttp2 PGO Training</h1><img src="image.jpg"></body></html>
-EOF
-    cat > api.json <<'EOF'
-{"status":"ok","data":[1,2,3,4,5]}
-EOF
-    dd if=/dev/urandom of=image.jpg bs=1K count=50 2>/dev/null
-
-    cp "$srcdir/server.crt" "$srcdir/server.key" .
-
-    local server="$srcdir/nghttp2/src/nghttpd"
-    local client="$srcdir/nghttp2/src/nghttp"
-    local h2load="$srcdir/nghttp2/src/h2load"
-
-    # Test 1: Basic HTTPS connections
-    msg2 "  [1/10] Basic HTTPS connections..."
-    for port in 8443; do
-      timeout 15 "$server" -d "$test_dir" "$port" server.key server.crt >/dev/null 2>&1 &
-      local spid=$!
-      sleep 2
-
-      for i in {1..5}; do
-        timeout 3 "$client" -nv https://localhost:$port/index.html >/dev/null 2>&1 || true
-        timeout 3 "$client" -nv https://localhost:$port/api.json >/dev/null 2>&1 || true
-      done
-
-      kill $spid 2>/dev/null || true
-      wait $spid 2>/dev/null || true
-      sleep 1
-    done
-
-    # Test 2: Multiple concurrent streams
-    msg2 "  [2/10] Multiple concurrent streams..."
-    timeout 15 "$server" -d "$test_dir" 8443 server.key server.crt >/dev/null 2>&1 &
-    local spid=$!
-    sleep 2
-
-    timeout 5 "$client" -nv -m 10 https://localhost:8443/index.html \
-      https://localhost:8443/api.json https://localhost:8443/image.jpg \
-      https://localhost:8443/small.bin >/dev/null 2>&1 || true
-
-    kill $spid 2>/dev/null || true
-    wait $spid 2>/dev/null || true
-    sleep 1
-
-    # Test 3: Different transfer sizes
-    msg2 "  [3/10] Various transfer sizes..."
-    timeout 15 "$server" -d "$test_dir" 8443 server.key server.crt >/dev/null 2>&1 &
-    local spid=$!
-    sleep 2
-
-    for file in small.bin medium.bin large.bin; do
-      timeout 5 "$client" -nv https://localhost:8443/$file >/dev/null 2>&1 || true
-    done
-
-    kill $spid 2>/dev/null || true
-    wait $spid 2>/dev/null || true
-    sleep 1
-
-    # Test 4: HPACK compression (different header table sizes)
-    msg2 "  [4/10] HPACK compression..."
-    timeout 15 "$server" -d "$test_dir" 8443 server.key server.crt >/dev/null 2>&1 &
-    local spid=$!
-    sleep 2
-
-    "$client" -nv -t 4096 https://localhost:8443/index.html >/dev/null 2>&1 || true
-    "$client" -nv -t 8192 https://localhost:8443/medium.bin >/dev/null 2>&1 || true
-
-    kill $spid 2>/dev/null || true
-    wait $spid 2>/dev/null || true
-    sleep 1
-
-    # Test 5: Flow control (different window sizes)
-    msg2 "  [5/10] Flow control..."
-    timeout 15 "$server" -d "$test_dir" 8443 server.key server.crt >/dev/null 2>&1 &
-    local spid=$!
-    sleep 2
-
-    "$client" -nv -w 16 https://localhost:8443/medium.bin >/dev/null 2>&1 || true
-    "$client" -nv -w 24 https://localhost:8443/large.bin >/dev/null 2>&1 || true
-
-    kill $spid 2>/dev/null || true
-    wait $spid 2>/dev/null || true
-    sleep 1
-
-    # Test 6: Server push
-    msg2 "  [6/10] Server push..."
-    timeout 15 "$server" -d "$test_dir" --push=/api.json 8443 server.key server.crt >/dev/null 2>&1 &
-    local spid=$!
-    sleep 2
-
-    "$client" -nv https://localhost:8443/index.html >/dev/null 2>&1 || true
-    "$client" -nv --no-push https://localhost:8443/index.html >/dev/null 2>&1 || true
-
-    kill $spid 2>/dev/null || true
-    wait $spid 2>/dev/null || true
-    sleep 1
-
-    # Test 7: HTTP/2 Cleartext (h2c)
-    msg2 "  [7/10] HTTP/2 Cleartext (h2c)..."
-    timeout 15 "$server" --no-tls -d "$test_dir" 8080 >/dev/null 2>&1 &
-    local spid=$!
-    sleep 2
-
-    for i in {1..3}; do
-      timeout 3 "$client" -nv http://localhost:8080/index.html >/dev/null 2>&1 || true
-      timeout 3 "$client" -nv http://localhost:8080/api.json >/dev/null 2>&1 || true
-    done
-
-    kill $spid 2>/dev/null || true
-    wait $spid 2>/dev/null || true
-    sleep 1
-
-    # Test 8: Load testing with h2load
-    msg2 "  [8/10] Load testing..."
-    timeout 20 "$server" -d "$test_dir" 8443 server.key server.crt >/dev/null 2>&1 &
-    local spid=$!
-    sleep 2
-
-    timeout 10 "$h2load" -n 1000 -c 10 -m 5 https://localhost:8443/index.html >/dev/null 2>&1 || true
-    timeout 10 "$h2load" -n 500 -c 5 -m 3 https://localhost:8443/api.json >/dev/null 2>&1 || true
-
-    kill $spid 2>/dev/null || true
-    wait $spid 2>/dev/null || true
-    sleep 1
-
-    # Test 9: Error cases
-    msg2 "  [9/10] Error handling..."
-    timeout 15 "$server" -d "$test_dir" 8443 server.key server.crt >/dev/null 2>&1 &
-    local spid=$!
-    sleep 2
-
-    "$client" -nv https://localhost:8443/nonexistent.html >/dev/null 2>&1 || true
-    timeout 2 "$client" -nv https://localhost:9999/ >/dev/null 2>&1 || true
-
-    kill $spid 2>/dev/null || true
-    wait $spid 2>/dev/null || true
-    sleep 1
-
-    # Test 10: Rapid connections
-    msg2 "  [10/10] Rapid connection stress..."
-    timeout 20 "$server" -d "$test_dir" 8443 server.key server.crt >/dev/null 2>&1 &
-    local spid=$!
-    sleep 2
-
-    for i in {1..20}; do
-      timeout 2 "$client" -nv https://localhost:8443/api.json >/dev/null 2>&1 &
-      [[ $((i % 5)) -eq 0 ]] && sleep 0.3
-    done
-    wait
-
-    kill $spid 2>/dev/null || true
-    wait $spid 2>/dev/null || true
-
-    cd "$srcdir/nghttp2"
-    msg2 "✓ Stage 1 HTTP/2 workload complete"
-  fi
-
-  # Collect and merge Stage 1 profiles
-  msg2 "Collecting Stage 1 profiles..."
-  local prof_count=$(find "$pgo_dir" -name "stage1-*.profraw" 2>/dev/null | wc -l)
-  msg2 "  Found $prof_count profile files"
-
-  if [[ $prof_count -eq 0 ]]; then
-    error "No Stage 1 profiles generated!"
-    return 1
-  fi
-
-  llvm-profdata merge -output="$pgo_dir/stage1.profdata" "$pgo_dir"/stage1-*.profraw || {
-    error "Failed to merge Stage 1 profiles"
-    return 1
-  }
-
-  msg2 "✓ Stage 1: $(stat -c%s "$pgo_dir/stage1.profdata" 2>/dev/null || echo '0') bytes"
-
-  ######################################################################
-  # STAGE 2: Context-Sensitive PGO
-  ######################################################################
-  msg2 "════════════════════════════════════════════════════════════"
-  msg2 "STAGE 2/3: CS-PGO Instrumentation"
-  msg2 "════════════════════════════════════════════════════════════"
-
-  make clean
-
-  export CFLAGS="$orig_cflags -fprofile-use=$pgo_dir/stage1.profdata -fcs-profile-generate"
-  export CXXFLAGS="$orig_cxxflags -fprofile-use=$pgo_dir/stage1.profdata -fcs-profile-generate"
-  export LDFLAGS="$orig_ldflags -fprofile-use=$pgo_dir/stage1.profdata -fcs-profile-generate"
-  export LLVM_PROFILE_FILE="$pgo_dir/stage2-%p-%m.profraw"
-
-  ./configure \
-    --prefix=/usr \
-    --disable-static \
-    --enable-app
-
-  make -j"$(nproc)"
-
-  # Run abbreviated workload for CS-PGO
-  msg2 "Running Stage 2 training workload..."
-  make -j1 check 2>&1 | head -50 || true
-
-  if [[ -x src/nghttpd ]] && [[ -x src/nghttp ]]; then
-    msg2 "→ CS-PGO HTTP/2 tests..."
-    cd "$srcdir/test-stage1"  # Reuse test directory
-
-    for test in {1..5}; do
-      timeout 15 "$srcdir/nghttp2/src/nghttpd" -d "$test_dir" 8443 server.key server.crt >/dev/null 2>&1 &
-      local spid=$!
-      sleep 2
-
-      timeout 3 "$srcdir/nghttp2/src/nghttp" -nv https://localhost:8443/index.html >/dev/null 2>&1 || true
-      timeout 3 "$srcdir/nghttp2/src/nghttp" -nv https://localhost:8443/medium.bin >/dev/null 2>&1 || true
-
-      kill $spid 2>/dev/null || true
-      wait $spid 2>/dev/null || true
-      sleep 1
-    done
-
-    cd "$srcdir/nghttp2"
-  fi
-
-  # Merge CS profiles
-  msg2 "Collecting Stage 2 profiles..."
-  local cs_count=$(find "$pgo_dir" -name "stage2-*.profraw" 2>/dev/null | wc -l)
-  msg2 "  Found $cs_count CS profile files"
-
-  if [[ $cs_count -gt 0 ]]; then
-    llvm-profdata merge -output="$pgo_dir/stage2.profdata" "$pgo_dir"/stage2-*.profraw || {
-      msg2 "⚠ Failed to merge Stage 2 profiles, using Stage 1"
-      cp "$pgo_dir/stage1.profdata" "$pgo_dir/merged.profdata"
-    }
-
-    if [[ -f "$pgo_dir/stage2.profdata" ]]; then
-      llvm-profdata merge \
-        -output="$pgo_dir/merged.profdata" \
-        "$pgo_dir/stage1.profdata" \
-        "$pgo_dir/stage2.profdata" || {
-        msg2 "⚠ Failed to merge combined profiles, using Stage 1"
-        cp "$pgo_dir/stage1.profdata" "$pgo_dir/merged.profdata"
+      _merge_profraw_dir "$_ir_raw" "$_ir_data" || {
+        error "No Stage 1 .profraw files generated!"
+        return 1
       }
-      msg2 "✓ Merged: $(stat -c%s "$pgo_dir/merged.profdata" 2>/dev/null || echo '0') bytes"
-    fi
-  else
-    msg2 "⚠ No CS profiles, using Stage 1"
-    cp "$pgo_dir/stage1.profdata" "$pgo_dir/merged.profdata"
-  fi
+      _use_prof="$_ir_data"
 
-  ######################################################################
-  # STAGE 3: Final Optimized Build
-  ######################################################################
-  msg2 "════════════════════════════════════════════════════════════"
-  msg2 "STAGE 3/3: Final Optimized Build"
-  msg2 "════════════════════════════════════════════════════════════"
+      if _cc_supports_flag "-fcs-profile-generate=$_cs_raw" "$_orig_ldflags"; then
+        msg2 "LLVM PGO Stage 2/3: CS-PGO instrumentation"
+        make distclean >/dev/null 2>&1 || true
+        CPPFLAGS="$_orig_cppflags" \
+        CFLAGS="$_orig_cflags -fprofile-use=$_ir_data -fcs-profile-generate=$_cs_raw -fprofile-update=atomic $_mllvm $_silence_cf" \
+        CXXFLAGS="$_orig_cxxflags -fprofile-use=$_ir_data -fcs-profile-generate=$_cs_raw -fprofile-update=atomic $_mllvm $_silence_cf" \
+        LDFLAGS="$_orig_ldflags -fprofile-use=$_ir_data -fcs-profile-generate=$_cs_raw${_silence_lf:+ $_silence_lf}" \
+          ./configure --prefix=/usr --disable-static --enable-app
+        make
 
-  make clean
+        if _run_pgo_workload "CS-PGO" "$_cs_raw/%16m.profraw"; then
+          # Merge order per LLVM CS-PGO docs: stage-1 .profdata FIRST.
+          if _merge_profraw_dir "$_cs_raw" "$_merged" "$_ir_data"; then
+            _use_prof="$_merged"
+          else
+            warning "No CS-PGO .profraw files produced; keeping stage-1 IR profile"
+          fi
+        else
+          warning "Stage 2 CS-PGO failed make check; keeping verified stage-1 IR profile"
+        fi
+      fi
 
-  unset LLVM_PROFILE_FILE
+      msg2 "LLVM PGO Stage 3/3: final optimized build ($_use_prof)"
+      make distclean >/dev/null 2>&1 || true
+      CPPFLAGS="$_orig_cppflags" \
+      CFLAGS="$_orig_cflags -fprofile-use=$_use_prof $_silence_cf" \
+      CXXFLAGS="$_orig_cxxflags -fprofile-use=$_use_prof $_silence_cf" \
+      LDFLAGS="$_orig_ldflags -fprofile-use=$_use_prof${_silence_lf:+ $_silence_lf}" \
+        ./configure --prefix=/usr --disable-static --disable-examples --enable-lib-only
+      make
+      ;;
 
-  export CFLAGS="$orig_cflags -fprofile-use=$pgo_dir/merged.profdata"
-  export CXXFLAGS="$orig_cxxflags -fprofile-use=$pgo_dir/merged.profdata"
-  export LDFLAGS="$orig_ldflags -fprofile-use=$pgo_dir/merged.profdata"
+    gcc)
+      local _gcc_gen="-fprofile-generate=$_pgo_dir -fprofile-update=atomic -fprofile-correction -fprofile-reproducible=parallel-runs"
+      local _gcc_use_cf="-fprofile-use=$_pgo_dir -fprofile-correction -fprofile-reproducible=parallel-runs -fprofile-partial-training -Wno-coverage-mismatch -Wno-missing-profile"
+      local _gcc_use_lf="-fprofile-use=$_pgo_dir -fprofile-correction -fprofile-reproducible=parallel-runs"
 
-  ./configure \
-    --prefix=/usr \
-    --disable-examples \
-    --enable-lib-only
+      msg2 "GCC PGO Stage 1/2: instrumented build"
+      make distclean >/dev/null 2>&1 || true
+      CPPFLAGS="$_orig_cppflags" \
+      CFLAGS="$_orig_cflags $_gcc_gen" \
+      CXXFLAGS="$_orig_cxxflags $_gcc_gen" \
+      LDFLAGS="$_orig_ldflags $_gcc_gen" \
+        ./configure --prefix=/usr --disable-static --enable-app
+      make
+      _run_pgo_workload "GCC-PGO" \
+        || warning "Stage 1 make check returned non-zero; continuing with collected profile"
 
-  make -j"$(nproc)"
+      make distclean >/dev/null 2>&1 || true
+      if (( $(find "$_pgo_dir" -type f -name '*.gcda' 2>/dev/null | wc -l) > 0 )); then
+        msg2 "GCC PGO Stage 2/2: final optimized build"
+        CPPFLAGS="$_orig_cppflags" \
+        CFLAGS="$_orig_cflags $_gcc_use_cf" \
+        CXXFLAGS="$_orig_cxxflags $_gcc_use_cf" \
+        LDFLAGS="$_orig_ldflags $_gcc_use_lf" \
+          ./configure --prefix=/usr --disable-static --disable-examples --enable-lib-only
+      else
+        warning "No .gcda files produced; falling back to non-PGO build"
+        CPPFLAGS="$_orig_cppflags" CFLAGS="$_orig_cflags" CXXFLAGS="$_orig_cxxflags" LDFLAGS="$_orig_ldflags" \
+          ./configure --prefix=/usr --disable-static --disable-examples --enable-lib-only
+      fi
+      make
+      ;;
 
-  msg2 "✓ PGO optimization complete"
-  msg2 "════════════════════════════════════════════════════════════"
+    *)
+      warning "Unrecognized compiler (${CC}); building without PGO"
+      CPPFLAGS="$_orig_cppflags" CFLAGS="$_orig_cflags" CXXFLAGS="$_orig_cxxflags" LDFLAGS="$_orig_ldflags" \
+        ./configure --prefix=/usr --disable-static --disable-examples --enable-lib-only
+      make
+      ;;
+  esac
 }
 
 check() {
   cd nghttp2
+  _setup_toolchain "$(_detect_cc_kind)"
   make check
 }
 
 package() {
   cd nghttp2
-  make DESTDIR="$pkgdir" install
-  install -Dm644 COPYING "$pkgdir/usr/share/licenses/libnghttp2/COPYING"
+  make DESTDIR="${pkgdir}" install
+  install -Dm644 COPYING "$pkgdir/usr/share/licenses/${pkgname}/COPYING"
+  find "$pkgdir" \( -name '*.gcda' -o -name '*.gcno' -o -name '*.profraw' -o -name '*.profdata' \) -delete 2>/dev/null || true
 }
 
 # vim:set sw=2 sts=-1 et:
