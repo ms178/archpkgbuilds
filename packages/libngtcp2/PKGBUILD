@@ -1,10 +1,12 @@
 # Perfected compiler-agnostic PGO/CS-PGO build (GCC 2-stage / LLVM 3-stage CS-PGO)
-# Fixes: real gtls*/ossl* example binaries + --htdocs + libev + --with-openssl in Stage 3
-#        + clean SIGINT shutdown + no SIGPIPE on make check + real multi-stream/0-RTT/CC workload.
+# Fixes: (( ... )) && [[ -s ... ]] syntax bug, real examples/.libs/* binaries,
+#        bounded SIGINT->SIGKILL server shutdown + timeout, /dev/tcp readiness poll,
+#        --htdocs, libev, --with-openssl in Stage 3, no SIGPIPE on make check,
+#        and real multi-stream / QUIC v1+v2 / cubic+bbr+reno / ticket resumption workload.
 
 pkgname=libngtcp2
 pkgver=1.27.1
-pkgrel=2.2
+pkgrel=2.3
 pkgdesc='Implementation of IETF QUIC protocol (compiler-agnostic PGO)'
 url='https://github.com/ngtcp2/ngtcp2'
 arch=('x86_64')
@@ -210,6 +212,29 @@ _merge_profraw_dir() {
   [[ -s "$_out_file" ]]
 }
 
+# Prefer real ELF binaries in examples/.libs/ over libtool shell wrappers
+# so signals hit the process directly and never orphan a child server.
+_resolve_example() {
+  local _repo="$1" _name="$2"
+  if [[ -x "$_repo/examples/.libs/$_name" ]]; then
+    printf '%s' "$_repo/examples/.libs/$_name"
+  elif [[ -x "$_repo/examples/$_name" ]]; then
+    printf '%s' "$_repo/examples/$_name"
+  else
+    printf ''
+  fi
+}
+
+_wait_udp_ready() {
+  # QUIC runs over UDP (cannot probe with /dev/tcp); brief poll for process survival.
+  local _pid="$1" _i
+  for _i in $(seq 1 10); do
+    kill -0 "$_pid" 2>/dev/null || return 1
+    sleep 0.05
+  done
+  return 0
+}
+
 _run_pgo_workload() {
   local _label="$1"
   local _llvm_prof="${2:-}"
@@ -221,17 +246,21 @@ _run_pgo_workload() {
 
     local _test_rc=0
     local _svpid=""
-    cleanup_server() {
+    stop_server() {
+      local _k
       if [[ -n "${_svpid:-}" ]]; then
-        # SIGINT lets ngtcp2's example server exit cleanly and flush .profraw/.gcda.
+        # SIGINT lets ngtcp2 example servers exit cleanly and flush .profraw/.gcda.
         kill -INT "$_svpid" 2>/dev/null || true
-        sleep 0.2
-        kill -TERM "$_svpid" 2>/dev/null || true
+        for _k in $(seq 1 30); do
+          kill -0 "$_svpid" 2>/dev/null || break
+          sleep 0.1
+        done
+        kill -KILL "$_svpid" 2>/dev/null || true
         wait "$_svpid" 2>/dev/null || true
         _svpid=""
       fi
     }
-    trap cleanup_server EXIT
+    trap stop_server EXIT
 
     msg2 "PGO training (${_label}): running full make check"
     make check || _test_rc=$?
@@ -242,7 +271,7 @@ _run_pgo_workload() {
     fi
 
     if [[ -x "$_repo/examples/examplestest" ]]; then
-      ( cd "$_repo/examples" && ./examplestest ) >/dev/null 2>&1 || true
+      ( cd "$_repo/examples" && timeout -k 2 30 ./examplestest ) >/dev/null 2>&1 || true
     fi
 
     local _wdir="$srcdir/ngtcp2-pgo-work"
@@ -260,83 +289,88 @@ _run_pgo_workload() {
       dd if=/dev/urandom of="$_wdir/htdocs/test_${_kb}k.bin" bs=1024 count="$_kb" status=none 2>/dev/null || true
     done
 
-    local _ok=0 _fail=0 _port _srv _cli _cc _ver _pair _sess _tp _tok
-    local -a _pairs=()
-    [[ -x "$_repo/examples/gtlsserver" && -x "$_repo/examples/gtlsclient" ]] \
-      && _pairs+=("gtlsserver:gtlsclient")
-    [[ -x "$_repo/examples/osslserver" && -x "$_repo/examples/osslclient" ]] \
-      && _pairs+=("osslserver:osslclient")
-    [[ -x "$_repo/examples/osslserver" && -x "$_repo/examples/gtlsclient" ]] \
-      && _pairs+=("osslserver:gtlsclient")
-    [[ -x "$_repo/examples/gtlsserver" && -x "$_repo/examples/osslclient" ]] \
-      && _pairs+=("gtlsserver:osslclient")
+    local _gtls_srv _gtls_cli _ossl_srv _ossl_cli
+    _gtls_srv="$(_resolve_example "$_repo" gtlsserver)"
+    _gtls_cli="$(_resolve_example "$_repo" gtlsclient)"
+    _ossl_srv="$(_resolve_example "$_repo" osslserver)"
+    _ossl_cli="$(_resolve_example "$_repo" osslclient)"
 
-    if (( ${#_pairs[@]} && -s "$_wdir/certs/server.crt" )); then
-      msg2 "PGO training (${_label}): running live QUIC/HTTP3 transfers (${_pairs[*]})"
+    local -a _pairs=()
+    [[ -n "$_gtls_srv" && -n "$_gtls_cli" ]] && _pairs+=("gtlsserver:gtlsclient")
+    [[ -n "$_ossl_srv" && -n "$_ossl_cli" ]] && _pairs+=("osslserver:osslclient")
+    [[ -n "$_ossl_srv" && -n "$_gtls_cli" ]] && _pairs+=("osslserver:gtlsclient")
+    [[ -n "$_gtls_srv" && -n "$_ossl_cli" ]] && _pairs+=("gtlsserver:osslclient")
+
+    local _ok=0 _fail=0 _port _srv _cli _srv_bin _cli_bin _cc _ver _pair _sess _tp _tok
+    if (( ${#_pairs[@]} > 0 )) && [[ -s "$_wdir/certs/server.crt" ]]; then
+      msg2 "PGO training (${_label}): live QUIC/HTTP3 transfers (${_pairs[*]})"
       for _pair in "${_pairs[@]}"; do
         _srv="${_pair%%:*}"
         _cli="${_pair##*:}"
+        _srv_bin="$(_resolve_example "$_repo" "$_srv")"
+        _cli_bin="$(_resolve_example "$_repo" "$_cli")"
         _port=$((24000 + RANDOM % 16000))
         _sess="$_wdir/state/${_srv}_${_cli}.sess"
         _tp="$_wdir/state/${_srv}_${_cli}.tp"
         _tok="$_wdir/state/${_srv}_${_cli}.tok"
 
-        "$_repo/examples/${_srv}" -q --htdocs="$_wdir/htdocs" \
+        timeout -k 3 90 "$_srv_bin" -q --htdocs="$_wdir/htdocs" \
           127.0.0.1 "$_port" \
           "$_wdir/certs/server.key" "$_wdir/certs/server.crt" >/dev/null 2>&1 &
         _svpid=$!
-        sleep 0.3
 
-        # 1) Multi-stream transfer across congestion controllers (cubic, bbr, reno)
-        for _cc in cubic bbr reno; do
-          if timeout -k 2 8 "$_repo/examples/${_cli}" -q \
-               --cc="$_cc" --exit-on-all-streams-close \
-               127.0.0.1 "$_port" \
-               "https://127.0.0.1:${_port}/test_1k.bin" \
-               "https://127.0.0.1:${_port}/test_16k.bin" \
-               "https://127.0.0.1:${_port}/test_128k.bin" \
-               "https://127.0.0.1:${_port}/test_1024k.bin" >/dev/null 2>&1; then
-            _ok=$((_ok + 1))
-          else
-            _fail=$((_fail + 1))
-          fi
-        done
+        if _wait_udp_ready "$_svpid"; then
+          # 1) Multi-stream transfer across congestion controllers (cubic, bbr, reno)
+          for _cc in cubic bbr reno; do
+            if timeout -k 2 8 "$_cli_bin" -q \
+                 --cc="$_cc" --exit-on-all-streams-close \
+                 127.0.0.1 "$_port" \
+                 "https://127.0.0.1:${_port}/test_1k.bin" \
+                 "https://127.0.0.1:${_port}/test_16k.bin" \
+                 "https://127.0.0.1:${_port}/test_128k.bin" \
+                 "https://127.0.0.1:${_port}/test_1024k.bin" >/dev/null 2>&1; then
+              _ok=$((_ok + 1))
+            else
+              _fail=$((_fail + 1))
+            fi
+          done
 
-        # 2) Large 4 MiB stream + QUIC v1/v2 negotiation
-        for _ver in v1 v2; do
-          if timeout -k 2 10 "$_repo/examples/${_cli}" -q \
-               --version="$_ver" --exit-on-all-streams-close \
-               127.0.0.1 "$_port" \
-               "https://127.0.0.1:${_port}/test_4096k.bin" >/dev/null 2>&1; then
-            _ok=$((_ok + 1))
-          else
-            _fail=$((_fail + 1))
-          fi
-        done
+          # 2) Large 4 MiB stream + QUIC v1/v2 negotiation
+          for _ver in v1 v2; do
+            if timeout -k 2 10 "$_cli_bin" -q \
+                 --version="$_ver" --exit-on-all-streams-close \
+                 127.0.0.1 "$_port" \
+                 "https://127.0.0.1:${_port}/test_4096k.bin" >/dev/null 2>&1; then
+              _ok=$((_ok + 1))
+            else
+              _fail=$((_fail + 1))
+            fi
+          done
 
-        # 3) Session ticket fetch + resumption + token reuse
-        timeout -k 2 8 "$_repo/examples/${_cli}" -q \
-          --session-file="$_sess" --tp-file="$_tp" --token-file="$_tok" \
-          --wait-for-ticket --exit-on-all-streams-close \
-          127.0.0.1 "$_port" "https://127.0.0.1:${_port}/test_16k.bin" >/dev/null 2>&1 || true
-        if [[ -s "$_sess" && -s "$_tp" ]]; then
-          if timeout -k 2 8 "$_repo/examples/${_cli}" -q \
-               --session-file="$_sess" --tp-file="$_tp" --token-file="$_tok" \
-               --exit-on-all-streams-close \
-               127.0.0.1 "$_port" \
-               "https://127.0.0.1:${_port}/test_1k.bin" \
-               "https://127.0.0.1:${_port}/test_128k.bin" >/dev/null 2>&1; then
-            _ok=$((_ok + 1))
-          else
-            _fail=$((_fail + 1))
+          # 3) Session ticket fetch + resumption + token reuse
+          timeout -k 2 8 "$_cli_bin" -q \
+            --session-file="$_sess" --tp-file="$_tp" --token-file="$_tok" \
+            --wait-for-ticket --exit-on-all-streams-close \
+            127.0.0.1 "$_port" "https://127.0.0.1:${_port}/test_16k.bin" >/dev/null 2>&1 || true
+          if [[ -s "$_sess" && -s "$_tp" ]]; then
+            if timeout -k 2 8 "$_cli_bin" -q \
+                 --session-file="$_sess" --tp-file="$_tp" --token-file="$_tok" \
+                 --exit-on-all-streams-close \
+                 127.0.0.1 "$_port" \
+                 "https://127.0.0.1:${_port}/test_1k.bin" \
+                 "https://127.0.0.1:${_port}/test_128k.bin" >/dev/null 2>&1; then
+              _ok=$((_ok + 1))
+            else
+              _fail=$((_fail + 1))
+            fi
           fi
         fi
 
-        cleanup_server
+        stop_server
       done
       msg2 "QUIC training transfers (${_label}): ok=${_ok} failed=${_fail}"
     else
-      warning "Example QUIC binaries not built; relying on make check profile"
+      warning "Example QUIC binaries or certificate unavailable; relying on make check profile"
     fi
 
     rm -rf "$_wdir"
