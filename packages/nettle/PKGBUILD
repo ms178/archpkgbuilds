@@ -1,16 +1,19 @@
 # Perfected compiler-agnostic build for nettle 4.0:
-#   * GCC   : 2-stage PGO + optional validated BOLT (-fno-reorder-blocks-and-partition -Wl,--emit-relocs)
-#   * Clang : 3-stage IR-PGO + CS-PGO + optional validated BOLT (-Wl,--emit-relocs)
-# Keeps static archives built so testsuite/symbols-test finds ../libnettle.a and
-# ../libhogweed.a (makepkg's default !staticlibs strips *.a from $pkgdir).
-# Temporarily stubs testsuite/symbols-test ONLY during instrumented training
-# (IR-PGO, CS-PGO, GCC-PGO) so compiler runtime symbols (D __llvm_profile_raw_version,
-# __gcov_*) do not abort Stage 2 CS-PGO; BOLT verification and final check() run
-# the original strict symbols-test untouched.
+#   * GCC   : 2-stage PGO + validated BOLT (-fno-reorder-blocks-and-partition -Wl,--emit-relocs)
+#   * Clang : 3-stage IR-PGO + CS-PGO + validated BOLT (-Wl,--emit-relocs)
+# Notes:
+#   * Static archives remain enabled so testsuite/symbols-test finds ../libnettle.a
+#     and ../libhogweed.a (makepkg's default !staticlibs strips *.a from $pkgdir).
+#   * testsuite/symbols-test is temporarily stubbed ONLY during instrumented training
+#     (IR-PGO, CS-PGO, GCC-PGO) so compiler runtime symbols (D __llvm_profile_raw_version,
+#     __gcov_*) do not abort Stage 2 CS-PGO. BOLT training, post-BOLT verification,
+#     and final check() run the untouched strict symbols-test.
+#   * In Nettle's build tree the real ELF files are ./libnettle.so and ./libhogweed.so
+#     (version suffixes .9.0 / .7.0 are only applied by `make install`).
 
 pkgname=nettle
 pkgver=4.0
-pkgrel=2.3
+pkgrel=2.5
 pkgdesc='A low-level cryptographic library (compiler-agnostic PGO + BOLT)'
 arch=('x86_64')
 url='https://www.lysator.liu.se/~nisse/nettle'
@@ -47,22 +50,34 @@ _detect_cc_kind() {
   fi
 }
 
+# Prefer tools alongside $CC (e.g. custom llvm-ultimate/bin), then PATH.
+_find_llvm_tool() {
+  local _name="$1" _cc_path _cc_dir
+  _cc_path="$(command -v "${CC%% *}" 2>/dev/null || true)"
+  if [[ -n "$_cc_path" ]]; then
+    _cc_dir="$(dirname "$_cc_path")"
+    if [[ -x "${_cc_dir}/${_name}" ]]; then
+      printf '%s' "${_cc_dir}/${_name}"
+      return 0
+    fi
+  fi
+  command -v "$_name" 2>/dev/null || return 1
+}
+
 _setup_toolchain() {
   local _kind="$1"
-  local _cand _ar_name _nm_name _ranlib_name _cc_base
+  local _cand _ar_name _nm_name _ranlib_name _cc_base _t
   export CC="${CC:-cc}"
   export CXX="${CXX:-c++}"
 
   case "$_kind" in
     clang)
-      command -v llvm-ar      >/dev/null 2>&1 && export AR="$(command -v llvm-ar)"
-      command -v llvm-nm      >/dev/null 2>&1 && export NM="$(command -v llvm-nm)"
-      command -v llvm-ranlib  >/dev/null 2>&1 && export RANLIB="$(command -v llvm-ranlib)"
-      command -v llvm-strip   >/dev/null 2>&1 && export STRIP="$(command -v llvm-strip)"
-      command -v llvm-objcopy >/dev/null 2>&1 && export OBJCOPY="$(command -v llvm-objcopy)"
-      command -v llvm-objdump >/dev/null 2>&1 && export OBJDUMP="$(command -v llvm-objdump)"
-      command -v llvm-readelf >/dev/null 2>&1 && export READELF="$(command -v llvm-readelf)"
-      if [[ " ${LDFLAGS:-} " != *" -fuse-ld="* ]] && command -v ld.lld >/dev/null 2>&1; then
+      for _t in llvm-ar:AR llvm-nm:NM llvm-ranlib:RANLIB llvm-strip:STRIP \
+                llvm-objcopy:OBJCOPY llvm-objdump:OBJDUMP llvm-readelf:READELF; do
+        _cand="$(_find_llvm_tool "${_t%%:*}" || true)"
+        [[ -n "$_cand" ]] && export "${_t##*:}=$_cand"
+      done
+      if [[ " ${LDFLAGS:-} " != *" -fuse-ld="* ]] && _find_llvm_tool ld.lld >/dev/null; then
         export LDFLAGS="${LDFLAGS:+${LDFLAGS} }-fuse-ld=lld"
       fi
       ;;
@@ -191,15 +206,15 @@ _cc_supports_flag() {
 }
 
 _merge_profraw_dir() {
-  local _out="$1" _in_dir="$2"
-  shift 2
+  local _profdata="$1" _out="$2" _in_dir="$3"
+  shift 3
 
   shopt -s nullglob
   local -a _files=("$_in_dir"/*.profraw)
   shopt -u nullglob
   (( ${#_files[@]} > 0 )) || return 1
 
-  llvm-profdata merge \
+  "$_profdata" merge \
     -num-threads="$(nproc)" \
     --failure-mode=all \
     -sparse \
@@ -223,16 +238,13 @@ _run_pgo_workload() {
 
   (
     [[ -n "$_llvm_prof" ]] && export LLVM_PROFILE_FILE="$_llvm_prof"
-    export LD_LIBRARY_PATH="$PWD/.lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export LD_LIBRARY_PATH="$PWD/.lib:$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
     local _round _alg _stream _sexp_in _sexp_tmp _saved_symtest="" _symtest="$PWD/testsuite/symbols-test"
     _stream="$srcdir/nettle-pgo-stream.bin"
     _sexp_in="(11:public-key(3:rsa(1:n16:0123456789abcdef)(1:e3:101)))"
     _sexp_tmp="$srcdir/nettle-pgo-sexp.tmp"
 
-    # Instrumented archives contain compiler runtime symbols (D __llvm_profile_raw_version
-    # under Clang, __gcov_* under GCC). Skip symbols-test ONLY during instrumentation
-    # training; restore it immediately on subshell exit so BOLT & final check() stay strict.
     if [[ "$_label" == "IR-PGO" || "$_label" == "CS-PGO" || "$_label" == "GCC-PGO" ]] \
        && [[ -x "$_symtest" ]]; then
       _saved_symtest="$srcdir/symbols-test.orig"
@@ -242,7 +254,7 @@ _run_pgo_workload() {
       chmod +x "$_symtest"
     fi
 
-    msg2 "PGO training (${_label}): running make check"
+    msg2 "PGO/BOLT training (${_label}): running make check"
     make check || _rc=$?
 
     if (( _rc != 0 )) && [[ "$_label" == "CS-PGO" ]]; then
@@ -251,21 +263,21 @@ _run_pgo_workload() {
     fi
 
     if [[ -x examples/nettle-benchmark ]]; then
-      msg2 "PGO training (${_label}): running full nettle-benchmark (x3)"
+      msg2 "PGO/BOLT training (${_label}): running full nettle-benchmark (x3)"
       for _round in 1 2 3; do
         examples/nettle-benchmark >/dev/null 2>&1 || true
       done
     fi
 
     if [[ -x examples/hogweed-benchmark ]]; then
-      msg2 "PGO training (${_label}): running full hogweed-benchmark (x2)"
+      msg2 "PGO/BOLT training (${_label}): running full hogweed-benchmark (x2)"
       for _round in 1 2; do
         examples/hogweed-benchmark >/dev/null 2>&1 || true
       done
     fi
 
     if [[ -x tools/nettle-hash ]]; then
-      msg2 "PGO training (${_label}): running 32 MiB streaming hash workload"
+      msg2 "PGO/BOLT training (${_label}): running 32 MiB streaming hash workload"
       if [[ -x tools/nettle-lfib-stream ]]; then
         (tools/nettle-lfib-stream | head -c 33554432 > "$_stream") 2>/dev/null || true
       else
@@ -280,7 +292,7 @@ _run_pgo_workload() {
     fi
 
     if [[ -x tools/sexp-conv ]]; then
-      msg2 "PGO training (${_label}): running sexp-conv round-trips"
+      msg2 "PGO/BOLT training (${_label}): running sexp-conv round-trips"
       for _round in $(seq 1 200); do
         printf '%s' "$_sexp_in" | tools/sexp-conv --syntax=advanced > "$_sexp_tmp" 2>/dev/null || true
         tools/sexp-conv --syntax=transport < "$_sexp_tmp" >/dev/null 2>&1 || true
@@ -306,7 +318,7 @@ int main(int argc, char **argv) {
 }
 EOF
   "$CC" "$_t/probe.c" -o "$_t/probe" -ldl 2>/dev/null || { rm -rf "$_t"; return 1; }
-  LD_LIBRARY_PATH="$PWD/.lib:$(dirname "$_so"):${LD_LIBRARY_PATH:-}" "$_t/probe" "$_so" >/dev/null 2>&1
+  LD_LIBRARY_PATH="$PWD/.lib:$PWD:$(dirname "$_so"):${LD_LIBRARY_PATH:-}" "$_t/probe" "$_so" >/dev/null 2>&1
   _rc=$?
   rm -rf "$_t"
   return "$_rc"
@@ -316,57 +328,113 @@ EOF
 # (GCC builds are compiled & linked with -fno-reorder-blocks-and-partition -Wl,--emit-relocs).
 _run_bolt_stage() {
   local _bolt_dir="$1"
-  command -v llvm-bolt >/dev/null 2>&1 || {
-    msg2 "[BOLT] llvm-bolt not found; skipping Stage 4"
+  local _bolt_bin _merge_bin _bolt_ver
+  _bolt_bin="$(_find_llvm_tool llvm-bolt || true)"
+  _merge_bin="$(_find_llvm_tool merge-fdata || true)"
+
+  if [[ -z "$_bolt_bin" ]]; then
+    warning "[BOLT] llvm-bolt not found (checked alongside ${CC} and PATH); skipping Stage 4"
+    return 0
+  fi
+
+  _bolt_ver="$("$_bolt_bin" --version 2>&1 | awk '/LLVM version/{print; exit}' || true)"
+  msg2 "[BOLT] tool: ${_bolt_bin} (${_bolt_ver:-unknown})"
+
+  # In Nettle's build tree, the REAL ELF shared objects are ./libnettle.so and
+  # ./libhogweed.so (no version suffix until `make install`); .lib/ holds symlinks.
+  local -a _libs=()
+  local _so _base _f
+  while IFS= read -r _so; do
+    [[ -n "$_so" ]] && _libs+=("$_so")
+  done < <(find . -maxdepth 1 -type f \( \
+    -name 'libnettle.so' -o -name 'libnettle.so.*' \
+    -o -name 'libhogweed.so' -o -name 'libhogweed.so.*' \
+  \) | sort -u)
+
+  if (( ${#_libs[@]} == 0 )); then
+    warning "[BOLT] no real libnettle.so/libhogweed.so files found in $PWD; skipping Stage 4"
+    return 0
+  fi
+
+  local _bhelp
+  _bhelp="$("$_bolt_bin" --help 2>&1; "$_bolt_bin" --help-hidden 2>&1)"
+  _bhas() { printf '%s\n' "$_bhelp" | grep -qF -- "$1"; }
+  _bhas_val() {
+    printf '%s\n' "$_bhelp" | awk -v fl="$1" -v vl="$2" '
+      $0 ~ ("^[[:space:]]*"fl"=") { grab=1; next }
+      grab && $0 ~ /^[[:space:]]*--[a-z]/ { grab=0 }
+      grab && $0 ~ ("^[[:space:]]*="vl"([[:space:]]|$)") { ok=1 }
+      END { exit(ok?0:1) }'
+  }
+
+  local -a _bolt_full=(--dyno-stats)
+  _bhas '--relocs'                           && _bolt_full+=(--relocs)
+  _bhas '--lite'                             && _bolt_full+=(--lite=false)
+  _bhas '--eliminate-unreachable'            && _bolt_full+=(--eliminate-unreachable)
+  _bhas '--reorder-blocks'                   && _bolt_full+=(--reorder-blocks=ext-tsp)
+  _bhas_val '--reorder-functions' 'cdsort'   && _bolt_full+=(--reorder-functions=cdsort)
+  _bhas '--split-functions'                  && _bolt_full+=(--split-functions)
+  _bhas_val '--split-strategy' 'cdsplit'     && _bolt_full+=(--split-strategy=cdsplit)
+  _bhas '--split-all-cold'                   && _bolt_full+=(--split-all-cold)
+  _bhas '--split-eh'                         && _bolt_full+=(--split-eh)
+  _bhas_val '--icf' 'safe'                   && _bolt_full+=(--icf=safe)
+  _bhas '--peepholes'                        && _bolt_full+=(--peepholes=all)
+  _bhas '--indirect-call-promotion'          && _bolt_full+=(--indirect-call-promotion=all)
+  _bhas '--jump-tables'                      && _bolt_full+=(--jump-tables=aggressive)
+  _bhas '--x86-strip-redundant-address-size' && _bolt_full+=(--x86-strip-redundant-address-size)
+  _bhas_val '--plt' 'hot'                    && _bolt_full+=(--plt=hot)
+  _bhas '--infer-stale-profile'              && _bolt_full+=(--infer-stale-profile=1)
+
+  local -a _bolt_safe=(--dyno-stats)
+  _bhas '--relocs'                         && _bolt_safe+=(--relocs)
+  _bhas '--lite'                           && _bolt_safe+=(--lite=false)
+  _bhas '--reorder-blocks'                 && _bolt_safe+=(--reorder-blocks=ext-tsp)
+  _bhas_val '--reorder-functions' 'cdsort' && _bolt_safe+=(--reorder-functions=cdsort)
+  _bhas '--split-functions'                && _bolt_safe+=(--split-functions)
+  _bhas '--split-all-cold'                 && _bolt_safe+=(--split-all-cold)
+  _bhas_val '--icf' 'safe'                 && _bolt_safe+=(--icf=safe)
+
+  local _inst_any=0 _merged _inst_log _opt_log
+  local -a _inst_libs=()
+  for _so in "${_libs[@]}"; do
+    _base="$(basename "$_so")"
+    _inst_log="$_bolt_dir/${_base}.inst.log"
+    msg2 "[BOLT] target: ${_so}"
+
+    if command -v readelf >/dev/null 2>&1 && ! readelf -S "$_so" | grep -q '\.rela\.text'; then
+      warning "[BOLT] ${_base} lacks .rela.text (--emit-relocs missing?); skipping"
+      continue
+    fi
+
+    cp -f "$_so" "$_bolt_dir/${_base}.orig"
+    if "$_bolt_bin" "$_bolt_dir/${_base}.orig" \
+         --instrument \
+         --instrumentation-file="$_bolt_dir/${_base}.fdata" \
+         --instrumentation-file-append-pid \
+         -o "$_bolt_dir/${_base}.inst" >"$_inst_log" 2>&1; then
+      install -m755 "$_bolt_dir/${_base}.inst" "$_so"
+      _inst_libs+=("$_so")
+      _inst_any=1
+      msg2 "[BOLT] instrumented ${_base}"
+    else
+      warning "[BOLT] instrumentation failed for ${_base} (see ${_inst_log}):"
+      head -n 15 "$_inst_log" >&2 || true
+      install -m755 "$_bolt_dir/${_base}.orig" "$_so"
+    fi
+  done
+
+  (( _inst_any )) || {
+    warning "[BOLT] no libraries could be instrumented; keeping PGO-only build"
     return 0
   }
 
-  local _bhelp
-  _bhelp="$(llvm-bolt --help 2>&1; llvm-bolt --help-hidden 2>&1)"
-  _bhas() { printf '%s\n' "$_bhelp" | grep -qF -- "$1"; }
-
-  local -a _libs=() _opt=(--dyno-stats)
-  _bhas '--eliminate-unreachable'            && _opt+=(--eliminate-unreachable)
-  _bhas '--reorder-blocks'                   && _opt+=(--reorder-blocks=ext-tsp)
-  _bhas '--reorder-functions'                && _opt+=(--reorder-functions=cdsort)
-  _bhas '--split-functions'                  && _opt+=(--split-functions)
-  _bhas '--split-strategy'                   && _opt+=(--split-strategy=cdsplit)
-  _bhas '--split-all-cold'                   && _opt+=(--split-all-cold)
-  _bhas '--split-eh'                         && _opt+=(--split-eh)
-  _bhas '--icf'                              && _opt+=(--icf=safe)
-  _bhas '--peepholes'                        && _opt+=(--peepholes=all)
-  _bhas '--indirect-call-promotion'          && _opt+=(--indirect-call-promotion=all)
-  _bhas '--jump-tables'                      && _opt+=(--jump-tables=aggressive)
-  _bhas '--x86-strip-redundant-address-size' && _opt+=(--x86-strip-redundant-address-size)
-  _bhas '--plt'                              && _opt+=(--plt=hot)
-  _bhas '--infer-stale-profile'              && _opt+=(--infer-stale-profile=1)
-
-  local _so _base _inst_any=0 _merged _f
-  for _so in .lib/libnettle.so.*.* .lib/libhogweed.so.*.*; do
-    [[ -f "$_so" && ! -L "$_so" ]] || continue
-    _base="$(basename "$_so")"
-    _libs+=("$_so")
-    cp -f "$_so" "$_bolt_dir/${_base}.orig"
-    if llvm-bolt "$_bolt_dir/${_base}.orig" \
-         --instrument \
-         --lite=false \
-         --instrumentation-file="$_bolt_dir/${_base}.fdata" \
-         --instrumentation-file-append-pid \
-         -o "$_bolt_dir/${_base}.inst" 2>/dev/null; then
-      install -m755 "$_bolt_dir/${_base}.inst" "$_so"
-      _inst_any=1
-    else
-      warning "[BOLT] instrumentation failed for ${_base}; keeping PGO-only copy"
-    fi
-  done
-  (( _inst_any )) || return 0
-
-  msg2 "[BOLT] collecting profile via make check + benchmarks + streaming hash + sexp"
+  msg2 "[BOLT] Stage 4b: collecting profile via make check + benchmarks + streaming hash + sexp"
   _run_pgo_workload "BOLT" || true
 
   local _kept=0
-  for _so in "${_libs[@]}"; do
+  for _so in "${_inst_libs[@]}"; do
     _base="$(basename "$_so")"
+    _opt_log="$_bolt_dir/${_base}.opt.log"
     install -m755 "$_bolt_dir/${_base}.orig" "$_so"
 
     local -a _fdata=()
@@ -375,48 +443,77 @@ _run_bolt_stage() {
       [[ -s "$_f" ]] && _fdata+=("$_f")
     done
     shopt -u nullglob
-    (( ${#_fdata[@]} )) || continue
+
+    if (( ${#_fdata[@]} == 0 )); then
+      warning "[BOLT] no .fdata collected for ${_base}; keeping PGO-only copy"
+      continue
+    fi
+    msg2 "[BOLT] merging ${#_fdata[@]} .fdata file(s) for ${_base}"
 
     _merged="$_bolt_dir/${_base}.merged.fdata"
     if (( ${#_fdata[@]} == 1 )); then
       cp -f "${_fdata[0]}" "$_merged"
-    elif command -v merge-fdata >/dev/null 2>&1; then
-      merge-fdata "${_fdata[@]}" -o "$_merged" 2>/dev/null || cat "${_fdata[@]}" > "$_merged"
+    elif [[ -n "$_merge_bin" ]]; then
+      "$_merge_bin" "${_fdata[@]}" -o "$_merged" 2>"$_bolt_dir/${_base}.merge.log" \
+        || cat "${_fdata[@]}" > "$_merged"
     else
       cat "${_fdata[@]}" > "$_merged"
     fi
-    [[ -s "$_merged" ]] || continue
+    [[ -s "$_merged" ]] || {
+      warning "[BOLT] merged .fdata is empty for ${_base}; keeping PGO-only copy"
+      continue
+    }
 
-    if llvm-bolt "$_bolt_dir/${_base}.orig" \
-         --data="$_merged" --lite=false --relocs "${_opt[@]}" \
-         -o "$_bolt_dir/${_base}.bolt" 2>/dev/null \
-       && _bolt_selftest_so "$_bolt_dir/${_base}.bolt"; then
-      install -m755 "$_bolt_dir/${_base}.bolt" "$_so"
-      _kept=$(( _kept + 1 ))
-      msg2 "[BOLT] optimized ${_base}"
+    msg2 "[BOLT] optimizing ${_base} (full profile flags)"
+    if "$_bolt_bin" "$_bolt_dir/${_base}.orig" \
+         --data="$_merged" "${_bolt_full[@]}" \
+         -o "$_bolt_dir/${_base}.bolt" >"$_opt_log" 2>&1 \
+       || (
+         warning "[BOLT] full flags failed for ${_base}; retrying safe flags"
+         "$_bolt_bin" "$_bolt_dir/${_base}.orig" \
+           --data="$_merged" "${_bolt_safe[@]}" \
+           -o "$_bolt_dir/${_base}.bolt" >>"$_opt_log" 2>&1
+       ); then
+      if [[ -s "$_bolt_dir/${_base}.bolt" ]] && _bolt_selftest_so "$_bolt_dir/${_base}.bolt"; then
+        install -m755 "$_bolt_dir/${_base}.bolt" "$_so"
+        _kept=$(( _kept + 1 ))
+        grep -E 'BOLT-INFO:.*(program should|executed instructions|taken branches|fall-through|reordered)' "$_opt_log" | head -n 8 || true
+        msg2 "[BOLT] optimized and self-tested ${_base}"
+      else
+        warning "[BOLT] ${_base} failed dlopen self-test; restoring PGO-only copy"
+        install -m755 "$_bolt_dir/${_base}.orig" "$_so"
+      fi
     else
-      warning "[BOLT] optimization/selftest failed for ${_base}; restoring PGO-only copy"
+      warning "[BOLT] optimization failed for ${_base} (see ${_opt_log}):"
+      tail -n 15 "$_opt_log" >&2 || true
+      install -m755 "$_bolt_dir/${_base}.orig" "$_so"
     fi
   done
 
   if (( _kept > 0 )); then
     if ! make check; then
       warning "[BOLT] post-BOLT make check failed; rolling back to PGO-only originals"
-      for _so in "${_libs[@]}"; do
+      for _so in "${_inst_libs[@]}"; do
         _base="$(basename "$_so")"
         [[ -f "$_bolt_dir/${_base}.orig" ]] && install -m755 "$_bolt_dir/${_base}.orig" "$_so"
       done
+      _kept=0
     fi
   fi
+
+  msg2 "[BOLT] summary: ${_kept}/${#_libs[@]} libraries optimized and verified"
 }
 
 build() {
   cd "${pkgname}-${pkgver}"
 
-  local _cc_kind
+  local _cc_kind _bolt_bin="" _profdata=""
   _cc_kind="$(_detect_cc_kind)"
   _setup_toolchain "$_cc_kind"
+  _bolt_bin="$(_find_llvm_tool llvm-bolt || true)"
+  _profdata="$(_find_llvm_tool llvm-profdata || true)"
   msg2 "Detected compiler family: ${_cc_kind} (CC=${CC})"
+  msg2 "llvm-profdata=${_profdata:-MISSING} | llvm-bolt=${_bolt_bin:-MISSING}"
 
   local _orig_cppflags="${CPPFLAGS:-}"
   local _orig_cflags _orig_cxxflags _orig_ldflags
@@ -425,7 +522,7 @@ build() {
   _orig_ldflags="$(_sanitize_ldflags "$_cc_kind" "${LDFLAGS:-}")"
 
   local _bolt_cflags="" _bolt_ldflags=""
-  if command -v llvm-bolt >/dev/null 2>&1; then
+  if [[ -n "$_bolt_bin" ]]; then
     _bolt_ldflags="-Wl,--emit-relocs"
     # Required by llvm-bolt on GCC 8+ (compile + link for LTO compatibility).
     if [[ "$_cc_kind" == gcc ]]; then
@@ -452,10 +549,12 @@ build() {
 
   case "$_cc_kind" in
     clang)
-      if ! command -v llvm-profdata >/dev/null 2>&1; then
+      if [[ -z "$_profdata" ]]; then
         warning "llvm-profdata not found; building without PGO"
-        CPPFLAGS="$_orig_cppflags" CFLAGS="$_orig_cflags" CXXFLAGS="$_orig_cxxflags" \
-          LDFLAGS="$_orig_ldflags${_bolt_ldflags:+ $_bolt_ldflags}" \
+        CPPFLAGS="$_orig_cppflags" \
+        CFLAGS="$_orig_cflags${_bolt_cflags:+ $_bolt_cflags}" \
+        CXXFLAGS="$_orig_cxxflags${_bolt_cflags:+ $_bolt_cflags}" \
+        LDFLAGS="$_orig_ldflags${_bolt_ldflags:+ $_bolt_ldflags}" \
           ./configure "${_configure_opts[@]}"
         make
       else
@@ -481,7 +580,7 @@ build() {
         _run_pgo_workload "IR-PGO" "$_ir_raw/%16m.profraw" \
           || warning "Stage 1 make check returned non-zero; continuing with collected profile"
 
-        _merge_profraw_dir "$_ir_data" "$_ir_raw" || {
+        _merge_profraw_dir "$_profdata" "$_ir_data" "$_ir_raw" || {
           error "No Stage 1 .profraw files produced."
           return 1
         }
@@ -499,7 +598,7 @@ build() {
 
           if _run_pgo_workload "CS-PGO" "$_cs_raw/%16m.profraw"; then
             # Merge order per LLVM CS-PGO docs: stage-1 .profdata FIRST.
-            if _merge_profraw_dir "$_merged_data" "$_cs_raw" "$_ir_data"; then
+            if _merge_profraw_dir "$_profdata" "$_merged_data" "$_cs_raw" "$_ir_data"; then
               _use_prof="$_merged_data"
             else
               warning "No CS-PGO .profraw produced; keeping stage-1 IR profile"
