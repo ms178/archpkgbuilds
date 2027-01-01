@@ -1,238 +1,581 @@
+# Perfected compiler-agnostic build for nettle 4.0:
+#   * GCC   : 2-stage PGO + optional validated BOLT (-fno-reorder-blocks-and-partition -Wl,--emit-relocs)
+#   * Clang : 3-stage IR-PGO + CS-PGO + optional validated BOLT (-Wl,--emit-relocs)
+# Keeps static archives built so testsuite/symbols-test finds ../libnettle.a and
+# ../libhogweed.a (makepkg's default !staticlibs strips *.a from $pkgdir).
+# Temporarily stubs testsuite/symbols-test ONLY during instrumented training
+# (IR-PGO, CS-PGO, GCC-PGO) so compiler runtime symbols (D __llvm_profile_raw_version,
+# __gcov_*) do not abort Stage 2 CS-PGO; BOLT verification and final check() run
+# the original strict symbols-test untouched.
+
 pkgname=nettle
-_pkgver=4.0
-pkgver=$_pkgver
-# Increment pkgrel for build process change
-pkgrel=2.1
-pkgdesc="A low-level cryptographic library (PGO+CS-PGO optimized)" # Updated description
+pkgver=4.0
+pkgrel=2.3
+pkgdesc='A low-level cryptographic library (compiler-agnostic PGO + BOLT)'
 arch=('x86_64')
-url="https://www.lysator.liu.se/~nisse/nettle"
-license=('GPL2')
+url='https://www.lysator.liu.se/~nisse/nettle'
+license=('LGPL-3.0-or-later' 'GPL-2.0-or-later')
 depends=('glibc' 'gmp')
-# Ensure needed tools are present
-makedepends=('clang' 'llvm' 'autoconf' 'automake') # Added autoconf/automake for autoreconf
-provides=('nettle' 'libhogweed.so' 'libnettle.so')
-conflicts=('nettle')
+# clang/llvm/lld are optional (only needed when CC=clang or for Stage 4 BOLT).
 checkdepends=('valgrind')
-options=(!strip) # Keep !strip for PGO/debugging symbols
-source=(https://ftp.gnu.org/gnu/$pkgname/$pkgname-$_pkgver.tar.gz{,.sig})
+provides=('libhogweed.so=7-64' 'libnettle.so=9-64')
+options=('strip' '!debug')
+source=("https://ftp.gnu.org/gnu/${pkgname}/${pkgname}-${pkgver}.tar.gz"{,.sig})
 sha256sums=('ccfeff981b0ca71bbd6fbcb054f407c60ffb644389a5be80d6716d5b550c6ce3'
             'SKIP')
 validpgpkeys=('343C2FF0FBEE5EC2EDBEF399F3599FF828C67298') # Niels Möller
 
 prepare() {
-  cd $pkgname-$_pkgver
-  # Run autoreconf to ensure configure script is up-to-date
-  autoreconf -vfi
+  cd "${pkgname}-${pkgver}"
+
+  # Silence obsolescent egrep warning in testsuite/symbols-test (idempotent).
+  if [[ -f testsuite/symbols-test ]]; then
+    sed -i 's/\begrep\b/grep -E/g' testsuite/symbols-test
+  fi
+}
+
+_detect_cc_kind() {
+  local -a _cc_cmd=(${CC:-cc})
+  local _ver
+  _ver="$("${_cc_cmd[@]}" --version 2>/dev/null | head -n1 || true)"
+  if [[ "$_ver" == *clang* || "$_ver" == *LLVM* ]]; then
+    printf 'clang'
+  elif [[ "$_ver" == *gcc* || "$_ver" == *GCC* || "$_ver" == *"Free Software Foundation"* ]]; then
+    printf 'gcc'
+  else
+    printf 'unknown'
+  fi
+}
+
+_setup_toolchain() {
+  local _kind="$1"
+  local _cand _ar_name _nm_name _ranlib_name _cc_base
+  export CC="${CC:-cc}"
+  export CXX="${CXX:-c++}"
+
+  case "$_kind" in
+    clang)
+      command -v llvm-ar      >/dev/null 2>&1 && export AR="$(command -v llvm-ar)"
+      command -v llvm-nm      >/dev/null 2>&1 && export NM="$(command -v llvm-nm)"
+      command -v llvm-ranlib  >/dev/null 2>&1 && export RANLIB="$(command -v llvm-ranlib)"
+      command -v llvm-strip   >/dev/null 2>&1 && export STRIP="$(command -v llvm-strip)"
+      command -v llvm-objcopy >/dev/null 2>&1 && export OBJCOPY="$(command -v llvm-objcopy)"
+      command -v llvm-objdump >/dev/null 2>&1 && export OBJDUMP="$(command -v llvm-objdump)"
+      command -v llvm-readelf >/dev/null 2>&1 && export READELF="$(command -v llvm-readelf)"
+      if [[ " ${LDFLAGS:-} " != *" -fuse-ld="* ]] && command -v ld.lld >/dev/null 2>&1; then
+        export LDFLAGS="${LDFLAGS:+${LDFLAGS} }-fuse-ld=lld"
+      fi
+      ;;
+    gcc)
+      _cc_base="$(basename "${CC%% *}")"
+      case "$_cc_base" in
+        gcc-*)
+          _ar_name="${_cc_base/gcc/gcc-ar}"
+          _nm_name="${_cc_base/gcc/gcc-nm}"
+          _ranlib_name="${_cc_base/gcc/gcc-ranlib}"
+          ;;
+        *)
+          _ar_name=gcc-ar
+          _nm_name=gcc-nm
+          _ranlib_name=gcc-ranlib
+          ;;
+      esac
+      for _cand in "$_ar_name" gcc-ar; do
+        command -v "$_cand" >/dev/null 2>&1 && { export AR="$(command -v "$_cand")"; break; }
+      done
+      for _cand in "$_nm_name" gcc-nm; do
+        command -v "$_cand" >/dev/null 2>&1 && { export NM="$(command -v "$_cand")"; break; }
+      done
+      for _cand in "$_ranlib_name" gcc-ranlib; do
+        command -v "$_cand" >/dev/null 2>&1 && { export RANLIB="$(command -v "$_cand")"; break; }
+      done
+      ;;
+  esac
+}
+
+_sanitize_cflags() {
+  local _kind="$1" _in="$2"
+  local -a _toks _out=()
+  read -r -a _toks <<< "$_in"
+  local _i=0 _n="${#_toks[@]}" _t _nxt
+
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+    if [[ "$_kind" == clang && "$_t" == "-mllvm" ]]; then
+      case "$_nxt" in
+        -polly*|-enable-dfa-jump-thread*|-enable-gvn-hoist*|-adce-remove-loops*)
+          _i=$(( _i + 2 ))
+          continue
+          ;;
+      esac
+    fi
+    case "$_t" in
+      -fopenmp|-fopenmp-version=*|-fwhole-program-vtables|-fsplit-lto-unit|-fmerge-all-constants)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+    esac
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  if [[ "$_kind" == clang ]]; then
+    # Explicitly disable LLVM default-on DFAJumpThreading (llvm-project#231864).
+    _out+=(-mllvm -enable-dfa-jump-thread=false)
+  fi
+
+  printf '%s' "${_out[*]}"
+}
+
+_sanitize_ldflags() {
+  local _kind="$1" _in="$2"
+  local -a _toks _out=()
+  read -r -a _toks <<< "$_in"
+  local _i=0 _j _n="${#_toks[@]}" _t _nxt _has_mimalloc
+
+  while (( _i < _n )); do
+    _t="${_toks[_i]}"
+    _nxt="${_toks[_i+1]:-}"
+    if [[ "$_t" == "-Wl,--push-state" ]]; then
+      _j=$(( _i + 1 ))
+      _has_mimalloc=0
+      while (( _j < _n )) && [[ "${_toks[_j]}" != "-Wl,--pop-state" ]]; do
+        [[ "${_toks[_j]}" == "-lmimalloc" ]] && _has_mimalloc=1
+        _j=$(( _j + 1 ))
+      done
+      if (( _j < _n && _has_mimalloc )); then
+        _i=$(( _j + 1 ))
+        continue
+      fi
+    fi
+    if [[ "$_kind" == clang && "$_t" == "-Wl,-mllvm" ]]; then
+      case "$_nxt" in
+        -Wl,-polly*|-Wl,-enable-dfa-jump-thread*|-Wl,-enable-gvn-hoist*|-Wl,-adce-remove-loops*)
+          _i=$(( _i + 2 ))
+          continue
+          ;;
+      esac
+    fi
+    case "$_t" in
+      -lmimalloc|-lpthread|-lstdc++|-lm|-ldl|-fopenmp|-fopenmp-version=*|-fwhole-program-vtables|-fsplit-lto-unit|-fmerge-all-constants)
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+      -Wl,--icf=all)
+        _out+=("-Wl,--icf=safe")
+        _i=$(( _i + 1 ))
+        continue
+        ;;
+    esac
+    _out+=("$_t")
+    _i=$(( _i + 1 ))
+  done
+
+  if [[ "$_kind" == clang && " ${_out[*]} " == *" -fuse-ld=lld "* ]]; then
+    _out+=(-Wl,-mllvm -Wl,-enable-dfa-jump-thread=false)
+  fi
+
+  printf '%s' "${_out[*]}"
+}
+
+_cc_supports_flag() {
+  local _flag="$1" _ldflags="${2:-}" _tdir _rc
+  local -a _cc_cmd=(${CC:-cc})
+  _tdir="$(mktemp -d "${srcdir:-.}/.nettle-check.XXXXXX")"
+  printf 'int main(void){return 0;}\n' > "$_tdir/x.c"
+  "${_cc_cmd[@]}" "$_tdir/x.c" -o "$_tdir/x" $_ldflags "$_flag" >/dev/null 2>&1
+  _rc=$?
+  rm -rf "$_tdir"
+  return $_rc
+}
+
+_merge_profraw_dir() {
+  local _out="$1" _in_dir="$2"
+  shift 2
+
+  shopt -s nullglob
+  local -a _files=("$_in_dir"/*.profraw)
+  shopt -u nullglob
+  (( ${#_files[@]} > 0 )) || return 1
+
+  llvm-profdata merge \
+    -num-threads="$(nproc)" \
+    --failure-mode=all \
+    -sparse \
+    -output="$_out" \
+    "$@" \
+    "${_files[@]}"
+
+  [[ -s "$_out" ]]
+}
+
+# Comprehensive training workload:
+#   1) Full upstream make check (symbols-test stubbed strictly during instrumentation)
+#   2) Full examples/nettle-benchmark x3 (every cipher, AEAD, hash, MAC, memxor/memxor3)
+#   3) Full examples/hogweed-benchmark x2 (RSA, ECDSA, Ed25519/448, Curve25519/448, ML-KEM, sntrup761, SLH-DSA)
+#   4) 32 MiB streaming hash passes via tools/nettle-lfib-stream -> tools/nettle-hash
+#   5) sexp-conv canonical/advanced/transport round-trips (x200)
+_run_pgo_workload() {
+  local _label="$1"
+  local _llvm_prof="${2:-}"
+  local _rc=0
+
+  (
+    [[ -n "$_llvm_prof" ]] && export LLVM_PROFILE_FILE="$_llvm_prof"
+    export LD_LIBRARY_PATH="$PWD/.lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+    local _round _alg _stream _sexp_in _sexp_tmp _saved_symtest="" _symtest="$PWD/testsuite/symbols-test"
+    _stream="$srcdir/nettle-pgo-stream.bin"
+    _sexp_in="(11:public-key(3:rsa(1:n16:0123456789abcdef)(1:e3:101)))"
+    _sexp_tmp="$srcdir/nettle-pgo-sexp.tmp"
+
+    # Instrumented archives contain compiler runtime symbols (D __llvm_profile_raw_version
+    # under Clang, __gcov_* under GCC). Skip symbols-test ONLY during instrumentation
+    # training; restore it immediately on subshell exit so BOLT & final check() stay strict.
+    if [[ "$_label" == "IR-PGO" || "$_label" == "CS-PGO" || "$_label" == "GCC-PGO" ]] \
+       && [[ -x "$_symtest" ]]; then
+      _saved_symtest="$srcdir/symbols-test.orig"
+      cp -p "$_symtest" "$_saved_symtest"
+      trap '[[ -n "${_saved_symtest:-}" && -f "$_saved_symtest" ]] && mv -f "$_saved_symtest" "$_symtest" || true' EXIT
+      printf '#!/bin/sh\nexit 0\n' > "$_symtest"
+      chmod +x "$_symtest"
+    fi
+
+    msg2 "PGO training (${_label}): running make check"
+    make check || _rc=$?
+
+    if (( _rc != 0 )) && [[ "$_label" == "CS-PGO" ]]; then
+      warning "CS-PGO make check failed (rc=${_rc}); aborting CS-PGO training to avoid poisoning Stage 3"
+      exit "$_rc"
+    fi
+
+    if [[ -x examples/nettle-benchmark ]]; then
+      msg2 "PGO training (${_label}): running full nettle-benchmark (x3)"
+      for _round in 1 2 3; do
+        examples/nettle-benchmark >/dev/null 2>&1 || true
+      done
+    fi
+
+    if [[ -x examples/hogweed-benchmark ]]; then
+      msg2 "PGO training (${_label}): running full hogweed-benchmark (x2)"
+      for _round in 1 2; do
+        examples/hogweed-benchmark >/dev/null 2>&1 || true
+      done
+    fi
+
+    if [[ -x tools/nettle-hash ]]; then
+      msg2 "PGO training (${_label}): running 32 MiB streaming hash workload"
+      if [[ -x tools/nettle-lfib-stream ]]; then
+        (tools/nettle-lfib-stream | head -c 33554432 > "$_stream") 2>/dev/null || true
+      else
+        head -c 33554432 /dev/zero > "$_stream"
+      fi
+      if [[ -s "$_stream" ]]; then
+        for _alg in sha256 sha384 sha512 sha3_256 sha3_512 sha1 md5 ripemd160; do
+          tools/nettle-hash -a "$_alg" "$_stream" >/dev/null 2>&1 || true
+        done
+      fi
+      rm -f "$_stream"
+    fi
+
+    if [[ -x tools/sexp-conv ]]; then
+      msg2 "PGO training (${_label}): running sexp-conv round-trips"
+      for _round in $(seq 1 200); do
+        printf '%s' "$_sexp_in" | tools/sexp-conv --syntax=advanced > "$_sexp_tmp" 2>/dev/null || true
+        tools/sexp-conv --syntax=transport < "$_sexp_tmp" >/dev/null 2>&1 || true
+        tools/sexp-conv --syntax=canonical < "$_sexp_tmp" >/dev/null 2>&1 || true
+      done
+      rm -f "$_sexp_tmp"
+    fi
+
+    exit "$_rc"
+  )
+}
+
+_bolt_selftest_so() {
+  local _so="$1" _t _rc
+  _t="$(mktemp -d)" || return 1
+  cat > "$_t/probe.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+  void *h = dlopen(argv[1], RTLD_NOW | RTLD_GLOBAL);
+  if (!h) { fprintf(stderr, "dlopen failed: %s\n", dlerror()); return 1; }
+  return 0;
+}
+EOF
+  "$CC" "$_t/probe.c" -o "$_t/probe" -ldl 2>/dev/null || { rm -rf "$_t"; return 1; }
+  LD_LIBRARY_PATH="$PWD/.lib:$(dirname "$_so"):${LD_LIBRARY_PATH:-}" "$_t/probe" "$_so" >/dev/null 2>&1
+  _rc=$?
+  rm -rf "$_t"
+  return "$_rc"
+}
+
+# Works identically for BOTH Clang- and GCC-built libnettle.so / libhogweed.so
+# (GCC builds are compiled & linked with -fno-reorder-blocks-and-partition -Wl,--emit-relocs).
+_run_bolt_stage() {
+  local _bolt_dir="$1"
+  command -v llvm-bolt >/dev/null 2>&1 || {
+    msg2 "[BOLT] llvm-bolt not found; skipping Stage 4"
+    return 0
+  }
+
+  local _bhelp
+  _bhelp="$(llvm-bolt --help 2>&1; llvm-bolt --help-hidden 2>&1)"
+  _bhas() { printf '%s\n' "$_bhelp" | grep -qF -- "$1"; }
+
+  local -a _libs=() _opt=(--dyno-stats)
+  _bhas '--eliminate-unreachable'            && _opt+=(--eliminate-unreachable)
+  _bhas '--reorder-blocks'                   && _opt+=(--reorder-blocks=ext-tsp)
+  _bhas '--reorder-functions'                && _opt+=(--reorder-functions=cdsort)
+  _bhas '--split-functions'                  && _opt+=(--split-functions)
+  _bhas '--split-strategy'                   && _opt+=(--split-strategy=cdsplit)
+  _bhas '--split-all-cold'                   && _opt+=(--split-all-cold)
+  _bhas '--split-eh'                         && _opt+=(--split-eh)
+  _bhas '--icf'                              && _opt+=(--icf=safe)
+  _bhas '--peepholes'                        && _opt+=(--peepholes=all)
+  _bhas '--indirect-call-promotion'          && _opt+=(--indirect-call-promotion=all)
+  _bhas '--jump-tables'                      && _opt+=(--jump-tables=aggressive)
+  _bhas '--x86-strip-redundant-address-size' && _opt+=(--x86-strip-redundant-address-size)
+  _bhas '--plt'                              && _opt+=(--plt=hot)
+  _bhas '--infer-stale-profile'              && _opt+=(--infer-stale-profile=1)
+
+  local _so _base _inst_any=0 _merged _f
+  for _so in .lib/libnettle.so.*.* .lib/libhogweed.so.*.*; do
+    [[ -f "$_so" && ! -L "$_so" ]] || continue
+    _base="$(basename "$_so")"
+    _libs+=("$_so")
+    cp -f "$_so" "$_bolt_dir/${_base}.orig"
+    if llvm-bolt "$_bolt_dir/${_base}.orig" \
+         --instrument \
+         --lite=false \
+         --instrumentation-file="$_bolt_dir/${_base}.fdata" \
+         --instrumentation-file-append-pid \
+         -o "$_bolt_dir/${_base}.inst" 2>/dev/null; then
+      install -m755 "$_bolt_dir/${_base}.inst" "$_so"
+      _inst_any=1
+    else
+      warning "[BOLT] instrumentation failed for ${_base}; keeping PGO-only copy"
+    fi
+  done
+  (( _inst_any )) || return 0
+
+  msg2 "[BOLT] collecting profile via make check + benchmarks + streaming hash + sexp"
+  _run_pgo_workload "BOLT" || true
+
+  local _kept=0
+  for _so in "${_libs[@]}"; do
+    _base="$(basename "$_so")"
+    install -m755 "$_bolt_dir/${_base}.orig" "$_so"
+
+    local -a _fdata=()
+    shopt -s nullglob
+    for _f in "$_bolt_dir/${_base}".fdata*; do
+      [[ -s "$_f" ]] && _fdata+=("$_f")
+    done
+    shopt -u nullglob
+    (( ${#_fdata[@]} )) || continue
+
+    _merged="$_bolt_dir/${_base}.merged.fdata"
+    if (( ${#_fdata[@]} == 1 )); then
+      cp -f "${_fdata[0]}" "$_merged"
+    elif command -v merge-fdata >/dev/null 2>&1; then
+      merge-fdata "${_fdata[@]}" -o "$_merged" 2>/dev/null || cat "${_fdata[@]}" > "$_merged"
+    else
+      cat "${_fdata[@]}" > "$_merged"
+    fi
+    [[ -s "$_merged" ]] || continue
+
+    if llvm-bolt "$_bolt_dir/${_base}.orig" \
+         --data="$_merged" --lite=false --relocs "${_opt[@]}" \
+         -o "$_bolt_dir/${_base}.bolt" 2>/dev/null \
+       && _bolt_selftest_so "$_bolt_dir/${_base}.bolt"; then
+      install -m755 "$_bolt_dir/${_base}.bolt" "$_so"
+      _kept=$(( _kept + 1 ))
+      msg2 "[BOLT] optimized ${_base}"
+    else
+      warning "[BOLT] optimization/selftest failed for ${_base}; restoring PGO-only copy"
+    fi
+  done
+
+  if (( _kept > 0 )); then
+    if ! make check; then
+      warning "[BOLT] post-BOLT make check failed; rolling back to PGO-only originals"
+      for _so in "${_libs[@]}"; do
+        _base="$(basename "$_so")"
+        [[ -f "$_bolt_dir/${_base}.orig" ]] && install -m755 "$_bolt_dir/${_base}.orig" "$_so"
+      done
+    fi
+  fi
 }
 
 build() {
-  cd $pkgname-$_pkgver
+  cd "${pkgname}-${pkgver}"
 
-  # --- Setup ---
-  # Use system clang/llvm toolchain
-  export CC="clang"
-  export CXX="clang++"
-  export LD="lld"
+  local _cc_kind
+  _cc_kind="$(_detect_cc_kind)"
+  _setup_toolchain "$_cc_kind"
+  msg2 "Detected compiler family: ${_cc_kind} (CC=${CC})"
 
-  # Save original flags from makepkg.conf
-  local _original_cflags="$CFLAGS"
-  local _original_cxxflags="$CXXFLAGS"
-  local _original_ldflags="$LDFLAGS"
+  local _orig_cppflags="${CPPFLAGS:-}"
+  local _orig_cflags _orig_cxxflags _orig_ldflags
+  _orig_cflags="$(_sanitize_cflags "$_cc_kind" "${CFLAGS:-}")"
+  _orig_cxxflags="$(_sanitize_cflags "$_cc_kind" "${CXXFLAGS:-}")"
+  _orig_ldflags="$(_sanitize_ldflags "$_cc_kind" "${LDFLAGS:-}")"
 
-  # Define profile directories
-  local PGO_DATA_DIR="${srcdir}/pgo_data"
-  local CS_PGO_DATA_DIR="${srcdir}/cspgo_data"
-  mkdir -p "$PGO_DATA_DIR" "$CS_PGO_DATA_DIR"
+  local _bolt_cflags="" _bolt_ldflags=""
+  if command -v llvm-bolt >/dev/null 2>&1; then
+    _bolt_ldflags="-Wl,--emit-relocs"
+    # Required by llvm-bolt on GCC 8+ (compile + link for LTO compatibility).
+    if [[ "$_cc_kind" == gcc ]]; then
+      _bolt_cflags="-fno-reorder-blocks-and-partition"
+      _bolt_ldflags="-fno-reorder-blocks-and-partition -Wl,--emit-relocs"
+    fi
+  fi
 
-  # Ensure cleanup on exit
-  trap 'rm -rf "$PGO_DATA_DIR" "$CS_PGO_DATA_DIR"' EXIT
+  local _pgo_dir="${srcdir}/pgo-data"
+  local _bolt_dir="${srcdir}/bolt-data"
+  rm -rf "$_pgo_dir" "$_bolt_dir" "$srcdir/nettle-pgo-stream.bin" "$srcdir/nettle-pgo-sexp.tmp" "$srcdir/symbols-test.orig"
+  mkdir -p "$_pgo_dir" "$_bolt_dir"
 
-  # Common configure options for nettle
-  local _configure_opts=(
-    --prefix="/usr"
+  # Static archives MUST stay enabled so testsuite/symbols-test finds ../libnettle.a
+  # and ../libhogweed.a; makepkg's default !staticlibs strips *.a from $pkgdir.
+  local -a _configure_opts=(
+    --prefix=/usr
+    --enable-shared
     --disable-documentation
     --enable-x86-aesni
     --enable-x86-sha-ni
     --enable-x86-pclmul
   )
-  # Flag to track if any PGO stage fails, to skip subsequent ones
-  local pgo_failed=false
-  # --- End Setup ---
 
-  # --- Stage 1: PGO Instrumentation Build ---
-  msg "Stage 1: Building PGO instrumented build..."
-  export CFLAGS="$_original_cflags"
-  export CXXFLAGS="$_original_cxxflags"
-  export LDFLAGS="$_original_ldflags"
-  # Add flags for PGO instrumentation and debug info helpful for profiling
-  # Keep -g3 and -fno-omit-frame-pointer for potentially better profiling data
-  local _pgo_instr_flags="-fprofile-generate=$PGO_DATA_DIR -g3 -fno-omit-frame-pointer -Xclang -mllvm -Xclang -vp-counters-per-site=150 -Xclang -mllvm -Xclang -runtime-counter-relocation -Xclang -mllvm -Xclang -enable-value-profiling"
-  export CFLAGS+=" $_pgo_instr_flags"
-  export CXXFLAGS+=" $_pgo_instr_flags" # Apply to CXX just in case
-  export LDFLAGS+=" $_pgo_instr_flags"
+  case "$_cc_kind" in
+    clang)
+      if ! command -v llvm-profdata >/dev/null 2>&1; then
+        warning "llvm-profdata not found; building without PGO"
+        CPPFLAGS="$_orig_cppflags" CFLAGS="$_orig_cflags" CXXFLAGS="$_orig_cxxflags" \
+          LDFLAGS="$_orig_ldflags${_bolt_ldflags:+ $_bolt_ldflags}" \
+          ./configure "${_configure_opts[@]}"
+        make
+      else
+        local _ir_raw="$_pgo_dir/ir-raw"
+        local _cs_raw="$_pgo_dir/cs-raw"
+        local _ir_data="$_pgo_dir/standard.profdata"
+        local _merged_data="$_pgo_dir/merged.profdata"
+        local _use_prof=""
+        local _mllvm="-mllvm -vp-counters-per-site=16 -mllvm -runtime-counter-relocation -mllvm -enable-value-profiling"
+        local _silence_cf="-Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -Wno-backend-plugin -mllvm -no-pgo-warn-mismatch=true -mllvm -pgo-warn-missing-function=false"
+        local _silence_lf=""
+        [[ " $_orig_ldflags " == *" -fuse-ld=lld "* ]] && _silence_lf="-Wl,--no-lto-pgo-warn-mismatch"
+        mkdir -p "$_ir_raw" "$_cs_raw"
 
-  # Ensure a clean state before configuring
-  # 'make distclean' might remove configure, so run it carefully or just 'make clean'
-  # Since autoreconf is in prepare(), running it again here isn't ideal.
-  # Let's try without clean first, configure might handle it. If issues arise, add 'make clean'.
-  # make clean # Optional: Uncomment if needed
+        msg2 "LLVM PGO Stage 1/3: IR instrumentation"
+        make distclean >/dev/null 2>&1 || true
+        CPPFLAGS="$_orig_cppflags" \
+        CFLAGS="$_orig_cflags -fprofile-generate=$_ir_raw -fprofile-update=atomic $_mllvm" \
+        CXXFLAGS="$_orig_cxxflags -fprofile-generate=$_ir_raw -fprofile-update=atomic $_mllvm" \
+        LDFLAGS="$_orig_ldflags -fprofile-generate=$_ir_raw" \
+          ./configure "${_configure_opts[@]}"
+        make
+        _run_pgo_workload "IR-PGO" "$_ir_raw/%16m.profraw" \
+          || warning "Stage 1 make check returned non-zero; continuing with collected profile"
 
-  ./configure "${_configure_opts[@]}" || { error "Configure failed (Stage 1)"; return 1; }
-  make -j$(nproc) || { error "Make failed (Stage 1)"; return 1; }
+        _merge_profraw_dir "$_ir_data" "$_ir_raw" || {
+          error "No Stage 1 .profraw files produced."
+          return 1
+        }
+        _use_prof="$_ir_data"
 
-  # --- Stage 1: PGO Training Run ---
-  msg "Stage 1: Running PGO training..."
-  # Set where the profile data should be written
-  export LLVM_PROFILE_FILE="${PGO_DATA_DIR}/nettle-%p_%m.profraw"
-  # Run the test suite multiple times to get better coverage
-  local training_success=true
-  for i in {1..3}; do
-    msg2 "Training run $i..."
-    # Use -k to continue after errors, but capture overall success/failure
-    if ! make -k check; then
-      warning "Note: Some tests failed during PGO training (run $i)"
-      training_success=false # Mark if any run had failures, though we still proceed
-    fi
-  done
-  # Unset profile file variable after use
-  unset LLVM_PROFILE_FILE
+        if _cc_supports_flag "-fcs-profile-generate=$_cs_raw" "$_orig_ldflags"; then
+          msg2 "LLVM PGO Stage 2/3: CS-PGO instrumentation"
+          make distclean >/dev/null 2>&1 || true
+          CPPFLAGS="$_orig_cppflags" \
+          CFLAGS="$_orig_cflags -fprofile-use=$_ir_data -fcs-profile-generate=$_cs_raw -fprofile-update=atomic $_mllvm $_silence_cf" \
+          CXXFLAGS="$_orig_cxxflags -fprofile-use=$_ir_data -fcs-profile-generate=$_cs_raw -fprofile-update=atomic $_mllvm $_silence_cf" \
+          LDFLAGS="$_orig_ldflags -fprofile-use=$_ir_data -fcs-profile-generate=$_cs_raw${_silence_lf:+ $_silence_lf}" \
+            ./configure "${_configure_opts[@]}"
+          make
 
-  # --- Stage 1: Merge PGO Profiles ---
-  msg "Stage 1: Merging PGO profiles..."
-  # Check if any raw files were actually created
-  find "$PGO_DATA_DIR" -name '*.profraw' -print -quit | grep -q .
-  if [ $? -ne 0 ]; then
-      error "No raw PGO profile data (*.profraw) generated. Aborting."
-      return 1
-  fi
-  # Merge profiles
-  if ! llvm-profdata merge -output="${PGO_DATA_DIR}/default.profdata" "${PGO_DATA_DIR}"/*.profraw; then
-       error "llvm-profdata merge failed (Stage 1). Aborting."
-       return 1
-  fi
-  # Verify merged profile exists and has size
-  if [ ! -s "${PGO_DATA_DIR}/default.profdata" ]; then
-       error "Merged PGO profile data is empty or missing (Stage 1). Aborting."
-       return 1
-  fi
-  # Clean up raw files
-  rm -f "${PGO_DATA_DIR}"/*.profraw
-  # --- End Stage 1 ---
+          if _run_pgo_workload "CS-PGO" "$_cs_raw/%16m.profraw"; then
+            # Merge order per LLVM CS-PGO docs: stage-1 .profdata FIRST.
+            if _merge_profraw_dir "$_merged_data" "$_cs_raw" "$_ir_data"; then
+              _use_prof="$_merged_data"
+            else
+              warning "No CS-PGO .profraw produced; keeping stage-1 IR profile"
+            fi
+          else
+            warning "Stage 2 CS-PGO failed make check; keeping verified stage-1 IR profile"
+          fi
+        fi
 
+        msg2 "LLVM PGO Stage 3/3: final optimized build ($_use_prof)"
+        make distclean >/dev/null 2>&1 || true
+        CPPFLAGS="$_orig_cppflags" \
+        CFLAGS="$_orig_cflags -fprofile-use=$_use_prof $_silence_cf" \
+        CXXFLAGS="$_orig_cxxflags -fprofile-use=$_use_prof $_silence_cf" \
+        LDFLAGS="$_orig_ldflags -fprofile-use=$_use_prof${_silence_lf:+ $_silence_lf}${_bolt_ldflags:+ $_bolt_ldflags}" \
+          ./configure "${_configure_opts[@]}"
+        make
+      fi
+      ;;
 
-  # --- Stage 2: CS-PGO Instrumentation Build ---
-  msg "Stage 2: Building CS-PGO instrumented build..."
-  # Clean previous build artifacts thoroughly before reconfiguring
-  make distclean || { warning "make distclean failed, attempting configure anyway..."; }
-  # Rerun autoreconf if distclean removed configure
-  # autoreconf -vfi # Usually needed after distclean
+    gcc)
+      local _gcc_gen="-fprofile-generate=$_pgo_dir -fprofile-update=atomic -fprofile-correction -fprofile-reproducible=parallel-runs"
+      local _gcc_use_cf="-fprofile-use=$_pgo_dir -fprofile-correction -fprofile-reproducible=parallel-runs -fprofile-partial-training -Wno-coverage-mismatch -Wno-missing-profile"
+      local _gcc_use_lf="-fprofile-use=$_pgo_dir -fprofile-correction -fprofile-reproducible=parallel-runs"
 
-  export CFLAGS="$_original_cflags"
-  export CXXFLAGS="$_original_cxxflags"
-  export LDFLAGS="$_original_ldflags"
-  # Use PGO data from Stage 1, enable CS profile generation
-  local _cspgo_instr_flags="-fprofile-use=${PGO_DATA_DIR}/default.profdata -fcs-profile-generate=$CS_PGO_DATA_DIR -g3 -fno-omit-frame-pointer -Xclang -mllvm -Xclang -vp-counters-per-site=150 -Xclang -mllvm -Xclang -runtime-counter-relocation -Xclang -mllvm -Xclang -enable-value-profiling"
-  export CFLAGS+=" $_cspgo_instr_flags"
-  export CXXFLAGS+=" $_cspgo_instr_flags"
-  export LDFLAGS+=" $_cspgo_instr_flags"
+      msg2 "GCC PGO Stage 1/2: instrumented build"
+      make distclean >/dev/null 2>&1 || true
+      CPPFLAGS="$_orig_cppflags" \
+      CFLAGS="$_orig_cflags $_gcc_gen" \
+      CXXFLAGS="$_orig_cxxflags $_gcc_gen" \
+      LDFLAGS="$_orig_ldflags $_gcc_gen" \
+        ./configure "${_configure_opts[@]}"
+      make
+      _run_pgo_workload "GCC-PGO" \
+        || warning "GCC Stage 1 make check returned non-zero; continuing with collected profile"
 
-  # Configure and build again
-  ./configure "${_configure_opts[@]}" || { error "Configure failed (Stage 2)"; return 1; }
-  make -j$(nproc) || { error "Make failed (Stage 2)"; return 1; }
+      make distclean >/dev/null 2>&1 || true
+      if (( $(find "$_pgo_dir" -type f -name '*.gcda' 2>/dev/null | wc -l) > 0 )); then
+        msg2 "GCC PGO Stage 2/2: final optimized build${_bolt_cflags:+ (BOLT-ready: $_bolt_cflags)}"
+        CPPFLAGS="$_orig_cppflags" \
+        CFLAGS="$_orig_cflags $_gcc_use_cf${_bolt_cflags:+ $_bolt_cflags}" \
+        CXXFLAGS="$_orig_cxxflags $_gcc_use_cf${_bolt_cflags:+ $_bolt_cflags}" \
+        LDFLAGS="$_orig_ldflags $_gcc_use_lf${_bolt_ldflags:+ $_bolt_ldflags}" \
+          ./configure "${_configure_opts[@]}"
+      else
+        warning "No .gcda files produced; building without PGO"
+        CPPFLAGS="$_orig_cppflags" \
+        CFLAGS="$_orig_cflags${_bolt_cflags:+ $_bolt_cflags}" \
+        CXXFLAGS="$_orig_cxxflags${_bolt_cflags:+ $_bolt_cflags}" \
+        LDFLAGS="$_orig_ldflags${_bolt_ldflags:+ $_bolt_ldflags}" \
+          ./configure "${_configure_opts[@]}"
+      fi
+      make
+      ;;
 
-  # --- Stage 2: CS-PGO Training Run ---
-  msg "Stage 2: Running CS-PGO training..."
-  # Set where the new context-sensitive profile data should be written
-  export LLVM_PROFILE_FILE="${CS_PGO_DATA_DIR}/nettle-cs-%p_%m.profraw"
-  training_success=true # Reset success tracker for this stage
-  for i in {1..3}; do
-    msg2 "CS Training run $i..."
-    if ! make -k check; then
-      warning "Note: Some tests failed during CS-PGO training (run $i)"
-      training_success=false
-    fi
-  done
-  unset LLVM_PROFILE_FILE
+    *)
+      warning "Unrecognized compiler ($CC); building without PGO/BOLT"
+      CPPFLAGS="$_orig_cppflags" CFLAGS="$_orig_cflags" CXXFLAGS="$_orig_cxxflags" LDFLAGS="$_orig_ldflags" \
+        ./configure "${_configure_opts[@]}"
+      make
+      return 0
+      ;;
+  esac
 
-  # --- Stage 2: Merge CS-PGO Profiles ---
-  msg "Stage 2: Merging CS-PGO profiles..."
-  # Check if any CS raw files were created
-  find "$CS_PGO_DATA_DIR" -name '*.profraw' -print -quit | grep -q .
-  if [ $? -ne 0 ]; then
-      warning "No raw CS-PGO profile data (*.profraw) generated. Final build will use only Stage 1 PGO data."
-      # Copy Stage 1 data as the final profile in this case
-      cp "${PGO_DATA_DIR}/default.profdata" "${CS_PGO_DATA_DIR}/cs.profdata" || { error "Failed to copy fallback profile data."; return 1; }
-  else
-    # Merge CS raw files *and* the default profile from stage 1
-    if ! llvm-profdata merge -output="${CS_PGO_DATA_DIR}/cs.profdata" "${CS_PGO_DATA_DIR}"/*.profraw "${PGO_DATA_DIR}/default.profdata"; then
-        error "llvm-profdata merge failed (Stage 2). Aborting."
-        return 1
-    fi
-    # Clean up CS raw files
-    rm -f "${CS_PGO_DATA_DIR}"/*.profraw
-  fi
-  # Verify final merged profile exists and has size
-  if [ ! -s "${CS_PGO_DATA_DIR}/cs.profdata" ]; then
-      error "Final merged CS-PGO profile data is empty or missing (Stage 2). Aborting."
-      return 1
-  fi
-  # --- End Stage 2 ---
-
-
-  # --- Stage 3: Final Optimized Build ---
-  msg "Stage 3: Building final CS-PGO optimized build..."
-  # Clean previous build artifacts thoroughly
-  make distclean || { warning "make distclean failed, attempting configure anyway..."; }
-  # Rerun autoreconf if distclean removed configure
-  # autoreconf -vfi
-
-  export CFLAGS="$_original_cflags"
-  export CXXFLAGS="$_original_cxxflags"
-  export LDFLAGS="$_original_ldflags"
-  # Use the final merged CS-PGO profile data
-  # DO NOT include -fcs-profile-generate here
-  local _final_opt_flags="-fprofile-use=${CS_PGO_DATA_DIR}/cs.profdata"
-  export CFLAGS+=" $_final_opt_flags"
-  export CXXFLAGS+=" $_final_opt_flags"
-  # Keep --emit-relocs potentially for debug/future use, PGO flags for LDFLAGS
-  export LDFLAGS+=" $_final_opt_flags"
-
-  # Configure and build the final optimized version
-  ./configure "${_configure_opts[@]}" || { error "Configure failed (Stage 3)"; return 1; }
-  make -j$(nproc) || { error "Make failed (Stage 3)"; return 1; }
-  # --- End Stage 3 ---
-
-  msg "CS-PGO build process completed successfully."
+  # Stage 4: validated BOLT optimization (works for both GCC and Clang)
+  _run_bolt_stage "$_bolt_dir"
 }
 
 check() {
-  cd "$pkgname-$_pkgver"
-  msg "Running final checks on optimized build..."
-  # Run 'make check' against the final optimized build artifact
-  # Use -k to see all failures if any occur
-  make -k check || error "Final 'make check' failed. Review test output."
+  cd "${pkgname}-${pkgver}"
+  make check
 }
 
 package() {
-  cd "$pkgname-$_pkgver"
-  msg "Installing package..."
-  # Install from the final build state
-  make DESTDIR="$pkgdir/" install || error "make install failed"
-
-  # Use llvm-strip with error handling, respecting !strip
-  if [[ ! " ${options[@]} " =~ " !strip " ]]; then
-    msg "Stripping binaries..."
-    find "$pkgdir" -type f -print0 | while IFS= read -r -d '' file; do
-        # Check if file is ELF executable or shared object using 'file' command
-        if file -b --mime-type "$file" | grep -qE 'application/(x-executable|x-sharedlib)'; then
-            msg2 "Stripping: $file"
-            # Use --strip-unneeded which is generally safer than --strip-all for libraries
-            if ! llvm-strip --strip-unneeded "$file" 2>/dev/null; then
-                 warning "llvm-strip --strip-unneeded failed on $file"
-            fi
-        fi
-    done
-  else
-      msg "Skipping stripping due to !strip option."
-  fi
+  cd "${pkgname}-${pkgver}"
+  make DESTDIR="$pkgdir" install
+  rm -rf "$srcdir/pgo-data" "$srcdir/bolt-data" "$srcdir/nettle-pgo-stream.bin" "$srcdir/nettle-pgo-sexp.tmp" "$srcdir/symbols-test.orig"
+  find "$pkgdir" \( -name '*.gcda' -o -name '*.gcno' -o -name '*.profraw' -o -name '*.profdata' \) -delete 2>/dev/null || true
 }
